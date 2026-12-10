@@ -616,7 +616,7 @@ test_conf_wellformed() {
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
     assert_eq "$confs" "app.conf commands.conf savedsearches.conf searchbnf.conf " "shipped conf files" || return 1
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue " "shipped app bin files (v2.5.0: the whole product ships in the app)" || return 1
+    assert_eq "$bins" "bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app)" || return 1
     python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
               "$APP_DIR/default/savedsearches.conf" <<'PYEOF'
 import sys
@@ -1360,8 +1360,8 @@ test_rename_guard_and_structure() {
     # One clearly-named deployment folder: app.conf + default/ + bin/.
     [[ -f "$APP_DIR/default/app.conf" ]] || { printf '  bucket_roller/default/app.conf missing\n' >&2; return 1; }
     [[ -d "$APP_DIR/default" && -d "$APP_DIR/bin" ]] || { printf '  bucket_roller/ structure incomplete\n' >&2; return 1; }
-    grep -q '^version = 2.5.0$' "$APP_DIR/default/app.conf" || { printf '  app.conf not bumped to 2.5.0\n' >&2; return 1; }
-    grep -q '^SCRIPT_VERSION="2.5.0"$' "$CLI" || { printf '  SCRIPT_VERSION not bumped to 2.5.0\n' >&2; return 1; }
+    grep -q '^version = 2.6.0$' "$APP_DIR/default/app.conf" || { printf '  app.conf not bumped to 2.6.0\n' >&2; return 1; }
+    grep -q '^SCRIPT_VERSION="2.6.0"$' "$CLI" || { printf '  SCRIPT_VERSION not bumped to 2.6.0\n' >&2; return 1; }
     return 0
 }
 
@@ -1563,7 +1563,7 @@ SPLUNK_EOF
 test_selfcontained_structure() {
     local bins f hits paktok
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue " "app bin contents (all four executables, nothing else)" || return 1
+    assert_eq "$bins" "bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (all five executables, nothing else)" || return 1
     for f in bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue; do
         [[ -x "$APP_DIR/bin/$f" ]] || { printf '  not executable: %s\n' "$f" >&2; return 1; }
     done
@@ -2011,6 +2011,126 @@ run_test "33. worker --once drain semantics (quiet/lock-cap)"   test_worker_once
 run_test "34. worker --once lock-held e2e (bounded, no loss)"   test_worker_once_lock_wait_e2e
 run_test "35. post-CLI contention requeue (race fix, not failed/)" test_worker_contention_requeue
 run_test "36. mv-failure guards (explicit rc, no silent orphans)" test_worker_mv_failure_guards
+
+# ----------------------------------------------------------------------------
+# Test 37: bucket_roller_setup CSC - action validation + status rows
+# ----------------------------------------------------------------------------
+test_setup_csc() {
+    local out rc fx
+    # unknown action -> exit 2 + bad_action row
+    out="$("$APP_DIR/bin/bucket_roller_setup" -action bogus 2>&1)"; rc=$?
+    [[ $rc -eq 2 ]] || { printf '  bad action exit %d (want 2)\n' "$rc" >&2; return 1; }
+    printf '%s' "$out" | grep -q "bad_action" || { printf '  no bad_action row\n' >&2; return 1; }
+    # unknown option -> exit 2
+    out="$("$APP_DIR/bin/bucket_roller_setup" -wat 2>&1)"; rc=$?
+    [[ $rc -eq 2 ]] || { printf '  unknown option exit %d (want 2)\n' "$rc" >&2; return 1; }
+    printf '%s' "$out" | grep -q "unknown_option" || { printf '  no unknown_option row\n' >&2; return 1; }
+    # status: index dirs present in the fixture tree => filesystem truth (no REST)
+    fx="$TMPDIR_TEST/setup-fx"
+    mkdir -p "$fx/var/lib/splunk/bucket_roller" "$fx/var/lib/splunk/bucket_roller_snapshot"
+    out="$(SPLUNK_HOME="$fx" "$APP_DIR/bin/bucket_roller_setup" -action status 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] || { printf '  status exit %d (want 0)\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
+    printf '%s' "$out" | grep -q $'bucket_roller\tpresent' || { printf '  bucket_roller not present\n' >&2; return 1; }
+    printf '%s' "$out" | grep -q $'bucket_roller_snapshot\tpresent' || { printf '  snapshot not present\n' >&2; return 1; }
+    # the optional HEC input is absent (localhost REST unreachable in tests =>
+    # reported missing, which is the honest degraded answer)
+    printf '%s' "$out" | grep -q $'bucket_roller_app\tmissing' || { printf '  hec input row wrong\noutput:\n%s\n' "$out" >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 38: CSC test-mode validation (index mandatory, ranges) + job schema
+# ----------------------------------------------------------------------------
+test_csc_testmode_validation() {
+    local st="$TMPDIR_TEST/csc-tm-state" out rc n
+    rm -rf "$st"; mkdir -p "$st/queue"
+    export BUCKET_ROLLER_STATE_DIR="$st"
+    # test_mode=1 REQUIRES an index (CLI-mirroring policy, exit 2)
+    out="$("$APP_DIR/bin/bucket_roller_queue" -test_mode true 2>&1)"; rc=$?
+    [[ $rc -eq 2 ]] || { printf '  test_mode-without-index exit %d (want 2)\n' "$rc" >&2; return 1; }
+    printf '%s' "$out" | grep -qi "requires at least one -index" || { printf '  missing clear index error\n' >&2; return 1; }
+    # bad bool value
+    out="$("$APP_DIR/bin/bucket_roller_queue" -test_mode maybe -index main 2>&1)"; rc=$?
+    [[ $rc -eq 2 ]] || { printf '  bad test_mode exit %d (want 2)\n' "$rc" >&2; return 1; }
+    # ranges: buckets 1..50, events 1..10000
+    "$APP_DIR/bin/bucket_roller_queue" -test_mode true -index main -test_buckets 0 >/dev/null 2>&1 \
+        && { printf '  test_buckets=0 accepted\n' >&2; return 1; }
+    "$APP_DIR/bin/bucket_roller_queue" -test_mode true -index main -test_buckets 51 >/dev/null 2>&1 \
+        && { printf '  test_buckets=51 accepted\n' >&2; return 1; }
+    "$APP_DIR/bin/bucket_roller_queue" -test_mode true -index main -test_events abc >/dev/null 2>&1 \
+        && { printf '  test_events=abc accepted\n' >&2; return 1; }
+    "$APP_DIR/bin/bucket_roller_queue" -test_mode true -index main -test_events 10001 >/dev/null 2>&1 \
+        && { printf '  test_events=10001 accepted\n' >&2; return 1; }
+    # valid (= forms too): defaults 3/200 when omitted, explicit values pass through
+    "$APP_DIR/bin/bucket_roller_queue" -test_mode true -index main >/dev/null 2>&1 || { printf '  valid CSC call failed\n' >&2; return 1; }
+    "$APP_DIR/bin/bucket_roller_queue" -index=main -test_mode=true -test_buckets=5 -test_events=100 >/dev/null 2>&1 || { printf '  valid =-form CSC call failed\n' >&2; return 1; }
+    n="$(find "$st/queue" -name '*.json' | wc -l)"
+    assert_eq "$n" "2" "two test-mode job files written" || return 1
+    python3 - "$st" <<'PY'
+import json, glob, sys
+jobs = [json.load(open(f)) for f in glob.glob(sys.argv[1] + "/queue/*.json")]
+opts = [j["options"] for j in jobs]
+assert any(o.get("test_mode") is True and o.get("test_buckets") == 3 and o.get("test_events") == 200 for o in opts), opts
+assert any(o.get("test_mode") is True and o.get("test_buckets") == 5 and o.get("test_events") == 100 for o in opts), opts
+PY
+    return $?
+}
+
+# ----------------------------------------------------------------------------
+# Test 39: worker test-mode argv passthrough + knob re-validation
+# ----------------------------------------------------------------------------
+test_worker_testmode_argv() {
+    local st="$TMPDIR_TEST/tm-argv" argv_log="$TMPDIR_TEST/tm-argv.log" rc=0
+    rm -rf "$st"; mkdir -p "$st"/{queue,inprogress,done,failed}
+    : > "$argv_log"
+    cat > "$TMPDIR_TEST/tm-cli-stub" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >> "$argv_log"
+exit 0
+EOF
+    chmod +x "$TMPDIR_TEST/tm-cli-stub"
+    # dry_run=true keeps ensure_splunk_up out of the picture; the CLI is stubbed.
+    printf '{"job_id":"tm-1","created_at":1,"created_by":"test","requested_via":"app","indexes":["main"],"options":{"dry_run":true,"roll_wait":10,"test_mode":true,"test_buckets":2,"test_events":50,"hec_url":"","hec_token":"","hec_index":"bucket_roller","log_file":"","splunk_home":""},"status":"queued"}' \
+        > "$st/queue/tm-1.json"
+    export BUCKET_ROLLER_CLI_BIN="$TMPDIR_TEST/tm-cli-stub"
+    export BUCKET_ROLLER_SPLUNK_HOME="$TMPDIR_TEST/tm-nonexistent-splunk"
+    (
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller-worker"
+        set +eu
+        STATE_DIR="$st"
+        WORKER_LOG="$st/worker.log"
+        LOCK_FILE="$st/tm.lock"
+        process_job "$st/queue/tm-1.json"
+    ) || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  process_job(tm-1) rc %d\n' "$rc" >&2; return 1; }
+    local flat
+    flat="$(tr '\n' ' ' < "$argv_log")"
+    printf '%s' "$flat" | grep -q -- "--test-mode --test-buckets 2 --test-events 50" \
+        || { printf '  CLI argv missing test flags: %s\n' "$flat" >&2; return 1; }
+    [[ -f "$st/done/tm-1.json" ]] || { printf '  job not filed to done/\n' >&2; return 1; }
+    # invalid knobs (buckets out of range) => job FAILED, clear message
+    printf '{"job_id":"tm-2","created_at":1,"created_by":"test","requested_via":"app","indexes":["main"],"options":{"dry_run":true,"roll_wait":10,"test_mode":true,"test_buckets":99,"test_events":50,"hec_url":"","hec_token":"","hec_index":"bucket_roller","log_file":"","splunk_home":""},"status":"queued"}' \
+        > "$st/queue/tm-2.json"
+    rc=0
+    (
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller-worker"
+        set +eu
+        STATE_DIR="$st"
+        WORKER_LOG="$st/worker.log"
+        LOCK_FILE="$st/tm.lock"
+        process_job "$st/queue/tm-2.json"
+    ) || rc=$?
+    [[ $rc -ne 0 ]] || { printf '  invalid test_buckets did not fail the job\n' >&2; return 1; }
+    [[ -f "$st/failed/tm-2.json" ]] || { printf '  job not filed to failed/\n' >&2; return 1; }
+    grep -q "test knobs" "$st/worker.log" || { printf '  no knob message in worker log\n' >&2; return 1; }
+    return 0
+}
+
+run_test "37. bucket_roller_setup CSC (actions + status)"        test_setup_csc
+run_test "38. CSC test-mode validation + job schema"             test_csc_testmode_validation
+run_test "39. worker test-mode argv passthrough + re-validation" test_worker_testmode_argv
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

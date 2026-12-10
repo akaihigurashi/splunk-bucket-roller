@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# bucket_roller_setup - custom Splunk search command: app setup from the UI.
+#
+# v2.6.0 (steer 4): setup must require ZERO manual file edits. This command
+# runs as the splunk user on the instance and talks to the LOCAL management
+# REST endpoint (https://localhost:8089) - verified on Splunk 9.2: the splunk
+# user needs no -auth for local management requests (same trust that makes
+# `splunk add oneshot` work unprivileged).
+#
+# Actions (report rows on stdout; see commands.conf outputheaders):
+#   status           show whether the app indexes + the optional HEC input
+#                    exist (DEFAULT when no -action is given)
+#   create_indexes   idempotently create bucket_roller + bucket_roller_snapshot
+#   create_hec       idempotently create the OPTIONAL local HEC input
+#                    bucket_roller_app (scoped to the bucket_roller index);
+#                    the CLI/worker auto-discover its token for remote
+#                    forwarding. NOT required for the default on-instance
+#                    ingestion (`splunk add oneshot`).
+#
+# SPL usage:
+#   | bucket_roller_setup                      (status)
+#   | bucket_roller_setup -action create_indexes
+#   | bucket_roller_setup -action create_hec
+#   | bucket_roller_setup -action status
+#
+# The Setup view's buttons call the same actions (browser-session REST or
+# this command via search); the SPL snippet on the view is the no-JS path.
+
+set -Eeuo pipefail
+
+SPLUNK_HOME_DIR="${SPLUNK_HOME:-/opt/splunk}"
+REST="https://localhost:8089"   # local management port; splunk user: no auth needed (verified 9.2)
+CURL_OPTS=(-sk -m 10)
+
+idx_list=(bucket_roller bucket_roller_snapshot)
+hec_input="bucket_roller_app"
+hec_index="bucket_roller"
+
+row() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+
+# rest_get PATH -> body on stdout, rc 0 on 2xx/3xx, 1 otherwise (code in rc2)
+rc2=0
+rest_get() {
+    local body code
+    body="$(curl "${CURL_OPTS[@]}" -o - -w '\n%{http_code}' "$REST$1" 2>/dev/null)" || { rc2=0; return 1; }
+    code="${body##*$'\n'}"
+    body="${body%$'\n'*}"
+    if [[ "$code" =~ ^2 ]]; then printf '%s' "$body"; return 0; fi
+    rc2="$code"
+    return 1
+}
+
+# rest_post PATH BODY -> same contract as rest_get
+rest_post() {
+    local path="$1" body="$2" out code
+    out="$(curl "${CURL_OPTS[@]}" -o - -w '\n%{http_code}' -X POST -d "$body" "$REST$path" 2>/dev/null)" || { rc2=0; return 1; }
+    code="${out##*$'\n'}"
+    if [[ "$code" =~ ^2 ]]; then printf '%s' "${out%$'\n'*}"; return 0; fi
+    rc2="$code"
+    return 1
+}
+
+index_exists() {
+    # Filesystem truth first (cheap), REST as fallback for cluster-wide views.
+    [[ -d "$SPLUNK_HOME_DIR/var/lib/splunk/$1" ]] && return 0
+    rest_get "/services/data/indexes/$1" >/dev/null 2>&1
+}
+
+action="status"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -action)      [[ $# -ge 2 ]] || { row error missing_value "-action requires a value"; exit 2; }; action="$2"; shift ;;
+        -action=*)    action="${1#*=}" ;;
+        *)            row error unknown_option "$1"; exit 2 ;;
+    esac
+    shift
+done
+
+case "$action" in
+    status|create_indexes|create_hec) ;;
+    *) row error bad_action "unknown action '$action' (want: status, create_indexes, create_hec)"; exit 2 ;;
+esac
+
+command -v curl >/dev/null 2>&1 || { row error missing_curl "curl is required for the setup command"; exit 1; }
+
+# --- status ------------------------------------------------------------------
+if [[ "$action" == "status" ]]; then
+    for i in "${idx_list[@]}"; do
+        if index_exists "$i"; then row "$i" present "index exists"
+        else row "$i" missing "NOT created yet - run: | bucket_roller_setup -action create_indexes"; fi
+    done
+    hec_body="$(rest_get "/services/data/inputs/http?count=1000" 2>/dev/null || true)"
+    if printf '%s' "$hec_body" | grep -q "$hec_input"; then
+        row "$hec_input" present "optional HEC input exists (remote forwarding can be auto-discovered)"
+    else
+        row "$hec_input" missing "optional HEC input NOT created (default on-instance ingestion works without it)"
+    fi
+    exit 0
+fi
+
+# --- create_indexes (idempotent) ----------------------------------------------
+if [[ "$action" == "create_indexes" ]]; then
+    for i in "${idx_list[@]}"; do
+        if index_exists "$i"; then
+            row "$i" present "already exists - nothing to do"
+            continue
+        fi
+        if rest_post "/services/data/indexes" "name=$i" >/dev/null; then
+            row "$i" created "index created (defaults; retention is your policy)"
+        else
+            row "$i" failed "POST /services/data/indexes failed (HTTP ${rc2:-none}); create it via Settings > Indexes or your cluster process"
+        fi
+    done
+    exit 0
+fi
+
+# --- create_hec (idempotent; OPTIONAL remote forwarding) ----------------------
+if [[ "$action" == "create_hec" ]]; then
+    hec_body="$(rest_get "/services/data/inputs/http?count=1000" 2>/dev/null || true)"
+    if printf '%s' "$hec_body" | grep -q "$hec_input"; then
+        row "$hec_input" present "already exists - the CLI/worker auto-discover its token for remote forwarding"
+        exit 0
+    fi
+    # NOTE: the create parameter is `index` (singular) - verified against the
+    # live 9.2 error "The indexes should be specified together with index."
+    if rest_post "/services/data/inputs/http" "name=$hec_input&index=$hec_index&disabled=0" >/dev/null; then
+        row "$hec_input" created "optional HEC input created (index=$hec_index); token is auto-discovered by the CLI/worker - nothing to copy or configure"
+    else
+        row "$hec_input" failed "POST /services/data/inputs/http failed (HTTP ${rc2:-none}); create it via Settings > Data > HTTP Event Collector if needed"
+    fi
+    exit 0
+fi

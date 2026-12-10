@@ -1,15 +1,39 @@
 # Changelog
 
-## v2.5.0
+## v2.6.0
 
-- **Breaking:** the `/opt/splunk-bucket-roller` tool dir and `packaging/`
-  (systemd unit + cron) are **REMOVED** — there is no OS integration and no
-  install step anymore; the app folder is the whole product. Upgrading from
-  v2.4.x: copy the new app folder over the old one, move your
-  `conf/bucket-roller.conf` into `$SPLUNK_HOME/etc/apps/bucket_roller/conf/`,
-  stop/remove any old worker unit/cron, and optionally delete
-  `/opt/splunk-bucket-roller` (the run hints at it once; it never deletes
-  anything itself).
+Feature release: Calaguard UI restyle + tagline removal, motion/graphics,
+app-side TEST MODE end-to-end, UI-only setup (zero manual file edits), and
+the ingestion rework (oneshot default, HEC optional).
+
+- **Ingestion rework:** on-instance `splunk add oneshot` is the DEFAULT
+  event-ingestion path (test seeding + audit/job events; zero configuration;
+  splunk user, no auth — verified on Splunk 9.2.1). HEC REMAINS as the
+  OPTIONAL remote-forwarding path: flag/env/config, plus auto-discovery of
+  the Setup-view-created `bucket_roller_app` input from
+  `splunk_httpinput/local/inputs.conf` (hec_url default
+  `https://localhost:8088` — verified live: the collector on management port
+  8089 answers 401 on 9.2.1, so the steered 8089 default is corrected).
+  Spool-on-failure semantics preserved for BOTH paths (oneshot spool:
+  `<app>/state/spool/oneshot.ndjson`, drained after Splunk start like the
+  HEC spool). Test-mode runs tag events `test_mode=true` so dashboards can
+  filter synthetic activity.
+- **App-side test mode (steer 3):** view → CSC → enqueue → worker → CLI with
+  the CLI's semantics: `-test_mode true|false`, `-test_buckets N` (1..50,
+  default 3), `-test_events N` (1..10000, default 200); index selection is
+  mandatory in test mode (exit-2-style clear errors); the worker re-validates
+  the knobs and passes `--test-mode --test-buckets N --test-events N` to the
+  CLI. The Start Migration view gets a Calaguard-styled Test-mode checkbox +
+  numeric inputs + helper text, with a pure-CSS reveal fallback (Splunk 9.2
+  strips `<script>` from Simple XML — verified live) and JS-driven
+  index-mandatory CTA gating where scripts run.
+- **UI-only setup (steer 4):** new `bucket_roller_setup` search command
+  (`status` / `create_indexes` / `create_hec`; idempotent; local management
+  REST as the splunk user — no auth needed, verified on 9.2) + Setup-view
+  buttons (browser-session REST via jQuery, CSRF-safe) + SPL fallback
+  snippet. ALL "copy the example conf / mode 600 / paste token" instructions
+  removed from Setup view, README and docs; the HEC conf override is
+  documented as ADVANCED-optional (remote collectors), never required.
 - **UI restyle (Calaguard branding) + tagline removal.** The app UI is fully
   rebranded: aubergine gradient header bands with animated ridge contours,
   Archivo / JetBrains Mono type, card surfaces on a grained snow ground, one
@@ -21,6 +45,22 @@
   remain. Mechanism note: Splunk 9.2 Simple XML strips `<script>`/`<link>` and
   does **not** autoload `application.css`, so each view loads the theme via an
   inline `<style>` `@import` (verified live on 9.2.1).
+- **Version:** `SCRIPT_VERSION` + `app.conf` → 2.6.0. Tests: 39 passed (new:
+  37 setup-CSC actions/status, 38 CSC test-mode validation + job schema,
+  39 worker test-mode argv passthrough + knob re-validation).
+
+## v2.5.0
+
+- **Breaking:** the `/opt/splunk-bucket-roller` tool dir and `packaging/`
+  (systemd unit + cron) are **REMOVED** — there is no OS integration and no
+  install step anymore; the app folder is the whole product. Upgrading from
+  v2.4.x: copy the new app folder over the old one, move your
+  `conf/bucket-roller.conf` into `$SPLUNK_HOME/etc/apps/bucket_roller/conf/`,
+  stop/remove any old worker unit/cron, and optionally delete
+  `/opt/splunk-bucket-roller` (the run hints at it once; it never deletes
+  anything itself).
+- (The UI restyle + tagline removal that landed during v2.5.0 development
+  ships as part of **v2.6.0** — see above.)
 
 ### Self-contained app — the app folder IS the product
 

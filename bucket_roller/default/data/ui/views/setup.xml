@@ -1,6 +1,10 @@
 <form version="1.1" label="Bucket Roller Setup" restartKeyNone="true">
-  <!-- Static setup instructions; no searches in this view. Branding via the
-       inline <style> @import channel (see overview.xml note) + aubergine band. -->
+  <!-- v2.6.0: UI-only setup (steer 4) - ZERO manual file edits. The buttons
+       drive the browser session's REST; the SPL snippet below runs the very
+       same actions on-instance via the bucket_roller_setup search command
+       (the no-JS path - Splunk 9.2 strips <script> from Simple XML panels,
+       verified live). Branding via the inline <style> @import channel (see
+       overview.xml note) + aubergine band. -->
   <row>
     <panel>
       <html>
@@ -23,53 +27,56 @@
         <code>$SPLUNK_HOME/etc/apps/</code> on your search head (the folder is named exactly
         what it becomes: <code>$SPLUNK_HOME/etc/apps/bucket_roller</code>; or deploy
         it via bundle), then restart Splunk. The app appears in the Apps list as
-        <strong>Bucket Roller</strong>.</p>
+        <strong>Bucket Roller</strong>. That is the ONLY manual step.</p>
       </html>
     </panel>
   </row>
   <row>
     <panel>
-      <title>2. Create the indexes (cluster-wide) and the HEC token</title>
+      <title>2. Create the indexes (and optionally a local HEC input)</title>
       <html>
-        <p>This app ships <strong>no index definitions</strong> — create them at
-        cluster level, per your cluster process:</p>
-        <ul>
-          <li><code>bucket_roller</code> — the audit/HEC logging index (required
-              for the dashboards).</li>
-          <li><code>bucket_roller_snapshot</code> — replication-trend snapshots
-              (only if you use the trend feature; until it exists the scheduled
-              search <code>bucket_roller_replication_snapshot</code> errors
-              harmlessly).</li>
-        </ul>
-        <p>Create them in Splunk Web (Settings → Indexes → New Index — on an
-        indexer cluster, via the search head/cluster manager so the definition
-        reaches all peers), or via REST <code>POST /data/indexes/&lt;name&gt;</code>
-        per your deployment process. Retention is your policy — the tool ships
-        no retention guess.</p>
-        <p>Then create an HEC token: Splunk Web → Settings → Data → HTTP Event
-        Collector → New, scoped to the <code>bucket_roller</code> index, and
-        note the token value.</p>
+        <div id="br-setup">
+          <p>This app ships <strong>no index definitions</strong>. Create them here -
+          no config files, no tokens to copy:</p>
+          <p>
+            <button type="button" id="br-setup-indexes" class="br-cta">Create bucket_roller + bucket_roller_snapshot indexes</button>
+          </p>
+          <p id="br-setup-status-indexes" class="br-status br-info"><span class="br-icon">(i)</span><span>Idempotent - shows the current status of both indexes. On an indexer cluster, create via your cluster process so the definition reaches all peers.</span></p>
+          <p style="margin-top:12px;">
+            <button type="button" id="br-setup-hec" class="br-btn-secondary">Create local HEC token (optional - for remote forwarding)</button>
+          </p>
+          <p id="br-setup-status-hec" class="br-status br-info"><span class="br-icon">(i)</span><span>Optional. Creates the input <code class="br-mono">bucket_roller_app</code> scoped to the <code class="br-mono">bucket_roller</code> index; the CLI/worker auto-discover its token. NOT required: event ingestion defaults to on-instance <code class="br-mono">splunk add oneshot</code> (zero configuration).</span></p>
+          <p class="br-hint">No-JS / CLI equivalent (runs the same actions as the splunk user on the instance):</p>
+          <pre class="br-mono">| bucket_roller_setup -action status
+| bucket_roller_setup -action create_indexes
+| bucket_roller_setup -action create_hec</pre>
+          <script src="/static/app/bucket_roller/js/setup.js"></script>
+        </div>
       </html>
     </panel>
   </row>
   <row>
     <panel>
-      <title>3. That's it — the worker auto-spawns</title>
+      <title>3. That's it - the worker auto-spawns</title>
       <html>
         <p>The app folder is the whole product: no <code>/opt</code> tool dir,
         no systemd unit, no cron. Runtime files (<code>conf/</code>,
         <code>log/</code>, <code>state/</code>) are created under
         <code>$SPLUNK_HOME/etc/apps/bucket_roller/</code> on first run. When a
         job is queued (Start Migration view, <code>| bucket_roller_queue</code>,
-        or a manual enqueue), a detached ONE-SHOT worker is auto-spawned — it
+        or a manual enqueue), a detached ONE-SHOT worker is auto-spawned - it
         drains the queue and exits; nothing stays resident.</p>
-        <p>Optional: configure defaults in
-        <code>&lt;app&gt;/conf/bucket-roller.conf</code> (copy from
-        <code>conf/bucket-roller.conf.example</code>; keep mode 600 — it holds
-        the HEC token). The CLI is the engine and the fallback/legacy
-        interface:</p>
-        <pre>$SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller --hec-url https://splunk.example.com:8088 \
-  --hec-token &lt;token-from-step-2&gt; --hec-index bucket_roller --dry-run</pre>
+        <p><strong>Test mode works out of the box:</strong> Start Migration →
+        tick <em>test mode</em>, pick an existing index, queue - synthetic
+        legacy buckets appear (ingestion via on-instance
+        <code class="br-mono">splunk add oneshot</code>; no configuration).
+        The dashboards populate from the same zero-config ingestion.</p>
+        <p><em>Advanced (optional):</em> for remote HEC forwarding to a
+        DIFFERENT collector, <code>hec_url</code>/<code>hec_token</code> may
+        still be set in <code>&lt;app&gt;/conf/bucket-roller.conf</code>
+        (copy from <code>conf/bucket-roller.conf.example</code>) or via
+        <code>--hec-url</code>/<code>--hec-token</code>. This is never
+        required for the standard on-instance path.</p>
       </html>
     </panel>
   </row>
@@ -81,8 +88,13 @@
           <li>The migration <strong>stops Splunk</strong> on the instance during renames. Take a backup or snapshot first.</li>
           <li>Migrate <strong>one instance at a time</strong>.</li>
           <li>Always run <code>--dry-run</code> first to preview planned actions.</li>
-          <li>HEC logging is best-effort: if Splunk/HEC is down, the local log file
-              (<code>&lt;tool dir&gt;/log/bucket_roller.log</code> by default) remains the source of truth.</li>
+          <li>Event ingestion is best-effort: the default is on-instance
+              <code class="br-mono">splunk add oneshot</code>; while Splunk is
+              stopped (or if delivery fails) events are spooled under
+              <code>&lt;app&gt;/state/spool/</code> and re-delivered on a later
+              run. The local log file
+              (<code>&lt;app&gt;/log/bucket_roller.log</code>) remains the
+              source of truth.</li>
         </ul>
       </html>
     </panel>

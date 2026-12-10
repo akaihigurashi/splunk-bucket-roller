@@ -81,27 +81,29 @@ worker state files) ends up `splunk:splunk`-owned — best effort, never fatal.
    is covered by the worker's `ensure_splunk_up` net — all flagged
    LIVE-VALIDATION on your instance (see below).
 
-## Index + HEC token setup (manual, cluster-level)
+## Index + optional HEC setup (UI-only, zero file edits)
 
-The app ships **no index definitions and no setup script** — index creation
-is an operator/cluster decision. Create these indexes **cluster-wide** (so
-every peer knows them), per your cluster's config process:
+The app ships **no index definitions** — create them from the app itself
+(**Setup view** buttons, or the `bucket_roller_setup` search command as the
+splunk user on the instance; both idempotent):
 
 | Index | Purpose | When |
 |---|---|---|
-| `bucket_roller` | CLI/worker audit-log events (HEC target; the dashboards read it) | required for the app views + HEC logging |
+| `bucket_roller` | CLI/worker event ingestion target (the dashboards read it) | required for the app views + dashboards |
 | `bucket_roller_snapshot` | replication-trend snapshots written by the scheduled search `bucket_roller_replication_snapshot` | only if you use the trend feature; until it exists that schedule errors harmlessly |
 
-Creation options:
+Setup actions (Setup view buttons == SPL below; no config files, no tokens
+to copy):
 
-- **Splunk Web:** Settings → Indexes → New Index (on an indexer cluster, via
-  the search head / cluster manager so the definition reaches all peers).
-- **REST:** `POST /data/indexes/<name>` on the cluster master / deployment
-  server per your process — the endpoint is documented under introspection
-  endpoints:
-  <https://docs.splunk.com/Documentation/Splunk/9.2.1/RESTREF/RESTintrospect>.
+```
+| bucket_roller_setup -action status
+| bucket_roller_setup -action create_indexes
+| bucket_roller_setup -action create_hec     (OPTIONAL)
+```
 
-Example index definitions (reference only — adjust to your environment; the
+On an indexer cluster, create indexes via your cluster process so the
+definition reaches all peers (the Setup view says so; the SPL command acts on
+the instance it runs on). Reference stanzas (adjust to your environment; the
 tool ships **no retention guess**, retention is operator policy):
 
 ```
@@ -114,14 +116,13 @@ homePath = $SPLUNK_DB/bucket_roller_snapshot/db
 coldPath = $SPLUNK_DB/bucket_roller_snapshot/colddb
 ```
 
-**HEC token (manual):** Splunk Web → Settings → Data → HTTP Event Collector
-→ **New**, scoped to the `bucket_roller` index; note the token value (HEC
-normally listens on **8088**, management on 8089). Token management via REST
-is documented at
-<https://docs.splunk.com/Documentation/Splunk/9.3.0/Data/HTTPEventCollectortokenmanagement>.
-Then configure the CLI/worker with `hec_url` / `hec_token` in
-`<app dir>/conf/bucket-roller.conf` (or the `BUCKET_ROLLER_HEC_URL` /
-`BUCKET_ROLLER_HEC_TOKEN` env vars, or `--hec-url` / `--hec-token` flags).
+**Event ingestion needs no setup at all:** the default is on-instance
+`splunk add oneshot` (splunk user, no auth — verified on Splunk 9.2). The
+optional `create_hec` action creates the HEC input `bucket_roller_app`
+(scoped to `bucket_roller`) for **remote forwarding**; the CLI/worker
+auto-discover its token from `splunk_httpinput/local/inputs.conf` — nothing
+to copy. Advanced only: `hec_url`/`hec_token` via `<app dir>/conf/bucket-roller.conf`,
+env vars, or `--hec-url`/`--hec-token` for a DIFFERENT remote collector.
 
 ## Views
 

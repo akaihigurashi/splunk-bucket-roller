@@ -60,10 +60,13 @@ the fallback/legacy path for headless instances or troubleshooting.
          | every step also writes:
          +---> console   [ts] [LEVEL] msg   (colors on TTY only)
          +---> log file  [ts] [LEVEL] msg   (plain; SOURCE OF TRUTH)
-         +---> HEC (optional, best-effort):
+         +---> ingestion (best-effort, never fails the run):
+              DEFAULT: splunk add oneshot <tmpfile> -index bucket_roller
+                       -sourcetype bucket_roller:cli   (splunk user, no auth)
+              OPTIONAL (HEC configured/discovered):
               POST <hec-url>/services/collector/event
-              Authorization: Splunk <token>
-              3 tries, backoff 1s/2s, then WARN + continue
+              Authorization: Splunk <token>  (3 tries, backoff 1s/2s)
+              on failure: spool (<state>/spool/) + WARN + continue
 
     SAFETY NET: the EXIT trap tracks SPLUNK_STOPPED/SPLUNK_STARTED - any exit
     path after a stop ends with splunk start (systemctl start under --as-root);
@@ -93,10 +96,13 @@ the fallback/legacy path for headless instances or troubleshooting.
 ```
 
 - Job schema: `{job_id, created_at, created_by, requested_via: "app"|"cli",
-  indexes[], options{dry_run, roll_wait, hec_url, hec_token, hec_index,
-  log_file, splunk_home}, status}`; `job_id = <epoch>-<pid>-<random hex>`
+  indexes[], options{dry_run, roll_wait, test_mode, test_buckets,
+  test_events, hec_url, hec_token, hec_index, log_file, splunk_home},
+  status}`; `job_id = <epoch>-<pid>-<random hex>`
   (no uuidgen). `splunk_home` lets the UI/CLI choose the Splunk base dir per
-  job (empty = worker default).
+  job (empty = worker default); `test_mode` queues a seeding job instead of
+  a migration (worker re-validates the knobs: bool truthy + 1..50 / 1..10000;
+  test-mode job events are tagged `test_mode:true`).
 - The worker **re-validates** every job (allowlist: no `_`-prefixed names, no
   system indexes, charset `^[A-Za-z0-9_.\-]+$`; `splunk_home`/`hec_token`
   charset-checked too) — the queue is never trusted blindly. Nothing is
@@ -105,7 +111,8 @@ the fallback/legacy path for headless instances or troubleshooting.
   processed (job files are written 0600; keep the state dir 0700/0750
   splunk-owned). The worker BLANKS it before filing into `done/`+`failed/`.
   The CSC deliberately has no `-hec_token` (search history would capture it);
-  tokens reach the worker via env/config only.
+  tokens reach the worker via env/config/auto-discovery only. Ingestion
+  itself defaults to on-instance `splunk add oneshot` (no token involved).
 - **Overlapping-worker safety:** the worker re-checks the job file under the
   pickup lock (a concurrent worker may have taken it -> skip), and on a
   failed job it probes the migration lock before touching Splunk — if

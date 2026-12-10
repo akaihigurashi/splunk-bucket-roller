@@ -118,19 +118,22 @@ systemd unit, no cron, no apt-style OS integration.
    (`$SPLUNK_HOME/etc/apps/bucket_roller`). Restart Splunk. The app ships
    **no index definitions** — see step 2.
 
-2. **Create the indexes cluster-wide** (operator task; the app implies
-   nothing): `bucket_roller` (audit-log/HEC target — required for the views)
-   and, only if you use the replication-trend feature,
-   `bucket_roller_snapshot`. Create them in Splunk Web (Settings → Indexes —
-   via the search head/cluster manager so the definition reaches all peers) or
-   via REST `POST /data/indexes/<name>` per your cluster process. Exact
-   stanzas + citations: [docs/app.md](docs/app.md).
+2. **Create the indexes — from the app (UI-only, zero file edits).** Open
+   **Bucket Roller → Setup** and press *Create bucket_roller +
+   bucket_roller_snapshot indexes* (idempotent; on an indexer cluster use
+   your cluster process so the definition reaches all peers). No-JS/CLI
+   equivalent, same actions as the splunk user on the instance:
+   `| bucket_roller_setup -action create_indexes`. The app ships **no index
+   definitions** and no retention guess — retention is operator policy.
 
-3. **HEC token:** Splunk Web → Settings → Data → HTTP Event Collector → New,
-   scoped to `bucket_roller`; put the token in the app's config file
-   `$SPLUNK_HOME/etc/apps/bucket_roller/conf/bucket-roller.conf` (copy it
-   from `conf/bucket-roller.conf.example`; keep mode 600 — it holds the
-   token) as `hec_url`/`hec_token`, or pass `--hec-url`/`--hec-token`.
+3. **Optional: local HEC input for remote forwarding.** Also from the Setup
+   view (*Create local HEC token*) or `| bucket_roller_setup -action
+   create_hec`: creates the input `bucket_roller_app` scoped to
+   `bucket_roller`; the CLI/worker **auto-discover** its token — nothing to
+   copy, no config file. NOT required: event ingestion defaults to
+   on-instance `splunk add oneshot` (zero configuration). Advanced only:
+   `hec_url`/`hec_token` may still be set via `<app>/conf/bucket-roller.conf`
+   or `--hec-url`/`--hec-token` for a DIFFERENT remote collector.
 
 That is the whole install. The worker is **auto-spawned**: every time a job
 is queued (Start Migration view, the `bucket_roller_queue` search command, or
@@ -194,8 +197,9 @@ bucket-roller --test-mode --index mytestindex            # defaults: 3 x 200
 bucket-roller --test-mode -i mytestindex --test-buckets 5 --test-events 500
 ```
 
-- Requires HEC (`hec_url`+`hec_token`) — the ingest transport; your token
-  must allow the target index.
+- Ingestion is on-instance `splunk add oneshot` by DEFAULT (zero config);
+  HEC (`hec_url`+`hec_token`) is the OPTIONAL remote path — if configured,
+  your token must allow the target index.
 - The index must exist already; a missing selection is a usage error.
 - Loud banner + `type yes` confirmation before any write (`--yes` skips the
   prompt, the banner stays).
@@ -221,16 +225,16 @@ bucket-roller --test-mode -i mytestindex --test-buckets 5 --test-events 500
 | `--lock-file PATH` | `BUCKET_ROLLER_LOCK_FILE` | `lock_file` | `<app dir>/state/bucket-roller.lock` | Concurrency lock |
 | `--config FILE` | — | — | `<app dir>/conf/bucket-roller.conf` (optional) | Config file (safe `key=value` parse, never eval'd) |
 | *(app dir)* | `BUCKET_ROLLER_HOME` | — | the app folder (`$SPLUNK_HOME/etc/apps/bucket_roller`) | App root; all scripts derive it from their own location (`bin/..`) — everything tool-written lives under it (`conf/ log/ state/`) |
-| `--hec-url URL` | `BUCKET_ROLLER_HEC_URL` | `hec_url` | — | HEC endpoint (enables JSON event logging) |
-| `--hec-token TOKEN` | `BUCKET_ROLLER_HEC_TOKEN` | `hec_token` | — | HEC token |
-| `--hec-index NAME` | `BUCKET_ROLLER_HEC_INDEX` | `hec_index` | `bucket_roller` | Index for HEC events |
+| `--hec-url URL` | `BUCKET_ROLLER_HEC_URL` | `hec_url` | — | OPTIONAL remote HEC endpoint (default ingestion is on-instance `splunk add oneshot`; auto-discovery fills token+URL from the `bucket_roller_app` input) |
+| `--hec-token TOKEN` | `BUCKET_ROLLER_HEC_TOKEN` | `hec_token` | — | OPTIONAL HEC token (auto-discovered from the Setup-view-created input) |
+| `--hec-index NAME` | `BUCKET_ROLLER_HEC_INDEX` | `hec_index` | `bucket_roller` | Index for ingested events (also the oneshot target) |
 | `--roll-wait SECONDS` | `BUCKET_ROLLER_ROLL_WAIT` | `roll_wait` | `10` | Max wait for hot buckets to roll (polls) |
 | `--requested-via V` | `BUCKET_ROLLER_REQUESTED_VIA` | — | `cli` | Audit provenance tag (`cli`/`app`; the app's worker passes the job's value) |
 | `--job-id ID` | `BUCKET_ROLLER_JOB_ID` | — | — | Queue job id stamped on audit events (app-triggered runs) |
 | `--hec-spool-dir DIR` | `BUCKET_ROLLER_HEC_SPOOL_DIR` | — | `<log-file dir>/bucket_roller.hec-spool` | Spool dir for undeliverable HEC events; an explicitly empty value disables spooling |
 | `--as-root` | `BUCKET_ROLLER_AS_ROOT` | `as_root` | off | OPTIONAL root edge-case path (systemctl stop/start, Restart= masking, chown safety net). Requires sudo. |
 | `--splunk-service UNIT` | `BUCKET_ROLLER_SPLUNK_SERVICE` | `splunk_service` | `Splunk` | systemd unit used by `--as-root` |
-| `--test-mode` | `BUCKET_ROLLER_TEST_MODE` | `test_mode` | off | Seed synthetic legacy buckets into an explicitly selected, EXISTING index (online; never creates indexes; requires HEC; mutually exclusive with `--as-root`) |
+| `--test-mode` | `BUCKET_ROLLER_TEST_MODE` | `test_mode` | off | Seed synthetic legacy buckets into an explicitly selected, EXISTING index (online; never creates indexes; oneshot default / HEC optional; mutually exclusive with `--as-root`) |
 | `--test-buckets N` | `BUCKET_ROLLER_TEST_BUCKETS` | `test_buckets` | `3` | Warm-bucket cycles to produce in test mode |
 | `--test-events M` | `BUCKET_ROLLER_TEST_EVENTS` | `test_events` | `200` | Synthetic events per cycle (`sourcetype=bucket_roller:testdata`) |
 | `-m, --multi` | `BUCKET_ROLLER_MULTI` | `multi` | off | Multi-select mode |
@@ -250,11 +254,19 @@ above; the polling technique itself is an inference from that naming, labeled
 as such in the code). If hot buckets are still present after the timeout, it
 proceeds with a warning rather than blocking.
 
-## HEC logging (optional)
+## Event ingestion (default: on-instance oneshot; optional: HEC)
 
-When `--hec-url` + `--hec-token` are set (or configured), every log line is
-also emitted as a JSON event to `<url>/services/collector/event` with
-`Authorization: Splunk <token>`:
+**Default (v2.6.0, zero configuration):** every event is delivered on-instance
+via `splunk add oneshot <file> -index bucket_roller -sourcetype
+bucket_roller:cli`, run as the splunk user (no auth needed for local
+requests — verified on Splunk 9.2). Undeliverable events (Splunk stopped, CLI
+missing) are spooled to `<app>/state/spool/oneshot.ndjson` and re-delivered on
+a later successful run.
+
+**Optional remote forwarding (HEC):** when `--hec-url` + `--hec-token` are set
+(or configured / auto-discovered from the `bucket_roller_app` input), events
+go to `<url>/services/collector/event` with `Authorization: Splunk <token>`
+instead (3 attempts with short backoff, then spool + WARN):
 
 ```json
 {"time":1733800000,"host":"indexer-01","index":"bucket_roller",
@@ -276,7 +288,8 @@ Two complementary trails, by design:
 
 1. **Local file log** (`--log-file`, default `<app dir>/log/bucket_roller.log`) —
    always written, never lost. Source of truth.
-2. **HEC events** (`index=bucket_roller`, sourcetype `bucket_roller:cli`) —
+2. **Ingested events** (`index=bucket_roller`, sourcetype `bucket_roller:cli`;
+   oneshot by default, HEC when configured) —
    the searchable trail in Splunk, surfaced by the app's Overview / Run
    History / **Audit Trail** views. Events are audit-rich since v2.2.0:
    `run_start` carries `operator` (effective user, `SUDO_USER` under sudo),
