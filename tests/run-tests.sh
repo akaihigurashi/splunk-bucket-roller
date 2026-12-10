@@ -2132,6 +2132,29 @@ run_test "37. bucket_roller_setup CSC (actions + status)"        test_setup_csc
 run_test "38. CSC test-mode validation + job schema"             test_csc_testmode_validation
 run_test "39. worker test-mode argv passthrough + re-validation" test_worker_testmode_argv
 
+# ----------------------------------------------------------------------------
+# Test 40: custom webapp nav markup in all six views (steer 8)
+# ----------------------------------------------------------------------------
+test_nav_markup() {
+    local f v n_p n_a
+    for f in "$APP_DIR"/default/data/ui/views/*.xml; do
+        v="$(basename "$f" .xml)"
+        grep -q 'class="br-nav"' "$f" || { printf '  %s: no br-nav\n' "$v" >&2; return 1; }
+        n_p="$(grep -o 'class="br-nav-pill[ "]' "$f" | wc -l)"
+        [[ $n_p -eq 6 ]] || { printf '  %s: %d pills (want 6)\n' "$v" "$n_p" >&2; return 1; }
+        n_a="$(grep -o 'class="br-nav-pill active"' "$f" | wc -l)"
+        [[ $n_a -eq 1 ]] || { printf '  %s: %d active pills (want 1)\n' "$v" "$n_a" >&2; return 1; }
+        # the nav must NOT use <nav> tags: the 9.2 sanitizer strips them
+        grep -q '<nav' "$f" && { printf '  %s: <nav> tag (sanitizer strips it)\n' "$v" >&2; return 1; }
+    done
+    # chrome escape hatch present + documented
+    grep -q 'webapp-chrome.css' "$APP_DIR/appserver/static/application.css" \
+        || { printf '  webapp-chrome import missing from application.css\n' >&2; return 1; }
+    return 0
+}
+
+run_test "40. custom webapp nav in all six views + chrome escape" test_nav_markup
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

@@ -45,9 +45,22 @@ the ingestion rework (oneshot default, HEC optional).
   remain. Mechanism note: Splunk 9.2 Simple XML strips `<script>`/`<link>` and
   does **not** autoload `application.css`, so each view loads the theme via an
   inline `<style>` `@import` (verified live on 9.2.1).
-- **Version:** `SCRIPT_VERSION` + `app.conf` → 2.6.0. Tests: 39 passed (new:
+- **Custom in-view navigation (steer 8):** every view now carries a Calaguard
+  nav bar (logo left, view pills with an aubergine-fill + red-underline active
+  state, version + Splunk-home right) rendered inside the view markup, so the
+  app navigates like a standalone webapp instead of through Splunk's app-nav
+  dropdown. Splunk's global chrome (`#header.splunk-header`) is hidden inside
+  the app via `css/webapp-chrome.css` (selectors verified live on 9.2.1); if a
+  future Splunk changes them the bar simply remains and the custom nav keeps
+  working. **Escape hatch:** delete the one `@import url("css/webapp-chrome.css");`
+  line in `application.css` to keep Splunk's chrome (env-style toggle is not
+  possible: Simple XML ships no JS on this build). `<nav>` tags are avoided in
+  views — the 9.2 sanitizer strips them (verified live); the nav is a
+  `div role="navigation"`. `nav/default.xml` stays valid for deep links.
+- **Version:** `SCRIPT_VERSION` + `app.conf` → 2.6.0. Tests: 41 passed (new:
   37 setup-CSC actions/status, 38 CSC test-mode validation + job schema,
-  39 worker test-mode argv passthrough + knob re-validation).
+  39 worker test-mode argv passthrough + knob re-validation, 40 nav markup
+  guard). Suite: 41 passed.
 
 ## v2.5.0
 

@@ -8,11 +8,21 @@
     <panel>
       <html>
         <style>@import url("/static/app/bucket_roller/application.css");</style>
-        <div class="br-header">
-          <img class="br-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
-          <div class="br-header-text">
-            <span class="br-eyebrow">Bucket Roller</span>
-            <span class="br-header-title">Run History</span>
+        <div class="br-nav" role="navigation" aria-label="Bucket Roller">
+          <a class="br-nav-brand" href="/app/bucket_roller/overview" aria-label="calaguard">
+            <img class="br-nav-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          </a>
+          <div class="br-nav-pills">
+            <a class="br-nav-pill" href="/app/bucket_roller/overview">overview</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/start_migration">start migration</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/migration_progress">progress</a>
+            <a class="br-nav-pill active" href="/app/bucket_roller/run_history">run history</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/audit">audit</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
+          </div>
+          <div class="br-nav-meta">
+            <span class="br-nav-version">v2.6.0</span>
+            <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
       </html>

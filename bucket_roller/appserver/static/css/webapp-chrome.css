@@ -1,0 +1,28 @@
+/* ============================================================================
+ * Bucket Roller — webapp chrome escape hatch (steer 8).
+ *
+ * These rules hide Splunk's GLOBAL top chrome (#header.splunk-header - the
+ * brand bar + app-nav dropdown) inside the app's views so the view area owns
+ * the full page and the custom in-view nav (.br-nav) is the only navigation.
+ *
+ * DEGRADE SAFELY: selectors verified live on Splunk 9.2.1 (2026-12-10). If a
+ * future Splunk changes them, the global bar simply REMAINS - the custom nav
+ * keeps working either way (nothing else depends on these rules).
+ *
+ * ESCAPE HATCH ("keep Splunk's chrome"): remove the ONE line
+ *   @import url("css/webapp-chrome.css");
+ * from application.css (deploy-time toggle; conceptually
+ * BUCKET_ROLLER_WEBAPP_CHROME=keep). The custom nav is unaffected.
+ * ==========================================================================*/
+
+/* The Splunk master bar (brand logo, app-nav dropdown, user menu). */
+#header.splunk-header { display: none !important; }
+
+/* Reclaim the space the fixed bar occupied (best effort; harmless if the
+   layout does not use these properties on a future version). */
+body.dashboard-dashboardpage { padding-top: 0 !important; }
+.main-section-body.dashboard-body { margin-top: 0 !important; }
+
+/* The skip-to-content anchor is visual noise once the bar is gone; keep it
+   focusable for assistive tech but out of the flow. */
+a.navSkip { position: absolute; left: -10000px; top: auto; }
