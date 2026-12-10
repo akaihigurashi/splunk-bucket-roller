@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.6.3
+
+- **brqueue / brsetup now actually dispatch on Splunk 9.2.1:** splunkd refuses
+  to exec an extension-less bash custom search command from an app's bin/
+  (live-verified: even a `#!/bin/sh; exit 0` probe leaves zero side effects,
+  dispatch dies "error code 1"), but it DOES exec a `type = python` stanza with
+  a `.py` filename (minimal probe wrote its side-effect file). Each command is
+  now a thin Python launcher (`bin/brqueue.py`, `bin/brsetup.py`) that execs the
+  existing bash adapter with argv unchanged - still exactly ONE implementation
+  of the enqueue / setup logic, nothing duplicated.
+- **Command output now parses as real columns:** the legacy CSC protocol is
+  CSV, and the stanzas' `outputheaders = <list>` attribute was never valid;
+  the adapters emitted TSV, which splunkd mis-parsed (first row eaten as a
+  field name). Both adapters now emit `header line + CSV rows` (no blank
+  line) and the stanzas set NO output-header attribute - live probe commands
+  on 9.2.1 proved the documented `outputheader = true` + blank-line form
+  SWALLOWS single-row output (renders zero results), while header+rows
+  without it renders single- and multi-row output correctly. Harness test 37
+  updated to the CSV rows, test 7 (shellcheck gate) now also covers
+  bucket_roller_setup.
+- Live-proven post-deploy on akasplunk: `| brqueue -index bucket_roller ...`
+  lands a real job file in the queue and the worker drains it; `| brsetup
+  -action status` returns its rows as proper step/result/detail columns.
+
 ## v2.6.2
 
 Fix round for the user-reported "start-migration index list + progress UI

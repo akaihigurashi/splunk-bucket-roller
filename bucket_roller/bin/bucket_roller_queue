@@ -15,8 +15,9 @@
 #   | brqueue -index main -index web [-dry_run true] [-roll_wait 15]
 #                          [-splunk_home /opt/splunk]
 #
-# Output (report-style rows, see commands.conf outputheaders):
-#   job_id <TAB> status
+# Output (v2.6.3 legacy CSC protocol): header line + CSV data rows (no blank
+# line; splunkd takes the first line as column names). Data row:
+#   <job_id>,queued   (error rows: brqueue,<code>; detail messages on stderr)
 #
 # Stanza shape verified against the commands.conf / searchbnf.conf references:
 #   https://docs.splunk.com/Documentation/Splunk/8.2.12/Admin/Commandsconf
@@ -24,6 +25,14 @@
 #   https://dev.splunk.com/enterprise/docs/devtools/customsearchcommands
 
 set -Eeuo pipefail
+
+# v2.6.3: legacy custom-search-command protocol is CSV (comma-separated, NOT
+# tab). Emit the header line once, up front, then CSV data rows - NO blank
+# line, and commands.conf deliberately does NOT set outputheader=true (that
+# documented form swallows single-row output on Splunk 9.2.1, live-verified).
+# splunkd uses this first line as the column names. Direct CLI use shows the
+# same header - harmless and self-documenting.
+printf 'job_id,status\n'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # v2.5.0: the app folder is the whole product - enqueue is a SIBLING in this
@@ -41,7 +50,7 @@ find_enqueue() {
 }
 
 enqueue="$(find_enqueue)" || {
-    printf 'brqueue\tenqueue_not_found\n'
+    printf 'brqueue,enqueue_not_found\n'
     printf 'ERROR: bucket-roller-enqueue not found next to this command; set BUCKET_ROLLER_ENQUEUE_BIN\n' >&2
     exit 1
 }
@@ -82,7 +91,7 @@ while [[ $# -gt 0 ]]; do
         -hec_index=*) HEC_INDEX="${1#*=}" ;;
         -state_dir)  [[ $# -ge 2 ]] || { echo "ERROR: -state_dir requires a value" >&2; exit 1; }; STATE_DIR="$2"; shift ;;
         -state_dir=*) STATE_DIR="${1#*=}" ;;
-        *)           printf 'brqueue\tunknown_option\n'
+        *)           printf 'brqueue,unknown_option\n'
                      printf 'ERROR: unknown option %s\n' "$1" >&2
                      exit 1 ;;
     esac
@@ -95,26 +104,26 @@ if [[ -n "$TEST_MODE_OPT" ]]; then
     if [[ "$TEST_MODE_OPT" =~ ^([1yY]|true|TRUE|yes|on)$ ]]; then TEST_MODE_ON=1
     elif [[ "$TEST_MODE_OPT" =~ ^(0|nN|no|off|false|FALSE)$ ]]; then TEST_MODE_ON=0
     else
-        printf 'brqueue\tbad_test_mode\n'
+        printf 'brqueue,bad_test_mode\n'
         printf 'ERROR: -test_mode must be true or false, got %s\n' "$TEST_MODE_OPT" >&2
         exit 2
     fi
 fi
 if [[ $TEST_MODE_ON -eq 1 ]]; then
     if [[ ${#IDX_ARGS[@]} -eq 0 ]]; then
-        printf 'brqueue\ttest_mode_requires_index\n'
+        printf 'brqueue,test_mode_requires_index\n'
         printf 'ERROR: -test_mode true requires at least one -index (the tool never creates indexes and never picks a default)\n' >&2
         exit 2
     fi
     [[ -n "$TEST_BUCKETS" ]] || TEST_BUCKETS=3
     [[ -n "$TEST_EVENTS" ]] || TEST_EVENTS=200
     if ! { [[ "$TEST_BUCKETS" =~ ^[1-9][0-9]*$ ]] && [[ "$TEST_BUCKETS" -le 50 ]]; }; then
-        printf 'brqueue\tbad_test_buckets\n'
+        printf 'brqueue,bad_test_buckets\n'
         printf 'ERROR: -test_buckets must be an integer 1..50, got %s\n' "$TEST_BUCKETS" >&2
         exit 2
     fi
     if ! { [[ "$TEST_EVENTS" =~ ^[1-9][0-9]*$ ]] && [[ "$TEST_EVENTS" -le 10000 ]]; }; then
-        printf 'brqueue\tbad_test_events\n'
+        printf 'brqueue,bad_test_events\n'
         printf 'ERROR: -test_events must be an integer 1..10000, got %s\n' "$TEST_EVENTS" >&2
         exit 2
     fi
@@ -131,17 +140,17 @@ args=("${IDX_ARGS[@]+"${IDX_ARGS[@]}"}" --requested-via app)
 [[ -n "$STATE_DIR" ]] && args+=(--state-dir "$STATE_DIR")
 
 if [[ ${#IDX_ARGS[@]} -eq 0 ]]; then
-    printf 'brqueue\tmissing_index\n'
+    printf 'brqueue,missing_index\n'
     printf 'ERROR: at least one -index is required\n' >&2
     exit 1
 fi
 
 if job_id="$("$enqueue" "${args[@]}")"; then
-    # No header row here on purpose: commands.conf `outputheaders = job_id,
-    # status` supplies the header; printing one as well would duplicate it.
-    printf '%s\tqueued\n' "$job_id"
+    # v2.6.3: the header was emitted up front (protocol); this is the single
+    # CSV data row.
+    printf '%s,queued\n' "$job_id"
 else
-    printf 'brqueue\tenqueue_failed\n'
+    printf 'brqueue,enqueue_failed\n'
     printf 'ERROR: enqueue failed (see stderr above)\n' >&2
     exit 1
 fi

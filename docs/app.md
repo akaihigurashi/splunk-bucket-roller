@@ -266,17 +266,19 @@ fallback/legacy interface; the app starts migrations.
 
 ## Custom search command: `brqueue`
 
-- Executable: `bucket_roller/bin/bucket_roller_queue` (bash; Splunk runs
-  `bin/<cmd>` with the command's arguments as argv, as the splunk user).
-  Registered in `default/commands.conf` (`filename` is looked up in the app's
-  `bin/` and cannot reference files outside it; `maxinputs=0`,
+- Entry point (v2.6.3): Splunk runs the Python launcher
+  `bucket_roller/bin/brqueue.py` (`type = python`; 9.2.1 will not exec an
+  extension-less bash CSC from an app's bin/), which execs the bash adapter
+  `bucket_roller/bin/bucket_roller_queue` with argv unchanged, as the splunk
+  user. Registered in `default/commands.conf` (`filename` is looked up in the
+  app's `bin/` and cannot reference files outside it; `maxinputs=0`,
   `run_in_preview=false` — queueing is a side effect and must not run during
-  preview; `outputheaders = job_id, status`) and documented for the Search
-  Assistant in `default/searchbnf.conf`.
+  preview; the adapter emits its own CSV header line - splunkd takes the first
+  line as column names) and documented for the Search Assistant in `default/searchbnf.conf`.
 - **bin/ safety (v2.5.0):** the app's `bin/` also carries the CLI, enqueue
   and worker executables. They are INERT as search commands: registration is
   stanza-driven — only stanzas in `commands.conf` become commands, and this
-  app declares exactly ONE (`[brqueue]`, explicit `filename`).
+  app declares exactly TWO (`[brqueue]`, `[brsetup]`, explicit `filename`s).
   Verified against the commands.conf spec ("Each stanza represents a search
   command"; `filename` is looked for in the app's `bin/`):
   <https://docs.splunk.com/Documentation/Splunk/latest/Admin/Commandsconf>.
@@ -288,8 +290,10 @@ fallback/legacy interface; the app starts migrations.
 - Usage: `| brqueue -index main [-index web] [-dry_run true] [-roll_wait 15] [-splunk_home /opt/splunk]`.
   It parses `-index` (repeatable) / `-dry_run` / `-roll_wait` / `-splunk_home`
   and delegates to `bin/bucket-roller-enqueue` (ONE enqueue implementation —
-  validation, job schema, queue writing). Output rows: `job_id <TAB> status`
-  (header comes from commands.conf `outputheaders`).
+  validation, job schema, queue writing). Output (v2.6.3 legacy-CSC protocol):
+  CSV rows under the adapter-emitted `job_id,status` header line (no blank
+  line; splunkd uses the first line as column names - do NOT add
+  `outputheader = true`, it swallows single-row output on 9.2.1).
 - **No `-hec_token` option, by design:** a token typed into a search would
   land in Splunk search history; HEC tokens come from the worker's env/config
   only. Job files in `queue/` may carry `options.hec_token` until processed

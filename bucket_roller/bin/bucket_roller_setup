@@ -7,7 +7,8 @@
 # user needs no -auth for local management requests (same trust that makes
 # `splunk add oneshot` work unprivileged).
 #
-# Actions (report rows on stdout; see commands.conf outputheaders):
+# Actions (v2.6.3 legacy CSC protocol - header line + CSV data rows on stdout,
+# no blank line; detail messages on stderr):
 #   status           show whether the app indexes + the optional HEC input
 #                    exist (DEFAULT when no -action is given)
 #   create_indexes   idempotently create bucket_roller + bucket_roller_snapshot
@@ -36,7 +37,11 @@ idx_list=(bucket_roller bucket_roller_snapshot)
 hec_input="bucket_roller_app"
 hec_index="bucket_roller"
 
-row() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+row() { printf '%s,%s,%s\n' "$1" "$2" "$3"; }
+# v2.6.3: emit the CSV header line once, up front (then CSV data rows, NO
+# blank line - see bucket_roller_queue for why outputheader=true is avoided).
+# Every row() call below is a data row; error rows included.
+printf 'step,result,detail\n'
 
 # rest_get PATH -> body on stdout, rc 0 on 2xx/3xx, 1 otherwise (code in rc2)
 rc2=0

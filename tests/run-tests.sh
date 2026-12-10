@@ -273,6 +273,7 @@ test_shellcheck() {
         "$APP_DIR/bin/bucket-roller-enqueue"
         "$APP_DIR/bin/bucket-roller-worker"
         "$APP_DIR/bin/bucket_roller_queue"
+        "$APP_DIR/bin/bucket_roller_setup"
         "$REPO_ROOT/tests/run-tests.sh"
     ) f
     for f in "${scripts[@]}"; do
@@ -622,11 +623,14 @@ test_conf_wellformed() {
     # CSC) - the app folder is the whole product; the extra executables are
     # inert as search commands (registration is stanza-driven, commands.conf
     # declares only [brqueue]).
+    # v2.6.3: + TWO thin Python launchers (brqueue.py / brsetup.py) that exec
+    # the CSC bash adapters - Splunk 9.2.1 will not exec extension-less bash
+    # CSCs from an app's bin/, but it does exec type=python .py stanzas.
     local confs bins
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
     assert_eq "$confs" "app.conf commands.conf savedsearches.conf searchbnf.conf " "shipped conf files" || return 1
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app)" || return 1
+    assert_eq "$bins" "brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app)" || return 1
     python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
               "$APP_DIR/default/savedsearches.conf" <<'PYEOF'
 import sys
@@ -1577,8 +1581,8 @@ SPLUNK_EOF
 test_selfcontained_structure() {
     local bins f hits paktok
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (all five executables, nothing else)" || return 1
-    for f in bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue; do
+    assert_eq "$bins" "brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.6.3: five bash executables + two Python CSC launchers, nothing else)" || return 1
+    for f in bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue brqueue.py brsetup.py; do
         [[ -x "$APP_DIR/bin/$f" ]] || { printf '  not executable: %s\n' "$f" >&2; return 1; }
     done
     # The old install roots are GONE (v2.5.0: no /opt tool dir, no packaging).
@@ -2043,18 +2047,18 @@ test_setup_csc() {
     # a clear not_detected row (exit 2). Either outcome is honest.
     out="$("$APP_DIR/bin/bucket_roller_setup" -action detect 2>&1)"; rc=$?
     [[ $rc -eq 0 || $rc -eq 2 ]] || { printf '  detect exit %d (want 0 or 2)\n' "$rc" >&2; return 1; }
-    { printf '%s' "$out" | grep -q $'^detect\t' || printf '%s' "$out" | grep -q $'error\tnot_detected'; } \
+    { printf '%s' "$out" | grep -q $'^detect,' || printf '%s' "$out" | grep -q $'error,not_detected'; } \
         || { printf '  detect row missing: %s\n' "$out" >&2; return 1; }
     # status: index dirs present in the fixture tree => filesystem truth (no REST)
     fx="$TMPDIR_TEST/setup-fx"
     mkdir -p "$fx/var/lib/splunk/bucket_roller" "$fx/var/lib/splunk/bucket_roller_snapshot"
     out="$(SPLUNK_HOME="$fx" "$APP_DIR/bin/bucket_roller_setup" -action status 2>&1)"; rc=$?
     [[ $rc -eq 0 ]] || { printf '  status exit %d (want 0)\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
-    printf '%s' "$out" | grep -q $'bucket_roller\tpresent' || { printf '  bucket_roller not present\n' >&2; return 1; }
-    printf '%s' "$out" | grep -q $'bucket_roller_snapshot\tpresent' || { printf '  snapshot not present\n' >&2; return 1; }
+    printf '%s' "$out" | grep -q $'bucket_roller,present' || { printf '  bucket_roller not present\n' >&2; return 1; }
+    printf '%s' "$out" | grep -q $'bucket_roller_snapshot,present' || { printf '  snapshot not present\n' >&2; return 1; }
     # the optional HEC input is absent (localhost REST unreachable in tests =>
     # reported missing, which is the honest degraded answer)
-    printf '%s' "$out" | grep -q $'bucket_roller_app\tmissing' || { printf '  hec input row wrong\noutput:\n%s\n' "$out" >&2; return 1; }
+    printf '%s' "$out" | grep -q $'bucket_roller_app,missing' || { printf '  hec input row wrong\noutput:\n%s\n' "$out" >&2; return 1; }
     return 0
 }
 

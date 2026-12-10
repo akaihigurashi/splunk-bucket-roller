@@ -427,7 +427,9 @@ The tool prints two things at the end:
 tests/run-tests.sh   # plain bash harness (fixtures built in-test)
 shellcheck bucket_roller/bin/bucket-roller bucket_roller/bin/bucket-roller-enqueue \
     bucket_roller/bin/bucket-roller-worker bucket_roller/bin/bucket_roller_queue \
-    tests/run-tests.sh
+    bucket_roller/bin/bucket_roller_setup tests/run-tests.sh
+# (bin/brqueue.py + bin/brsetup.py are Python launchers - shellcheck is
+#  shell-only; they are covered by `python3 -m py_compile`.)
 ```
 
 ## License
