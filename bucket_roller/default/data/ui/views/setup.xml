@@ -4,7 +4,12 @@
        same actions on-instance via the brsetup search command
        (the no-JS path - Splunk 9.2 strips <script> from Simple XML panels,
        verified live). Branding via the inline <style> @import channel (see
-       overview.xml note) + aubergine band. -->
+       overview.xml note) + aubergine band.
+     v2.7.0: HEC removed from the UI per user decision 2026-12-10 - the
+       create_hec button/link/status/SPL line are gone. HEC remote forwarding
+       remains fully available via CLI/SPL (advanced): the hec-url / hec-token
+       CLI flags, brsetup -action create_hec, worker token auto-discovery -
+       all code untouched, discoverable from docs/app.md + CHANGELOG only. -->
   <row>
     <panel>
       <html>
@@ -22,7 +27,7 @@
             <a class="br-nav-pill active" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v2.6.4</span>
+            <span class="br-nav-version">v2.7.0</span>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
@@ -43,7 +48,7 @@
   </row>
   <row>
     <panel>
-      <title>2. Create the indexes (and optionally a local HEC input)</title>
+      <title>2. Create the indexes</title>
       <html>
         <div id="br-setup">
           <p>This app ships <strong>no index definitions</strong>. Create them here -
@@ -51,7 +56,7 @@
           <div class="br-optgroup">
             <h4>read-only (safe)</h4>
             <ul class="br-opts">
-              <li><code class="br-mono">status</code> - the default action: shows whether both indexes and the optional HEC input exist.</li>
+              <li><code class="br-mono">status</code> - the default action: shows whether both indexes exist.</li>
               <li><code class="br-mono">detect</code> - resolves the Splunk base dir (table below).</li>
             </ul>
           </div>
@@ -59,29 +64,22 @@
             <h4>creates (idempotent)</h4>
             <ul class="br-opts">
               <li><code class="br-mono">create_indexes</code> - creates <code class="br-mono">bucket_roller</code> + <code class="br-mono">bucket_roller_snapshot</code> if missing. On an indexer cluster, create via your cluster process so the definition reaches all peers.</li>
-              <li><span class="br-icon">(!)</span> <code class="br-mono">create_hec</code> - creates a LOCAL HEC input <code class="br-mono">bucket_roller_app</code> (scoped to <code class="br-mono">bucket_roller</code>): an extra ingest listener on this instance. Optional - NOT required: ingestion defaults to on-instance <code class="br-mono">splunk add oneshot</code>, zero configuration. The CLI/worker auto-discover the token.</li>
             </ul>
           </div>
           <p>
             <button type="button" id="br-setup-indexes" class="br-cta">Create bucket_roller + bucket_roller_snapshot indexes</button>
           </p>
           <p id="br-setup-status-indexes" class="br-status br-info"><span class="br-icon">(i)</span><span>The result of the last create_indexes run appears here.</span></p>
-          <p style="margin-top:12px;">
-            <button type="button" id="br-setup-hec" class="br-btn-secondary">Create local HEC input (optional - for remote forwarding)</button>
-          </p>
-          <p id="br-setup-status-hec" class="br-status br-info"><span class="br-icon">(i)</span><span>The result of the last create_hec run appears here.</span></p>
           <p class="br-hint">No-JS route (this build strips &lt;script&gt;, so the buttons above
           may not respond): click an action link below - it opens the same command in a
           search - or run the SPL directly (same actions as the splunk user on the instance):</p>
           <p>
             <a class="br-btn-secondary" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20create_indexes">run create_indexes in search</a>
-            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20create_hec">run create_hec in search</a>
             <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20status">run status in search</a>
             <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20detect">run detect in search</a>
           </p>
           <pre class="br-mono">| brsetup -action status
 | brsetup -action create_indexes
-| brsetup -action create_hec
 | brsetup -action detect</pre>
           <script src="/static/app/bucket_roller/js/setup.js"></script>
         </div>
@@ -117,12 +115,6 @@
         after an existing index and press Run - synthetic legacy buckets appear (ingestion
         via on-instance <code class="br-mono">splunk add oneshot</code>; no configuration).
         The dashboards populate from the same zero-config ingestion.</p>
-        <p><em>Advanced (optional):</em> for remote HEC forwarding to a
-        DIFFERENT collector, <code>hec_url</code>/<code>hec_token</code> may
-        still be set in <code>&lt;app&gt;/conf/bucket-roller.conf</code>
-        (copy from <code>conf/bucket-roller.conf.example</code>) or via
-        <code>--hec-url</code>/<code>--hec-token</code>. This is never
-        required for the standard on-instance path.</p>
       </html>
     </panel>
   </row>

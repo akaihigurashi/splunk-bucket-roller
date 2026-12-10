@@ -1,5 +1,40 @@
 # Changelog
 
+## v2.7.0
+
+Start Migration interaction rework + HEC out of the UI (steers 2026-12-10;
+user on v2.6.4: "it says to select, but when i click on an index it just
+opens the search"):
+
+- **Legacy-only migration-candidate list:** step 1 now queries dbinspect
+  (index=* all-time - unscoped returns 0 rows and rows are time-range
+  filtered, v2.6.2 quirks) and lists ONLY indexes that actually carry stray
+  legacy-format buckets: system indexes (^_*) never appear, legacy = the
+  directory-name pattern matched in `path` (dbinspect's bucketId is
+  "index~gen~GUID", NOT the dir name - live-verified), plus a per-index
+  count column and an honest empty state ("nothing to migrate - all buckets
+  carry the GUID suffix") via an appendpipe message row (mechanism
+  probe-verified).
+- **Honest interaction model, zero selection copy:** 9.2.1 dashboards cannot
+  render clickable per-row links - two probe rounds on akasplunk proved URL
+  cells (absolute + relative), link-named fields, eval'd html, drilldowns and
+  the event-panel renderer ALL come out inert. Step 1 is now explicitly
+  informational; step 2 is ONE accent-red static anchor (the only proven-
+  clickable mechanism) preloading `| brqueue -index -dry_run true`: type or
+  paste one index name after -index, review, Run. All "pick/select" copy
+  killed; one-line flow explanation added.
+- **HEC removed from the UI** per user decision 2026-12-10: Start Migration
+  option list (-hec_url/-hec_index/-hec_token lines) and Setup (create_hec
+  button/link/status/SPL line/advanced paragraph) no longer mention HEC.
+  HEC remote forwarding remains fully available via CLI/SPL (advanced);
+  removed from UI for now per user decision 2026-12-10 - code untouched
+  (--hec-url/--hec-token flags, brsetup -action create_hec, worker token
+  auto-discovery, spool path).
+- Harness test 44 adapted: legacy-only query assertions (SPL-string level),
+  empty-state string, no-selection-copy guard, HEC-absence guard across
+  views + setup.js (comments stripped, word-boundary tokens so "Checking"
+  cannot false-positive).
+
 ## v2.6.4
 
 Stage-c options UX on Start Migration + Setup (wording only, no behavior

@@ -2411,10 +2411,13 @@ test_splunk_home_detection() {
 run_test "43. resolve_splunk_home order + validation + error text" test_splunk_home_detection
 
 # ----------------------------------------------------------------------------
-# Test 44: JS-free functional controls (v2.6.0 fast-ship): the Start Migration
-# view must work with <script> stripped - search-populated multiselect, ARM-
-# gated Submit-driven queue panel search; Setup view exposes the CSC actions
-# as clickable search-app links + a server-side detect panel.
+# Test 44: JS-free functional controls: the views must work with <script>
+# stripped AND without form machinery. v2.7.0: Start Migration is a plain
+# dashboard - an informative legacy-only dbinspect list (no selection control:
+# 9.2.1 renders per-row links inert, probe-verified 2026-12-10) + ONE static
+# anchor preloading the brqueue dry-run command; Setup exposes the CSC actions
+# as clickable search-app links + a server-side detect panel; HEC is out of
+# the rendered UI (user decision 2026-12-10; CLI/CSC code keeps it).
 # ----------------------------------------------------------------------------
 test_jsfree_view_controls() {
     local sm="$APP_DIR/default/data/ui/views/start_migration.xml"
@@ -2441,6 +2444,41 @@ test_jsfree_view_controls() {
     grep -q 'href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20detect"' "$su" \
         || { printf '  setup detect link missing\n' >&2; return 1; }
     grep -q '| brsetup -action detect' "$su" || { printf '  setup detect panel search missing\n' >&2; return 1; }
+    # v2.7.0: legacy-only migration-candidate list (SPL-string level per the
+    # steer): dbinspect scoped all-time, system indexes excluded, legacy = the
+    # dir-name pattern matched in PATH (bucketId is index~gen~GUID, NOT the
+    # dir name - live probe 2026-12-10), honest empty-state message row.
+    grep -qF 'dbinspect index=*' "$sm" \
+        || { printf '  start_migration lost the dbinspect legacy-only list\n' >&2; return 1; }
+    grep -qF 'NOT match(index, "^_")' "$sm" \
+        || { printf '  start_migration legacy list does not exclude system indexes\n' >&2; return 1; }
+    grep -qF 'match(path, "/(db|rb|tb)_[0-9]+_[0-9]+_[0-9]+$")' "$sm" \
+        || { printf '  start_migration legacy list does not match the dir-name pattern in path\n' >&2; return 1; }
+    grep -qF 'nothing to migrate' "$sm" \
+        || { printf '  start_migration lost its honest empty state\n' >&2; return 1; }
+    # no dead selection affordance copy in the rendered view markup
+    for v in "$APP_DIR"/default/data/ui/views/*.xml; do
+        python3 -c 'import re,sys; sys.stdout.write(re.sub(r"<!--.*?-->", "", open(sys.argv[1]).read(), flags=re.S))' "$v" \
+            | grep -qiE 'pick one|select an index|select one of' \
+            && { printf '  %s ships dead selection copy\n' "$v" >&2; return 1; }
+    done
+    # HEC is OUT of the rendered UI (user decision 2026-12-10): zero HEC
+    # tokens in view markup + setup.js code (both comment-stripped; the token
+    # list is word-boundaried so "Checking" cannot false-positive). Code/CLI/
+    # CSC keep HEC untouched (brsetup create_hec, --hec-* flags, spool path).
+    local hector='\bHEC\b|\bcreate_hec\b|\bhec_url\b|\bhec_token\b|\bhec-url\b|\bhec-token\b|\bhec-index\b'
+    for v in "$APP_DIR"/default/data/ui/views/*.xml; do
+        python3 -c 'import re,sys; sys.stdout.write(re.sub(r"<!--.*?-->", "", open(sys.argv[1]).read(), flags=re.S))' "$v" \
+            | grep -qiE "$hector" \
+            && { printf '  %s still ships HEC UI references\n' "$v" >&2; return 1; }
+    done
+    python3 -c 'import re,sys
+s = open(sys.argv[1]).read()
+s = re.sub(r"/\*.*?\*/", "", s, flags=re.S)
+s = re.sub(r"//[^\n]*", "", s)
+sys.stdout.write(s)' "$APP_DIR/appserver/static/js/setup.js" \
+        | grep -qiE "$hector" \
+        && { printf '  setup.js still ships HEC wiring\n' >&2; return 1; }
     return 0
 }
 

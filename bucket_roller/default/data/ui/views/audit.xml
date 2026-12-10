@@ -9,10 +9,10 @@
     search command) and falls back to an explicit marker when no run_start is
     inside the search window.
 
-    Field extraction: HEC events carry a NESTED "event" object and bare
+    Field extraction: ingested events carry a NESTED "event" object and bare
     `| spath` does NOT flatten it on 9.2.x (live repro 2026-12-10), so every
     query below extracts explicit keys with `| spath output=<f> path=event{}.k`
-    (proven live on the lab build). Schema: see overview.xml comment; HEC
+    (proven live on the lab build). Schema: see overview.xml comment; ingest
     metadata keys documented in "Format events for HTTP Event Collector":
     https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector)
 
@@ -36,7 +36,7 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v2.6.4</span>
+            <span class="br-nav-version">v2.7.0</span>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>

@@ -92,8 +92,9 @@ splunk user on the instance; both idempotent):
 | `bucket_roller` | CLI/worker event ingestion target (the dashboards read it) | required for the app views + dashboards |
 | `bucket_roller_snapshot` | replication-trend snapshots written by the scheduled search `bucket_roller_replication_snapshot` | only if you use the trend feature; until it exists that schedule errors harmlessly |
 
-Setup actions (Setup view buttons == SPL below; no config files, no tokens
-to copy):
+Setup actions (SPL below; the Setup view offers status/create_indexes/
+detect - `create_hec` is SPL/CLI-only since v2.7.0; no config files, no
+tokens to copy):
 
 ```
 | brsetup -action status
@@ -123,6 +124,10 @@ optional `create_hec` action creates the HEC input `bucket_roller_app`
 auto-discover its token from `splunk_httpinput/local/inputs.conf` — nothing
 to copy. Advanced only: `hec_url`/`hec_token` via `<app dir>/conf/bucket-roller.conf`,
 env vars, or `--hec-url`/`--hec-token` for a DIFFERENT remote collector.
+
+> HEC remote forwarding remains fully available via CLI/SPL (advanced);
+> removed from the UI for now per user decision 2026-12-10 (the Setup view
+> no longer offers `create_hec`; the command still works from a search).
 
 ## Views
 
@@ -231,15 +236,19 @@ Collector), install the tool folder on each instance and start the worker
 backup first, one instance at a time, dry-run first). The CLI is the
 fallback/legacy interface; the app starts migrations.
 
-### Start Migration (`start_migration.xml`) — queue bridge UI
+### Start Migration (`start_migration.xml`) — queue bridge UI (v2.7.0)
 
-- Index multi-select populated from `| dbinspect` (via splunkjs SearchManager),
-  dry-run checkbox (default on), and ONE accent-red **Queue Migration** CTA
-  (brand rule: a single CTA per view) that dispatches
-  `| brqueue -index ... [-dry_run true]`.
-- Shows the returned `job_id` + links to Run History / Migration Progress, and
-  a "job status" panel reading recent `bucket_roller:cli` events for the
-  `job_id` (worker emits `job_start`/`job_step`/`job_end`).
+- Migration-candidate list populated server-side from `dbinspect` (all-time,
+  system indexes excluded): ONLY indexes carrying stray legacy-format bucket
+  dirs (path-pattern match — `bucketId` is `index~gen~GUID`, not the dir
+  name), with a per-index count and an honest empty state ("nothing to
+  migrate"). Rows are INFORMATIONAL: 9.2.1 renders per-row links inert
+  (probe-verified 2026-12-10), so there is no selection control and no
+  "pick/select" copy.
+- ONE accent-red CTA (brand rule: a single CTA per view): a static anchor
+  opening the Search app preloaded with `| brqueue -index -dry_run true`;
+  the operator types/pastes one index name after `-index`, reviews, presses
+  Run. The view links to Run History / Migration Progress.
 - Branding: Calaguard logo header, ridge-contour hero band (decoration only,
   never behind running text), snow ground / granite ink / aubergine headers,
   Archivo UI + JetBrains Mono for SPL blocks, hairline cards.

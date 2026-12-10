@@ -6,25 +6,34 @@
     <fieldset>/<input> form controls make the client dashboard renderer throw
     "Already have instance with id: submit" (registerInstance/
     _updateSubmitButton) mid-materialization; the view then stays on
-    "Loading..." forever. Verified with submitButton=true AND removed, one
-    fieldset and three: the form-control machinery itself is the trigger.
-    This view is therefore a PLAIN DASHBOARD: search-populated tables plus
-    per-row drilldown links into the Search app. Works with zero JS (the
+    "Loading..." forever. This view is therefore a PLAIN DASHBOARD: search-
+    populated tables plus STATIC html anchors. Works with zero JS (the
     sanitizer strips <script> anyway) and zero form machinery.
 
-    QUEUE PATH (link-field and drilldown-link both render as inert TEXT on
-    9.2.1 - live repro 2026-12-10 - so the action is a STATIC anchor, the
-    same proven pattern the setup view uses): an html-panel link opens the
-    Search app preloaded with "| brqueue -index -dry_run true" - a DRY RUN
-    (the enqueue default WITHOUT -dry_run is a REAL run, so the preload makes
-    the safe path the literal one). The operator types one index from the
-    list above and presses Run; a REAL run is a deliberate edit (true ->
-    false, backup first). The auto-spawned bucket-roller-worker (splunk
-    user) drains the queue directory; watch it on the progress view. No
-    network listener involved anywhere.
+    INTERACTION MODEL (v2.7.0, steer 2026-12-10 - user on v2.6.4: "it says to
+    select, but when i click on an index it just opens the search"). The old
+    "(pick one)" list implied a selection control this build cannot render.
+    PROBE EVIDENCE (throwaway br_probe_links view, akasplunk 9.2.1, two rounds
+    2026-12-10): URL-in-cell (absolute AND relative), a field named "link",
+    eval'd <a> html, drilldown/link fields (earlier repro) and the <event>
+    panel renderer ALL come out as inert text or zero rows; ONLY static html
+    anchors are clickable. Hence the honest model: step 1 is an INFORMATIONAL
+    legacy-only list (no selection copy anywhere), step 2 is the ONE proven-
+    clickable action - a static anchor preloading "| brqueue -index -dry_run
+    true". The operator types/pastes one index name from step 1, reviews the
+    command, presses Run.
 
-    Brand rules: ONE accent-red CTA per view (none here - the drilldown links
-    are the action; warnings never rely on color alone); calm, precise voice.
+    LEGACY-ONLY LIST (v2.7.0): dbinspect scoped "index=* | where NOT
+    match(index, "^_")", ALL-TIME (unscoped dbinspect returns 0 rows and rows
+    are time-range filtered - v2.6.2 live quirks). Legacy = the DIRECTORY-NAME
+    pattern in path: dbinspect's bucketId is "<index>~<gen>~<GUID>", NOT the
+    dir name (live probe 2026-12-10), so the match runs on path. Empty state =
+    an appendpipe message row (mechanism probe-verified 2026-12-10: fires only
+    when the main side is empty). Caveat: dbinspect lists LOADED buckets; the
+    CLI's filesystem scan (db/ + colddb/) is authoritative for a run.
+
+    Brand rules: ONE accent-red CTA per view (the step-2 queue anchor);
+    warnings never rely on color alone; calm, precise voice.
   -->
   <row>
     <panel>
@@ -43,7 +52,7 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v2.6.4</span>
+            <span class="br-nav-version">v2.7.0</span>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
@@ -78,29 +87,48 @@
   </row>
   <row>
     <panel>
-      <title>1 - Indexes on this instance (pick one for step 2)</title>
+      <title>1 - Migration candidates: indexes with stray legacy buckets</title>
       <table>
         <search>
-          <query>| rest /services/data/indexes | eval idx=title | where NOT match(idx, "^_") | table idx | sort idx</query>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| where match(path, "/(db|rb|tb)_[0-9]+_[0-9]+_[0-9]+$")
+| stats count AS legacy_buckets BY index
+| eval note=""
+| appendpipe [ stats count | where count=0 | eval index="(none)", legacy_buckets=0, note="nothing to migrate - all buckets carry the GUID suffix" ]
+| table index legacy_buckets note
+| sort - legacy_buckets</query>
           <earliest>0</earliest>
           <latest></latest>
         </search>
-        <option name="count">25</option>
+        <option name="drilldown">none</option>
       </table>
     </panel>
   </row>
   <row>
     <panel>
-      <title>2 - Queue a job: open the search, name the index, press Run</title>
       <html>
-        <p><a href="/app/search/search?q=%7C%20brqueue%20-index%20-dry_run%20true">Open the queue
-        search</a> - preloaded with <code class="br-mono">| brqueue -index -dry_run true</code>,
-        a DRY RUN: type one of the indexes above after <code class="br-mono">-index</code> and
-        press <strong>Run</strong> to enqueue ONE job. A dry run only previews the plan - it
-        changes nothing. For a REAL run change <code class="br-mono">true</code> to
-        <code class="br-mono">false</code> deliberately: backup or snapshot first, one
-        instance at a time. The auto-spawned worker drains the queue directory within
-        seconds; follow it on
+        <p class="br-hint">Informational list - the rows are NOT controls (Splunk
+        9.2.1 renders per-row links inert; the queue action is the single link
+        in step 2). System indexes (<code class="br-mono">^_*</code>) are never
+        listed. dbinspect reports loaded buckets; the CLI's filesystem scan
+        (db/ + colddb/) is authoritative for what a run would do.</p>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>2 - Queue a job: one link opens the pre-filled search</title>
+      <html>
+        <p><a class="br-cta" href="/app/search/search?q=%7C%20brqueue%20-index%20-dry_run%20true">Queue a migration search</a>
+        - the Search app opens with <code class="br-mono">| brqueue -index -dry_run true</code>
+        already loaded: type (or paste) ONE index name from the table above right
+        after <code class="br-mono">-index</code>, review the command, then press
+        <strong>Run</strong> to enqueue ONE job. The preloaded form is a DRY RUN -
+        it only previews the plan, it changes nothing.</p>
+        <p>For a REAL run change <code class="br-mono">true</code> to
+        <code class="br-mono">false</code> deliberately: backup or snapshot first,
+        one instance at a time. The auto-spawned worker drains the queue directory
+        within seconds; follow it on
         <a href="/app/bucket_roller/migration_progress">progress</a> and
         <a href="/app/bucket_roller/run_history">run history</a>.</p>
       </html>
@@ -132,9 +160,7 @@
         <div class="br-optgroup">
           <h4>advanced (usually leave alone)</h4>
           <ul class="br-opts">
-            <li><code class="br-mono">-hec_url &lt;url&gt;</code> / <code class="br-mono">-hec_index &lt;name&gt;</code> - forward seeded events to a remote HEC collector. Default: on-instance ingestion (<code class="br-mono">splunk add oneshot</code>), zero configuration.</li>
             <li><code class="br-mono">-state_dir &lt;path&gt;</code> - queue/state root. Default: <code class="br-mono">&lt;app&gt;/state</code>.</li>
-            <li>There is no <code class="br-mono">-hec_token</code> option by design: a token typed into a search would land in search history.</li>
           </ul>
         </div>
         <p class="br-hint">Jobs are files in the queue directory; the auto-spawned worker

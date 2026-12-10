@@ -1,7 +1,7 @@
 <form version="1.1" label="Bucket Roller Overview" restartKeyNone="true">
   <!--
     Bucket Roller Overview.
-    Source: CLI run events indexed via HEC (index=bucket_roller, sourcetype=bucket_roller:cli).
+    Source: CLI run events ingested on-instance (index=bucket_roller, sourcetype=bucket_roller:cli).
     The CLI sends the payload as a nested JSON "event" object. Bare "| spath"
     does NOT flatten nested objects on 9.2.x (live repro 2026-12-10), so every
     query below extracts explicit keys with "| spath output=<f> path=event{}.k"
@@ -12,7 +12,7 @@
     engine UNDECODED on this build (regex compile error -> 0 rows). The
     tiles below therefore use 'search f="*"' plus entity-free
     split/mvindex eval extraction instead of rex named groups.
-    (HEC metadata keys - time/host/source/
+    (ingest metadata keys - time/host/source/
     sourcetype/index - are documented in "Format events for HTTP Event
     Collector":
     https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector)
@@ -40,7 +40,7 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v2.6.4</span>
+            <span class="br-nav-version">v2.7.0</span>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
