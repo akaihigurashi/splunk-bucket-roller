@@ -199,7 +199,16 @@ on_exit() {
         log INFO run_end "run finished with exit status ${status}; run_id=${RUN_ID}"
     fi
     if [[ -n "$RUN_ID" && "$DRY_RUN" -eq 1 ]]; then
-        log INFO run_end "dry-run mode: no changes were made"
+        # v2.6.0 tile fix: dry-run run_end MUST carry a legacy count too, or the
+        # "Legacy buckets remaining" tile (latest run_end) renders blank after
+        # every dry-run. Counting is read-only - dry-run stays plan-only.
+        local dry_total=0 dry_n dry_i
+        for dry_i in "${SELECTED_INDEXES[@]}"; do
+            dry_n="$(count_legacy_buckets "$dry_i" 2>/dev/null || printf '0')"
+            [[ "$dry_n" =~ ^[0-9]+$ ]] || dry_n=0
+            dry_total=$((dry_total + dry_n))
+        done
+        log INFO run_end "dry-run mode: no changes were made; total_legacy_buckets=${dry_total}"
     fi
     exit "$status"
 }
@@ -1984,6 +1993,16 @@ run_test_mode() {
     fi
     echo "(Test data is identifiable via sourcetype=bucket_roller:testdata; cleanup is an operator action - see README.)"
     log INFO test_seed "test seeding complete; indexes=${SELECTED_INDEXES[*]}; legacy_buckets=${summary% }; events_posted=${seq_total}; dry_run=${DRY_RUN}"
+    # v2.6.0 tile fix: emit a run_end WITH the seeded legacy total, so the
+    # overview "Legacy buckets remaining" tile (latest run_end) reflects test
+    # runs too - not just real migrations. summary is "idx=N idx2=M " pairs.
+    local seed_total=0 seed_pair seed_n
+    for seed_pair in $summary; do
+        seed_n="${seed_pair##*=}"
+        [[ "$seed_n" =~ ^[0-9]+$ ]] || seed_n=0
+        seed_total=$((seed_total + seed_n))
+    done
+    log INFO run_end "test-mode rehearsal complete; total_legacy_buckets=${seed_total}; outcome=success; renamed=0; skipped=0; note=synthetic legacy buckets created (the real migration will rename them)"
     RUN_END_LOGGED=1   # the summary above is the run_end for this mode
     HEC_EVENT_EXTRA=""
 }

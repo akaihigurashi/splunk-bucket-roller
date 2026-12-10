@@ -1123,8 +1123,8 @@ PYEOF
     local f
     for f in "$APP_DIR"/default/data/ui/views/*.xml "$APP_DIR/appserver/static/js/start_migration.js"; do
         grep -q 'bucket_roller:cli' "$f" || continue
-        grep -q 'spath input=event' "$f" \
-            || { printf '  %s parses bucket_roller:cli without "spath input=event"\n' "$f" >&2; return 1; }
+        grep -qE 'path=event\{\}\.[a-z_]+' "$f" \
+            || { printf '  %s parses bucket_roller:cli without explicit "path=event{}.k" spath\n' "$f" >&2; return 1; }
     done
     return 0
 }
@@ -2427,6 +2427,43 @@ test_jsfree_view_controls() {
 }
 
 run_test "44. JS-free view controls (multiselect + ARM queue + setup links)" test_jsfree_view_controls
+
+# ----------------------------------------------------------------------------
+# Test 46: tile-SPL / event-builder field contract (steer 2026-12-10): every
+# `path=event{}.KEY` referenced by a view must be a key the CLI event builder
+# actually emits (grep-level contract; the nested-envelope tile bug of
+# 2026-12-10 was exactly a field-name mismatch).
+# ----------------------------------------------------------------------------
+test_tile_field_contract() {
+    local view key missing=0
+    local -a refs=() emitted=()
+    for view in "$APP_DIR"/default/data/ui/views/*.xml; do
+        while read -r key; do refs+=("$key"); done \
+            < <(python3 -c 'import re,sys; sys.stdout.write(re.sub(r"<!--.*?-->", "", open(sys.argv[1]).read(), flags=re.S))' "$view" \
+                 | grep -oE 'path=event\{\}\.[a-z_]+' | sed 's/.*\.//')
+    done
+    [[ ${#refs[@]} -gt 0 ]] || { printf '  no event{} references found in views\n' >&2; return 1; }
+    # emitted keys: build_hec_json base keys + hec_extra keys, BOTH scripts
+    while read -r key; do emitted+=("$key"); done \
+        < <(grep -ohE '"(run_id|level|action|index|bucket|guid|message)":' "$APP_DIR/bin/bucket-roller" "$APP_DIR/bin/bucket-roller-worker" | tr -d '":' | sort -u)
+    while read -r key; do emitted+=("$key"); done \
+        < <(grep -ohE '"(job_id|requested_via)":' "$APP_DIR/bin/bucket-roller-worker" | tr -d '":' | sort -u)
+    while read -r key; do emitted+=("$key"); done \
+        < <(grep -ohE 'hec_extra ([a-z_]+) ' "$APP_DIR/bin/bucket-roller" "$APP_DIR/bin/bucket-roller-worker" | awk '{print $2}' | sort -u)
+    for key in "${refs[@]}"; do
+        printf '%s\n' "${emitted[@]}" | grep -qx "$key" \
+            || { printf '  view references event{}.%s which the builder never emits\n' "$key" >&2; missing=1; }
+    done
+    [[ $missing -eq 0 ]] || return 1
+    # sanity: the tile-critical keys are referenced by overview.xml
+    grep -q 'path=event{}.action' "$APP_DIR/default/data/ui/views/overview.xml" \
+        || { printf '  overview no longer references event{}.action\n' >&2; return 1; }
+    grep -q 'path=event{}.message' "$APP_DIR/default/data/ui/views/overview.xml" \
+        || { printf '  overview no longer references event{}.message\n' >&2; return 1; }
+    return 0
+}
+
+run_test "46. tile-SPL / event-builder field contract (event{} keys)" test_tile_field_contract
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

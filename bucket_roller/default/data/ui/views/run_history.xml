@@ -1,8 +1,9 @@
 <form version="1.1" label="Bucket Roller Run History" restartKeyNone="true">
   <!--
     Run history: events by action over time + per-run summary.
-    Field extraction via "| spath" (see overview.xml comment for the HEC event
-    schema rationale). run_id correlates all events of one CLI invocation.
+    Field extraction via explicit "| spath output=... path=event{}.k" (see
+    overview.xml comment for the nested-event schema rationale). run_id
+    correlates all events of one CLI invocation.
   -->
   <row>
     <panel>
@@ -34,7 +35,7 @@
       <chart>
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
-| spath | spath input=event
+| spath output=action path=event{}.action
 | timechart count by action</query>          <earliest>-7d@h</earliest>
           <latest>now</latest>
           <refresh>5m</refresh>
@@ -50,8 +51,9 @@
       <table>
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
-| spath
-| spath input=event
+| spath output=run_id path=event{}.run_id
+| spath output=action path=event{}.action
+| spath output=message path=event{}.message
 | rex field=message "outcome=(?&lt;outcome&gt;[a-z]+)"
 | eval is_selected=if(action="index_selected", 1, null())
 | stats min(_time) as run_start max(_time) as run_last

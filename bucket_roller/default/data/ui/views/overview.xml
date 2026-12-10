@@ -2,9 +2,12 @@
   <!--
     Bucket Roller Overview.
     Source: CLI run events indexed via HEC (index=bucket_roller, sourcetype=bucket_roller:cli).
-    The CLI sends the payload as a nested JSON "event" object; "| spath" extracts its
-    keys at search time. (HEC metadata keys - time/host/source/sourcetype/index - are
-    documented in "Format events for HTTP Event Collector":
+    The CLI sends the payload as a nested JSON "event" object. Bare "| spath"
+    does NOT flatten nested objects on 9.2.x (live repro 2026-12-10), so every
+    query below extracts explicit keys with "| spath output=<f> path=event{}.k"
+    (proven live on the lab build). (HEC metadata keys - time/host/source/
+    sourcetype/index - are documented in "Format events for HTTP Event
+    Collector":
     https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector)
 
   Branding: the first html block carries the ONE reliable CSS channel for
@@ -43,10 +46,11 @@
       <single>
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
-| spath
-| spath input=event
+| spath output=action path=event{}.action
+| spath output=message path=event{}.message
 | search action="run_end"
 | rex field=message "outcome=(?&lt;outcome&gt;[a-z]+)"
+| search isnotnull(outcome)
 | sort -_time
 | head 1
 | table outcome message</query>
@@ -62,8 +66,8 @@
       <single>
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
-| spath
-| spath input=event
+| spath output=action path=event{}.action
+| spath output=run_id path=event{}.run_id
 | search action="run_start"
 | stats dc(run_id) as runs</query>
           <earliest>-24h@h</earliest>
@@ -78,10 +82,11 @@
       <single>
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
-| spath
-| spath input=event
+| spath output=action path=event{}.action
+| spath output=message path=event{}.message
 | search action="run_end"
 | rex field=message "total_legacy_buckets=(?&lt;remaining&gt;\d+)"
+| search isnotnull(remaining)
 | sort -_time
 | head 1
 | table remaining</query>
@@ -99,9 +104,14 @@
       <table>
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
-| spath
-| spath input=event
-| rename index as event_index, message as event_message
+| spath output=run_id path=event{}.run_id
+| spath output=level path=event{}.level
+| spath output=action path=event{}.action
+| spath output=ev_index path=event{}.index
+| spath output=bucket path=event{}.bucket
+| spath output=guid path=event{}.guid
+| spath output=message path=event{}.message
+| rename ev_index as event_index, message as event_message
 | table _time run_id level action event_index bucket guid event_message
 | sort -_time
 | head 50</query>
