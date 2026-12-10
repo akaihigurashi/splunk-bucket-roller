@@ -158,9 +158,13 @@ webapp (`bucket_roller/appserver/static/webapp/index.html`, opened from the
 `open webapp` anchor in every view's nav band). The webapp is vanilla
 HTML/CSS/JS with hash routing over six screens (overview art + five boxed ops
 screens); its source lives in the repo at `webapp/` and is mirrored into the
-app by `tools/sync-webapp.sh` (harness test 50 enforces sync). v2.9.0 is
-mock-data only; the real data layer (same-origin REST handler over the local
-log/state) lands in v2.9.x. The Simple-XML views keep working untouched.
+app by `tools/sync-webapp.sh` (harness test 50 enforces sync). Since v2.9.1 the
+webapp shows REAL data: one authenticated same-origin REST endpoint
+(`default/restmap.conf` -> `bin/br_api.py`) over the local log
+(`<app>/log/bucket_roller.log`, source of truth) + a filesystem scan of the
+index var dirs; an expired session bounces to login with `return_to`, and any
+endpoint failure renders an error panel — there is no mock-data fallback. The
+Simple-XML views keep working untouched.
 
 ## Views
 

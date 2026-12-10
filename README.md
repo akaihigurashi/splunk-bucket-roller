@@ -14,7 +14,9 @@ required in the standard case**.
 Besides the Simple-XML dashboards, the app ships a static webapp
 (`webapp/` in the repo, mirrored to `appserver/static/webapp/` by
 `tools/sync-webapp.sh`) — vanilla HTML/CSS/JS, hash-routed six screens, opened
-via the `open webapp` anchor in every view's nav band. See docs/app.md.
+via the `open webapp` anchor in every view's nav band. Since v2.9.1 its numbers
+are real: one authenticated same-origin REST endpoint over the local log + a
+filesystem scan (see docs/app.md).
 
 ## What & why
 

@@ -1,32 +1,18 @@
 /* calaguard · bucket roller — screen: start migration.
-   Ported from /tmp/opencode/sbr-concepts/migration.html: guard panel, candidate
-   multi-select, queue actions, options reference. Mock data here (v2.9.0);
-   v2.9.x state() comes from the REST layer (candidates + guard verdict). */
+   Ported from /tmp/opencode/sbr-concepts/migration.html. v2.9.1: guard verdict
+   + candidate list come from the REST endpoint (filesystem scan = the CLI's
+   authority); NO mock fallback. Side effects stay CLI/queue-only: the queue
+   buttons print the exact SPL (the webapp never fires a migration itself). */
 (function () {
   "use strict";
-  var esc = function (s) { return window.BR.esc(s); };
-
-  var MOCK = {
-    guard: {
-      verdict: "STANDALONE", cls: "err",
-      body: "This is a standalone instance. REAL migrations are REFUSED — the GUID suffix exists to give cluster peers a replication target, and without peers there is nothing to replicate to. Dry runs and test mode are unaffected.",
-      kvs: [
-        ["cluster_check (live)", "standalone — real migrations refused", "errv"],
-        ["escape hatch", "--i-know-standalone · CLI-only, queue path has no override", ""],
-        ["skipped · last run", "summary:nothing_to_migrate · os_linux:nothing_to_migrate", "warnv"]
-      ],
-      fn: "override + refusals recorded in /opt/splunk/var/log/bucket_roller/audit.log · zero-legacy picks appear in run_end as skipped_indexes (see run history)"
-    },
-    indexes: [["_internal", 41, 212, "RECOMMENDED", 1], ["main", 28, 188, "queued next", 0], ["os_linux", 14, 96, "queued next", 0],
-      ["summary", 9, 52, "queued next", 0], ["tsidxcollections", 5, 25, "queued next", 0]]
-  };
+  var D = window.BRData;
 
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.migration = {
     title: "calaguard · bucket roller — start migration",
     mount: { sceneOpacity: .5, trailsOpacity: .55 },
-    state: function () { return MOCK; },
-    env: function () { return "splunk · standalone + guard"; },
+    load: function () { return D.api().then(map); },
+    env: function (s) { return "splunk · " + s.guardLabel; },
     render: function (s) {
       var g = s.guard;
       return '<div class="hero"><h1>Queue a GUID-suffix bucket migration</h1>' +
@@ -35,10 +21,10 @@
         '<p><b>Potentially dangerous:</b> a REAL run (dry run off) STOPS Splunk during the rename phase and renames live index data with no built-in undo. Take a backup or snapshot first. One instance at a time.</p></section>' +
         '<div class="cols" style="grid-template-columns:1.55fr 1fr"><div class="col">' +
         '<section class="panel red guard" style="animation-delay:.05s">' +
-        '<div class="ph"><h2>Cluster guard</h2><span class="sub">verdict · required</span><span class="right chip ' + g.cls + '">' + esc(g.verdict) + '</span></div>' +
-        '<p>' + esc(g.body) + '</p>' +
-        g.kvs.map(function (k) { return '<div class="kv"><span class="k">' + esc(k[0]) + '</span><span class="v ' + k[2] + '">' + esc(k[1]) + '</span></div>'; }).join("") +
-        '<div class="fn">' + esc(g.fn) + '</div></section>' +
+        '<div class="ph"><h2>Cluster guard</h2><span class="sub">verdict · required</span><span class="right chip ' + g.cls + '">' + window.BR.esc(g.verdict) + '</span></div>' +
+        '<p>' + window.BR.esc(g.body) + '</p>' +
+        g.kvs.map(function (k) { return '<div class="kv"><span class="k">' + window.BR.esc(k[0]) + '</span><span class="v ' + k[2] + '">' + window.BR.esc(k[1]) + '</span></div>'; }).join("") +
+        '<div class="fn">' + window.BR.esc(g.fn) + '</div></section>' +
         '<section class="panel" style="animation-delay:.15s">' +
         '<div class="ph"><h2>Candidate indexes</h2><span class="sub">legacy cold path · db/</span><span class="right">multi-select · volumes summed</span></div>' +
         '<div class="row head"><label><input type="checkbox" id="selall" aria-label="select all"></label><span>index</span><span>legacy</span><span style="text-align:right">pending</span><span></span></div>' +
@@ -68,28 +54,73 @@
       var rows = root.querySelector("#idxrows");
       s.indexes.forEach(function (ix, i) {
         var r = document.createElement("div"); r.className = "row";
-        r.innerHTML = '<label><input type="checkbox" data-i="' + i + '" ' + (ix[4] ? "checked" : "") + ' aria-label="' + esc(ix[0]) + '"></label>' +
-          '<span class="nm">' + esc(ix[0]) + '</span><span class="lg">' + ix[1] + ' legacy</span><span class="gb">' + ix[2] + ' GB</span>' +
-          '<span class="tag chip ' + (i === 0 ? "warn" : "") + '">' + esc(ix[3]) + '</span>';
+        r.innerHTML = '<label><input type="checkbox" data-i="' + i + '" aria-label="' + window.BR.esc(ix[0]) + '"></label>' +
+          '<span class="nm">' + window.BR.esc(ix[0]) + '</span><span class="lg">' + ix[1] + ' legacy</span><span class="gb">' + ix[2] + ' GB</span>' +
+          '<span class="tag chip ' + ix[3] + '">' + window.BR.esc(ix[4]) + '</span>';
         rows.appendChild(r);
       });
       var cbs = Array.prototype.slice.call(rows.querySelectorAll("input[type=checkbox]"));
       var all = root.querySelector("#selall");
       var qbtn = root.querySelector("#qbtn"), selsum = root.querySelector("#selsum");
+      var dry = root.querySelector("#drybtn"), test = root.querySelector("#testbtn");
+      function spl() {
+        var sel = cbs.filter(function (c) { return c.checked; }).map(function (c) { return "-index " + s.indexes[+c.dataset.i][0]; });
+        return sel.join(" ");
+      }
       function sync() {
         var sel = cbs.filter(function (c) { return c.checked; });
         var n = sel.length;
         var gb = sel.reduce(function (a, c) { return a + s.indexes[+c.dataset.i][2]; }, 0);
         var bk = sel.reduce(function (a, c) { return a + s.indexes[+c.dataset.i][1]; }, 0);
-        qbtn.textContent = n ? "Queue selected (" + n + ") — " + gb + " GB" : "Queue selected (0)";
+        qbtn.textContent = n ? "Queue selected (" + n + ") — " + gb.toFixed(1) + " GB" : "Queue selected (0)";
         qbtn.disabled = !n;
-        selsum.innerHTML = n ? "<b>" + n + "</b> index" + (n > 1 ? "es" : "") + " · <b>" + bk + "</b> buckets · <b>" + gb + " GB</b> pending"
+        selsum.innerHTML = n ? "<b>" + n + "</b> index" + (n > 1 ? "es" : "") + " · <b>" + bk + "</b> buckets · <b>" + gb.toFixed(1) + " GB</b> pending"
           : "no indexes selected — tick rows in the candidate table";
         all.checked = n === cbs.length; all.indeterminate = n > 0 && n < cbs.length;
       }
       cbs.forEach(function (c) { c.addEventListener("change", sync); });
       all.addEventListener("change", function () { cbs.forEach(function (c) { c.checked = all.checked; }); sync(); });
+      // side effects stay CLI/queue-only: buttons hand the operator the SPL
+      [qbtn, dry, test].forEach(function (b) {
+        b.addEventListener("click", function () {
+          var flags = b === dry ? " -dry_run true" : b === test ? " -test_mode true" : "";
+          var cmd = "| brqueue" + (spl() ? " " + spl() : "") + flags;
+          var meta = root.querySelector(".act .meta");
+          meta.innerHTML = "copy into a Splunk Web search or the CLI: <b>" + window.BR.esc(cmd) + "</b><br>" +
+            (b === qbtn ? "a REAL run flips -dry_run false deliberately — backup first" : b === dry ? "dry run previews the plan · changes nothing" : "test mode seeds synthetic legacy buckets · Splunk is NOT stopped");
+        });
+      });
       sync();
     }
   };
+
+  function map(d) {
+    var idx = d.indexes.filter(function (r) { return r.index.charAt(0) !== "_"; })
+      .sort(function (a, b) { return b.legacy_db - a.legacy_db; });
+    var guard = d.guard;
+    var verdict = guard.mode === "standalone" ? "STANDALONE" : guard.mode === "clustered" ? "CLUSTERED" : "UNKNOWN";
+    var cls = guard.mode === "standalone" ? "err" : guard.mode === "clustered" ? "ok" : "warn";
+    var body = guard.mode === "standalone"
+      ? "This is a standalone instance. REAL migrations are REFUSED — the GUID suffix exists to give cluster peers a replication target, and without peers there is nothing to replicate to. Dry runs and test mode are unaffected."
+      : guard.mode === "clustered"
+        ? "Clustered instance: REAL migrations are allowed (the GUID suffix gives peers a replication target). One instance at a time."
+        : "Guard verdict unavailable — run the CLI guard (brsetup -action cluster_check) before any REAL run.";
+    var lastSkip = null;
+    for (var i = 0; i < d.runs.length; i++) { if (d.runs[i].skipped && d.runs[i].skipped !== "none") { lastSkip = d.runs[i]; break; } }
+    return {
+      guardLabel: guard.mode === "clustered" ? "clustered" : guard.mode === "standalone" ? "standalone + guard" : "guard unknown",
+      guard: {
+        verdict: verdict, cls: cls, body: body,
+        kvs: [
+          ["cluster_check (live)", guard.mode + " — " + guard.detail, guard.mode === "standalone" ? "errv" : ""],
+          ["escape hatch", "--i-know-standalone · CLI-only, queue path has no override", ""],
+          ["skipped · last run", lastSkip ? lastSkip.skipped : "none in window", lastSkip ? "warnv" : ""]
+        ],
+        fn: "override + refusals recorded in /opt/splunk/var/log/bucket_roller/audit.log · zero-legacy picks appear in run_end as skipped_indexes (see run history)"
+      },
+      indexes: idx.map(function (r) {
+        return [r.index, r.legacy_db + r.legacy_colddb, D.gb(r.pending_bytes), r.legacy_db + r.legacy_colddb > 0 ? "warn" : "ok", r.legacy_db + r.legacy_colddb > 0 ? "legacy present" : "clean"];
+      })
+    };
+  }
 })();

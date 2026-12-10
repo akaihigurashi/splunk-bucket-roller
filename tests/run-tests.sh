@@ -640,9 +640,9 @@ test_conf_wellformed() {
     # CSCs from an app's bin/, but it does exec type=python .py stanzas.
     local confs bins
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$confs" "app.conf commands.conf savedsearches.conf searchbnf.conf " "shipped conf files" || return 1
+    assert_eq "$confs" "app.conf commands.conf restmap.conf savedsearches.conf searchbnf.conf web.conf " "shipped conf files (v2.9.1: + restmap.conf webapp data endpoint, + web.conf [expose] for the Web-port proxy)" || return 1
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "br-cluster-guard.sh brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh br_api.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py and its pure parser br_logparse.py)" || return 1
     python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
               "$APP_DIR/default/savedsearches.conf" <<'PYEOF'
 import sys
@@ -1614,7 +1614,7 @@ SPLUNK_EOF
 test_selfcontained_structure() {
     local bins f hits paktok
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "br-cluster-guard.sh brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib, nothing else)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh br_api.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py + pure parser br_logparse.py; nothing else)" || return 1
     for f in bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue brqueue.py brsetup.py; do
         [[ -x "$APP_DIR/bin/$f" ]] || { printf '  not executable: %s\n' "$f" >&2; return 1; }
     done
@@ -2797,6 +2797,129 @@ test_webapp_mirror_sync() {
 }
 
 run_test "50. webapp mirror in sync (webapp/ == static/webapp/) + six screens + view anchors" test_webapp_mirror_sync
+
+# ----------------------------------------------------------------------------
+# Test 51: webapp data layer (v2.9.1) - the PURE parser (br_logparse.py) is
+# unit-tested here against fixture logs / a fixture dir tree WITHOUT Splunk;
+# br_api.py gets a py_compile gate; restmap.conf + data.js endpoint must agree;
+# and the shipped screens must carry NO mock-data fallback (the standing rule:
+# a failed fetch renders the error panel, never invented numbers).
+# ----------------------------------------------------------------------------
+test_webapp_data_layer() {
+    command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
+    local lp="$APP_DIR/bin/br_logparse.py" api="$APP_DIR/bin/br_api.py"
+    [[ -f "$lp" && -f "$api" ]] || { printf '  br_logparse.py / br_api.py missing\n' >&2; return 1; }
+    python3 -m py_compile "$lp" "$api" || { printf '  py_compile failed\n' >&2; return 1; }
+
+    # --- fixture log: one warn-run (closed by migration complete) + one err-run
+    # (closed by the exit-status trap line), tokens copied from CLI output.
+    local logf="$TMPDIR_TEST/br_logparse.log"
+    cat > "$logf" <<'EOF'
+[2026-12-08 09:00:00] [INFO] bucket-roller v2.7.1 starting; run id: dd0967d1-b11e-45b4-8aeb-909fdec65526; dry_run=1; as_root=0; user=akai; requested_via=cli
+[2026-12-08 09:00:05] [INFO] test-mode rehearsal complete; total_legacy_buckets=3; colddb_fixtures=2; outcome=success; renamed=0; skipped=0; skipped_indexes=none; note=synthetic legacy buckets created
+[2026-12-09 10:00:00] [INFO] bucket-roller v2.9.1 starting; run id: br_20261209_100000_aaaa; dry_run=true; as_root=false; user=akai; requested_via=cli
+[2026-12-09 10:00:05] [WARN] colddb probe hiccup for main
+[2026-12-09 10:01:00] [INFO] migration complete; indexes=main; total_legacy_buckets=7; outcome=success; renamed=7; skipped=1; skipped_indexes=os_linux:no_legacy
+[2026-12-09 10:01:01] [INFO] run finished with exit status 0; run_id=br_20261209_100000_aaaa
+[2026-12-10 08:31:02] [INFO] bucket-roller v2.9.1 starting; run id: br_20261210_083102_c91e; dry_run=false; as_root=false; user=akai; requested_via=cli
+[2026-12-10 08:31:30] [ERROR] rename failed for db_1700000000_1
+[2026-12-10 08:32:00] [INFO] run finished with exit status 3; run_id=br_20261210_083102_c91e
+EOF
+
+    python3 - "$lp" "$logf" "$FIXTURE_GUID" <<'PYEOF' || return 1
+import importlib.util, os, sys, json
+spec = importlib.util.spec_from_file_location("br_logparse", sys.argv[1])
+lp = importlib.util.module_from_spec(spec); spec.loader.exec_module(lp)
+guid = sys.argv[3]
+lines = lp.parse_lines(open(sys.argv[2]).read())
+assert len(lines) == 9, "parse_lines lost/added lines"
+
+# runs: newest first; run1 warn (WARN inside), run2 err (exit 3),
+# run3 = rehearsal-only run whose skipped_indexes=none must NOT leak
+# into indexes= (the live collision that set indexes=["none"] on 9.2.1).
+runs = lp.group_runs(lines, now=__import__("datetime").datetime(2026, 12, 10, 9, 0, 0))
+assert len(runs) == 3, "expected 3 grouped runs, got %d" % len(runs)
+r2, r1, r3 = runs
+assert r2["run_id"] == "br_20261210_083102_c91e" and r2["status"] == "err", r2
+assert r1["run_id"] == "br_20261209_100000_aaaa", r1
+assert r1["status"] == "warn" and r1["buckets"] == 7, r1
+assert r1["indexes"] == ["main"] and r1["skipped"] == "os_linux:no_legacy", r1
+assert r1["duration_s"] == 60 and r1["duration_str"] == "1 m 00 s", r1
+assert r3["run_id"] == "dd0967d1-b11e-45b4-8aeb-909fdec65526", r3
+assert r3["indexes"] == [] and r3["status"] == "ok" and r3["buckets"] == 0, r3
+
+# audit tail: newest first, chips mapped, run id lifted when present
+# (uuidgen ids AND br_ ids AND the epoch fallback all flow through one regex)
+tail = lp.audit_tail(lines, 3)
+assert [t["level"] for t in tail] == ["info", "err", "info"], tail
+assert tail[0]["runid"] == "br_20261210_083102_c91e" and tail[1]["runid"] == "-", tail
+assert tail[2]["msg"].startswith("bucket-roller v2.9.1 starting"), tail
+tail_all = lp.audit_tail(lines, 20)
+rid_by_msg = {t["msg"][:20]: t["runid"] for t in tail_all}
+assert any(v == "dd0967d1-b11e-45b4-8aeb-909fdec65526" for v in rid_by_msg.values()), tail_all
+
+# stats over a 7d window
+st = lp.audit_stats(lines, now=__import__("datetime").datetime(2026, 12, 10, 9, 0, 0))
+assert st["lines"] == 9 and st["warn"] == 1 and st["error"] == 1, st
+assert st["actions"]["run_start"] == 3 and st["actions"]["run_end"] == 4, st
+assert st["actions"]["rolled"] == 2, st
+
+# filesystem scan: legacy db/ + colddb/ dirs, GUID-suffixed = migrated
+db = os.path.join(os.path.dirname(sys.argv[2]), "fixture_db")
+for d in ("main/db/db_1700000000_1", "main/db/db_1700000001_" + guid,
+          "main/colddb/db_1700000002_2", "_internal/db/db_1700000003_3"):
+    os.makedirs(os.path.join(db, d))
+    open(os.path.join(db, d, "single.tsidx"), "w").write("x" * 10)
+scan = {r["index"]: r for r in lp.scan_indexes(db)}
+m = scan["main"]
+assert (m["legacy_db"], m["legacy_colddb"], m["migrated"]) == (1, 1, 1), m
+assert m["pending_bytes"] == 20 and m["migrated_bytes"] == 10, m
+assert scan["_internal"]["legacy_db"] == 1, "system indexes stay raw (caller filters)"
+
+disk = lp.disk_free("/")
+assert set(disk) == {"pct", "tb", "gb"} and disk["pct"] >= 0, disk
+
+# br_api end-to-end payload must be JSON-serializable (the datetime leak
+# that 500'd on 9.2.1 must never come back); runs must not carry the
+# internal sort key.
+api_path = os.path.join(os.path.dirname(sys.argv[1]), "br_api.py")
+spec2 = importlib.util.spec_from_file_location("br_api", api_path)
+ba = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(ba)
+ba.LOG_FILE = sys.argv[2]
+payload = ba.build_payload()
+assert set(payload) >= {"generated", "version", "indexes", "runs", "audit",
+                        "audit_stats", "guard", "host"}, sorted(payload)
+json.dumps(payload)  # must not raise
+for r in payload["runs"]:
+    assert "start" not in r, "datetime sort key leaked into the run payload"
+print("br_logparse fixtures OK")
+PYEOF
+
+    # restmap stanza + SPA endpoint must name the SAME route
+    grep -q '^match = /bucket_roller/api$' "$APP_DIR/default/restmap.conf" \
+        || { printf '  restmap.conf match missing\n' >&2; return 1; }
+    grep -q '^handler = br_api.BrApiHandler$' "$APP_DIR/default/restmap.conf" \
+        || { printf '  restmap.conf handler missing\n' >&2; return 1; }
+    grep -q 'services/bucket_roller/api' "$REPO_ROOT/webapp/js/data.js" \
+        || { printf '  data.js endpoint does not match restmap.conf\n' >&2; return 1; }
+    # web.conf must expose the endpoint: Splunk Web (8000) only proxies app
+    # endpoints under /splunkd/__raw that [expose:*] registers (live-proved on
+    # 9.2.1: route matched on 8089, 404 at the web layer without web.conf).
+    if ! { grep -q '^\[expose:' "$APP_DIR/default/web.conf" 2>/dev/null \
+            && grep -q '^pattern = bucket_roller/api$' "$APP_DIR/default/web.conf"; }; then
+        printf '  web.conf [expose] for the data endpoint missing\n' >&2
+        return 1
+    fi
+
+    # NO mock-data fallback in shipped webapp code (standing rule)
+    if grep -rnw 'MOCK' "$REPO_ROOT/webapp/js/" >/dev/null 2>&1; then
+        printf '  MOCK token found in webapp/js - mock fallback leaked into shipped code\n' >&2
+        return 1
+    fi
+    return 0
+}
+
+run_test "51. webapp data layer: br_logparse fixtures + py gates + restmap/endpoint agreement + no-mock guard" test_webapp_data_layer
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

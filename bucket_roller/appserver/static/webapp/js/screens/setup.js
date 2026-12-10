@@ -1,41 +1,23 @@
 /* calaguard · bucket roller — screen: setup.
-   Ported from /tmp/opencode/sbr-concepts/setup.html: index table + actions,
-   technical reference, instance settings, safety. Mock data here (v2.9.0);
-   v2.9.x state() comes from the REST layer. Side effects stay CLI-only by
-   design (the webapp is read-only): the action buttons explain the equivalent
-   SPL instead of firing writes from a browser session. */
+   Ported from /tmp/opencode/sbr-concepts/setup.html. v2.9.1: index presence +
+   guard + splunk_home from the REST endpoint; side effects stay CLI-only by
+   design (buttons print the equivalent SPL, never fire writes from a browser
+   session); NO mock fallback. */
 (function () {
   "use strict";
-  var esc = function (s) { return window.BR.esc(s); };
-
-  var MOCK = {
-    indexes: [
-      ["bucket_roller", "PRESENT", "run events · sourcetype bucket_roller:cli"],
-      ["bucket_roller_snapshot", "PRESENT", "10-min replication snapshots (| collect target)"]],
-    settings: [
-      ["cluster guard", "active — standalone detected", "warnv"],
-      ["cadence", "normal · auto roll-wait 10 s", ""],
-      ["event ingestion", "best-effort · spooled while Splunk is stopped", ""],
-      ["splunk_home", "/opt/splunk — detected from running splunkd", ""],
-      ["snapshot index", "bucket_roller_snapshot · scheduled 10 min", ""]],
-    actions: {
-      create_indexes: "| brsetup -action create_indexes  (idempotent; run in CLI or Splunk Web search)",
-      status: "| brsetup -action status  (read-only)",
-      detect: "| brsetup -action detect  (read-only)"
-    }
-  };
+  var D = window.BRData;
 
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.setup = {
     title: "calaguard · bucket roller — setup",
     mount: { sceneOpacity: .5, trailsOpacity: .55 },
-    state: function () { return MOCK; },
-    env: function () { return "splunk · standalone + guard"; },
+    load: function () { return D.api().then(map); },
+    env: function (s) { return "splunk · " + s.guardLabel; },
     render: function (s) {
       return '<div class="cols" style="grid-template-columns:1.25fr 1fr;align-items:start"><div class="col">' +
         '<section class="panel" style="animation-delay:.05s"><div class="ph"><h2>Indexes</h2><span class="sub">the app ships no index definitions</span><span class="right">create via your cluster process on indexer clusters</span></div>' +
         '<table class="runs"><thead><tr><th>index</th><th>state</th><th>role</th></tr></thead><tbody>' +
-        s.indexes.map(function (r) { return '<tr><td class="id">' + esc(r[0]) + '</td><td><span class="chip ' + (r[1] === "PRESENT" ? "ok" : "warn") + '">' + esc(r[1]) + '</span></td><td>' + esc(r[2]) + '</td></tr>'; }).join("") +
+        s.indexes.map(function (r) { return '<tr><td class="id">' + window.BR.esc(r[0]) + '</td><td><span class="chip ' + (r[1] === "PRESENT" ? "ok" : "warn") + '">' + window.BR.esc(r[1]) + '</span></td><td>' + window.BR.esc(r[2]) + '</td></tr>'; }).join("") +
         '</tbody></table>' +
         '<div class="btnrow"><button class="btn ember" data-act="create_indexes">create_indexes</button>' +
         '<button class="btn ghost" data-act="status">status</button><button class="btn ghost" data-act="detect">detect</button></div>' +
@@ -51,7 +33,7 @@
         '<div class="hint">worker: detached one-shot, auto-spawned on enqueue · nothing stays resident · no systemd unit, no cron</div></section>' +
         '</div><div class="col">' +
         '<section class="panel" style="animation-delay:.09s"><div class="ph"><h2>Instance settings</h2><span class="sub">read-only · guard + cadence</span></div>' +
-        s.settings.map(function (k) { return '<div class="kv"><span class="k">' + esc(k[0]) + '</span><span class="v ' + k[2] + '">' + esc(k[1]) + '</span></div>'; }).join("") +
+        s.settings.map(function (k) { return '<div class="kv"><span class="k">' + window.BR.esc(k[0]) + '</span><span class="v ' + k[2] + '">' + window.BR.esc(k[1]) + '</span></div>'; }).join("") +
         '<div class="kv"><span class="k">version</span><span class="v">' + window.brVersion() + '</span></div></section>' +
         '<section class="panel" style="animation-delay:.18s"><div class="ph"><h2>Safety</h2><span class="sub">before a real run</span></div><ul class="tech">' +
         '<li>A real run <b>stops Splunk</b> on the instance during the rename phase — snapshot or backup first.</li>' +
@@ -73,4 +55,27 @@
       });
     }
   };
+
+  function map(d) {
+    var present = {};
+    d.indexes.forEach(function (r) { present[r.index] = true; });
+    var idxNames = ["bucket_roller", "bucket_roller_snapshot"];
+    var roles = ["run events · sourcetype bucket_roller:cli", "10-min replication snapshots (| collect target)"];
+    return {
+      guardLabel: d.guard.mode === "clustered" ? "clustered" : d.guard.mode === "standalone" ? "standalone + guard" : "guard unknown",
+      indexes: idxNames.map(function (n, i) { return [n, present[n] ? "PRESENT" : "MISSING", roles[i]]; }),
+      settings: [
+        ["cluster guard", d.guard.mode + " — " + d.guard.detail, d.guard.mode === "standalone" ? "warnv" : ""],
+        ["cadence", "normal · auto roll-wait 10 s (CLI default)", ""],
+        ["event ingestion", "best-effort · spooled while Splunk is stopped", ""],
+        ["splunk_home", d.host.splunk_home + " — detected from running splunkd", ""],
+        ["snapshot index", "bucket_roller_snapshot · scheduled 10 min", ""]
+      ],
+      actions: {
+        create_indexes: "| brsetup -action create_indexes  (idempotent; run in CLI or Splunk Web search)",
+        status: "| brsetup -action status  (read-only)",
+        detect: "| brsetup -action detect  (read-only)"
+      }
+    };
+  }
 })();

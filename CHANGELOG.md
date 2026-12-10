@@ -1,5 +1,47 @@
 # Changelog
 
+## v2.9.1
+
+Webapp data layer — the six screens now show REAL data, no mock fallback:
+
+- **`default/restmap.conf`** registers ONE same-origin JSON endpoint
+  (`/bucket_roller/api` -> `br_api.BrApiHandler` in `bin/`, authenticated via
+  the Splunk Web session cookie; stanza usage per the restmap.conf spec +
+  Splunk's "Extend Your Splunk App with Custom REST Endpoints" guide).
+- **`bin/br_logparse.py`** — pure parser (no splunk imports, unit-tested by
+  harness test 51): groups runs from `<app>/log/bucket_roller.log` on the
+  run_start/run_end tokens the CLI writes, audit tail + 7-day stats, and the
+  filesystem scan of `var/lib/splunk/<index>/{db,colddb}/` (the CLI's own
+  authority for legacy detection). **`bin/br_api.py`** is a thin handler over
+  it (one payload: stats + runs + audit + candidates + guard verdict; guard
+  probed via the shared cluster lib with a 30 s cache, fail-safe "unknown").
+- **`default/web.conf` `[expose:bucket_roller_api]` is REQUIRED**: the restmap
+  route matches on splunkd (8089) but Splunk Web (8000) only proxies app
+  endpoints under `/splunkd/__raw` that web.conf exposes - live-proved on
+  akasplunk (404 at the web layer, 500-from-handler on 8089 without web.conf;
+  stanza shape per the version-matched `web.conf.spec` shipped in
+  `$SPLUNK_HOME/etc/system/README/`). Harness test 51 guards it.
+- **Auth posture, measured (evidence):** external unauthenticated 8089 -> 401
+  (`requireAuthentication = true` enforced); requests originating on the
+  Splunk host itself -> 200 (host-local trust, same trust domain as splunkd);
+  the Web layer demands a session (303 `account/login?session_expired=1`).
+- **SPA `js/data.js`**: one cached same-origin fetch; an expired session
+  (303 -> login, followed silently by fetch) bounces to
+  `/en-US/account/login?return_to=<webapp>` - proven live by the navigation
+  chain (this Free lab's login page never renders a form for anonymous users,
+  so the re-login leg cannot be demoed here); every other failure renders the
+  shell error panel with retry. The local log stays the source of truth -
+  ingested events may lag while Splunk is stopped.
+- Screens switched from their MOCK objects to `load()` adapters over the
+  endpoint; harness test 51 fails if a MOCK token reappears in `webapp/js/`.
+  Parser fidelity fixes found by live data: run ids are uuidgen UUIDs (not the
+  mockup's `br_` form), `indexes=` must not match inside `skipped_indexes=`,
+  and the audit "rolled" counter keys on the CLI's real roll wording.
+- Live proof on akasplunk 9.2.1: endpoint JSON (26 indexes, 5 runs, 40 audit
+  lines, guard standalone) + six screens with real data (screenshots
+  `webapp-*.png` at the workspace root), view anchors + six Simple-XML views
+  re-probed green (pill v2.9.1).
+
 ## v2.9.0
 
 Webapp foundation (dual UI - the Simple-XML views stay; this is additive):

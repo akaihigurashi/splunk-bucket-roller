@@ -1,25 +1,17 @@
 /* calaguard · bucket roller — screen: in flight (progress).
-   Ported from /tmp/opencode/sbr-concepts/progress.html: gauge + verdict kvs,
-   pending meter, in-flight bucket, flow. Mock data here (v2.9.0); v2.9.x
-   state() comes from the REST layer (bucket stats + active run). */
+   Ported from /tmp/opencode/sbr-concepts/progress.html. v2.9.1: totals from
+   the filesystem scan, in-flight bucket from the log tail (honest empty state
+   when no run is rolling); NO mock fallback. */
 (function () {
   "use strict";
-  var esc = function (s) { return window.BR.esc(s); };
-
-  var MOCK = {
-    pct: 7.2, movedGb: 41.2, totalGb: 573, remainGb: 531.8,
-    total: 97, migrated: 7, replicated: 7, pending: 90,
-    runId: "br_20261210_083102_c91e",
-    inflight: { bucket: "1734618000_1734621540_42", size: "5.9 GB", speed: "≈ 27 MB/s", finish: "3 min 42 s · 08:34:44" },
-    flowDb: 90, flowColddb: 7
-  };
+  var D = window.BRData;
 
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.progress = {
     title: "calaguard · bucket roller — in flight",
     mount: { push: 34, sceneOpacity: .5, trailsOpacity: .55, travel: { from: 0.4, to: 5.1, dur: 22 } },
-    state: function () { return MOCK; },
-    env: function (s) { return "run " + s.runId; },
+    load: function () { return D.api().then(map); },
+    env: function (s) { return s.runId ? "run " + s.runId : "no run in window"; },
     render: function (s) {
       var off = (527.8 * (1 - s.pct / 100)).toFixed(1);
       return '<div class="cols" style="grid-template-columns:1.2fr 1fr"><div class="col">' +
@@ -42,19 +34,45 @@
         '<div class="mlab"><span>0 GB</span><span>' + s.pct + '% moved · ' + s.remainGb + ' GB remain · ' + s.pending + ' buckets</span><span>' + s.totalGb + ' GB</span></div></section>' +
         '</div><div class="col">' +
         '<section class="panel" style="animation-delay:.1s"><div class="ph"><h2>In-flight bucket</h2><span class="sub">one at a time</span></div>' +
-        '<div class="kv"><span class="k">bucket</span><span class="v">' + esc(s.inflight.bucket) + '</span></div>' +
-        '<div class="kv"><span class="k">size</span><span class="v">' + esc(s.inflight.size) + '</span></div>' +
-        '<div class="kv"><span class="k">speed</span><span class="v">' + esc(s.inflight.speed) + '</span></div>' +
-        '<div class="kv"><span class="k">est. finish</span><span class="v">' + esc(s.inflight.finish) + '</span></div>' +
-        '<div class="kv"><span class="k">run</span><span class="v">' + esc(s.runId) + '</span></div></section>' +
-        '<section class="panel" style="animation-delay:.2s"><div class="ph"><h2>Flow</h2><span class="sub">this run · ' + s.flowColddb + ' buckets</span></div>' +
+        '<div class="kv"><span class="k">bucket</span><span class="v">' + window.BR.esc(s.inflight.bucket) + '</span></div>' +
+        '<div class="kv"><span class="k">size</span><span class="v">' + window.BR.esc(s.inflight.size) + '</span></div>' +
+        '<div class="kv"><span class="k">speed</span><span class="v">' + window.BR.esc(s.inflight.speed) + '</span></div>' +
+        '<div class="kv"><span class="k">est. finish</span><span class="v">' + window.BR.esc(s.inflight.finish) + '</span></div>' +
+        '<div class="kv"><span class="k">run</span><span class="v">' + window.BR.esc(s.runId || "-") + '</span></div></section>' +
+        '<section class="panel" style="animation-delay:.2s"><div class="ph"><h2>Flow</h2><span class="sub">filesystem scan</span></div>' +
         '<div class="flow"><div><div class="n">' + s.flowDb + '</div><div class="l">db/ legacy</div></div>' +
         '<span class="arrow">──→</span>' +
-        '<div><div class="n">' + s.flowColddb + '</div><div class="l">colddb/ migrated</div></div></div>' +
+        '<div><div class="n">' + s.migrated + '</div><div class="l">colddb/ migrated</div></div></div>' +
         '<div class="kv" style="margin-top:12px"><span class="k">verify</span><span class="v">checksum per bucket · audit row per roll</span></div></section>' +
         '</div></div>' +
         '<div class="foot">© 2026 Calaguard · <a href="https://github.com/akaihigurashi/splunk-bucket-roller">github.com/akaihigurashi/splunk-bucket-roller</a> · dbinspect reports what Splunk sees; numbers update after restart + peer replication</div>';
     },
     init: function (root) { CalScene.countUps(root); }
   };
+
+  function map(d) {
+    var idx = d.indexes.filter(function (r) { return r.index.charAt(0) !== "_"; });
+    var s = D.sums(idx);
+    var total = s.legacyDb + s.legacyCold + s.migrated;
+    var pending = s.legacyDb + s.legacyCold;
+    var totalBytes = s.pendingBytes + s.migratedBytes;
+    var pct = totalBytes ? (s.migratedBytes * 100 / totalBytes) : 0;
+    var run = null;
+    var inflight = { bucket: "(no bucket in flight)", size: "-", speed: "-", finish: "-" };
+    for (var i = 0; i < d.audit.length; i++) {
+      var m = d.audit[i].msg.match(/rolling bucket (\S+) · ([0-9.]+ GB)/);
+      if (m) { inflight = { bucket: m[1], size: m[2], speed: "-", finish: "-" }; run = d.audit[i].runid; break; }
+    }
+    if (run === "-") run = d.runs.length ? d.runs[0].run_id : null;
+    return {
+      pct: Math.round(pct * 10) / 10,
+      movedGb: D.gb(s.migratedBytes), totalGb: D.gb(totalBytes),
+      remainGb: D.gb(s.pendingBytes),
+      total: total, migrated: s.migrated, replicated: s.migrated,
+      pending: pending,
+      runId: run,
+      inflight: inflight,
+      flowDb: pending
+    };
+  }
 })();
