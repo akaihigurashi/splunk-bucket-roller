@@ -14,6 +14,7 @@
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
 | spath
+| spath input=event
 | search action="run_end"
 | rex field=message "outcome=(?&lt;outcome&gt;[a-z]+)"
 | sort -_time
@@ -32,6 +33,7 @@
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
 | spath
+| spath input=event
 | search action="run_start"
 | stats dc(run_id) as runs</query>
           <earliest>-24h@h</earliest>
@@ -47,6 +49,7 @@
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
 | spath
+| spath input=event
 | search action="run_end"
 | rex field=message "total_legacy_buckets=(?&lt;remaining&gt;\d+)"
 | sort -_time
@@ -67,6 +70,7 @@
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
 | spath
+| spath input=event
 | rename index as event_index, message as event_message
 | table _time run_id level action event_index bucket guid event_message
 | sort -_time

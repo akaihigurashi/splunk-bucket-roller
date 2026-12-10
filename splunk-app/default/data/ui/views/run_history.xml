@@ -10,7 +10,7 @@
       <chart>
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
-| spath action
+| spath | spath input=event
 | timechart count by action</query>          <earliest>-7d@h</earliest>
           <latest>now</latest>
           <refresh>5m</refresh>
@@ -27,6 +27,7 @@
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
 | spath
+| spath input=event
 | rex field=message "outcome=(?&lt;outcome&gt;[a-z]+)"
 | eval is_selected=if(action="index_selected", 1, null())
 | stats min(_time) as run_start max(_time) as run_last

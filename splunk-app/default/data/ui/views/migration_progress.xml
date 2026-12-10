@@ -173,7 +173,7 @@
 | eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
 | eval pending_mb=if(complete=1, 0, size_mb)
 | stats sum(pending_mb) as pending_mb
-| eval pending_human=case(pending_mb>=1024, round(pending_mb/1024, 1)+" GB", pending_mb>=1, round(pending_mb, 1)+" MB", 1=1, "0 MB")
+| eval pending_human=case(pending_mb>=1024, tostring(round(pending_mb/1024, 1))+" GB", pending_mb>=1, tostring(round(pending_mb, 1))+" MB", 1=1, "0 MB")
 | fields pending_human
 | head 1</query>
           <earliest>-15m</earliest>

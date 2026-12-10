@@ -286,12 +286,14 @@ hec_spool_append() {
             log WARN hec_spool "could not create spool dir ${dir}; event stays in the file log only"
             return 1
         fi
-        chmod 700 "$dir" 2>/dev/null || true
     fi
+    # Tighten perms on EVERY run (not just at creation): a pre-existing spool
+    # with looser permissions gets fixed here. Best effort - never fail over it.
+    chmod 700 "$dir" 2>/dev/null || true
     if [[ ! -f "$file" ]]; then
         : > "$file" 2>/dev/null || { log WARN hec_spool "could not create spool file ${file}; event stays in the file log only"; return 1; }
-        chmod 600 "$file" 2>/dev/null || true
     fi
+    chmod 600 "$file" 2>/dev/null || true
     if ! printf '%s\n' "$payload" >> "$file" 2>/dev/null; then
         log WARN hec_spool "spool append failed (${file}); event stays in the file log only"
         return 1
@@ -311,6 +313,12 @@ hec_spool_append() {
 # path, where HEC delivery must not delay the exit). Best effort: every line
 # re-POSTed -> truncate the spool; any failure -> KEEP the file (self-heals
 # on the next run) and WARN with its path. The file log stays source of truth.
+#
+# Known trade-off (delta-review): a drain that fails PART-WAY keeps the whole
+# spool, so events already accepted by HEC before the failure are re-POSTed on
+# the next run - audit duplication is tolerable for this trail (events are
+# append-only observations, not transactions) and the local log remains the
+# source of truth. Documented in docs/architecture.md failure modes.
 hec_spool_drain() {
     local file url line total=0 ok=0
     [[ -n "${HEC_SPOOL_DIR:-}" ]] || return 0

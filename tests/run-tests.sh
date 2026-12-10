@@ -1064,6 +1064,27 @@ PYEOF
     python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$audit" || return 1
     grep -q 'bucket_roller:cli' "$audit" || { printf '  audit view does not query the CLI sourcetype\n' >&2; return 1; }
     grep -q -- '-7d' "$audit" || { printf '  audit view default window is not 7d\n' >&2; return 1; }
+
+    # delta-review fix (post-v2.3.0): the snapshot search must aggregate in
+    # TWO passes - pass 1 groups by bucketId ("peers" is an OUTPUT alias of
+    # the same stats, never a stats BY input field; and clustered dbinspect
+    # returns one row per bucket per replica copy, so sizeOnDiskMB must be
+    # max()-per-bucketId, never summed across copies), pass 2 by index, peers.
+    local ss="$APP_DIR/default/savedsearches.conf"
+    grep -q 'by index, bucketId' "$ss" \
+        || { printf '  snapshot search missing two-pass grouping (by index, bucketId)\n' >&2; return 1; }
+    if grep -Eq 'dc\(splunk_server\)[^|]*by index, peers' "$ss"; then
+        printf '  snapshot search still single-pass (dc(splunk_server) ... by index, peers)\n' >&2
+        return 1
+    fi
+    # Every view/JS that parses bucket_roller:cli events must use the
+    # defensive nested-extraction pattern (bare spath may yield dotted keys).
+    local f
+    for f in "$APP_DIR"/default/data/ui/views/*.xml "$APP_DIR/appserver/static/js/start_migration.js"; do
+        grep -q 'bucket_roller:cli' "$f" || continue
+        grep -q 'spath input=event' "$f" \
+            || { printf '  %s parses bucket_roller:cli without "spath input=event"\n' "$f" >&2; return 1; }
+    done
     return 0
 }
 

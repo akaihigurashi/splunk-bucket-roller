@@ -22,8 +22,29 @@
   worker per instance), setup-script instructions removed, all claims
   re-verified against the code.
 - **Versioning:** `splunk-app/default/app.conf` bumped to **2.3.0**. The CLI
-  `SCRIPT_VERSION` intentionally stays at **2.2.0** — this release changes no
-  CLI behavior (docs/packaging only); the split is deliberate, not an oversight.
+  `SCRIPT_VERSION` intentionally stays at **2.2.0** — the packaging rework
+  changes no CLI behavior; the delta-review CLI touches below (spool perm
+  re-tightening, drain documentation) are hardening/documentation, not a
+  feature or schema change. The split is deliberate, not an oversight.
+
+### Delta-review fixes (same release)
+
+- **Snapshot search fixed to two-pass aggregation** (blocker): the old single
+  `stats … by index, peers` grouped on an OUTPUT alias of the same stats and
+  summed `sizeOnDiskMB` across replica copies (clustered dbinspect returns one
+  row per bucket per copy). Now: pass 1 `… by index, bucketId` (dc peers,
+  max migrated, max sizeOnDiskMB), pass 2 `count/sum … by index, peers`.
+- **Defensive nested-event extraction** in every view/query that parses
+  `bucket_roller:cli` (overview, run_history, audit, start_migration JS):
+  `| spath | spath input=event` (bare spath may yield dotted keys). Audit
+  subsearch also fixed to filter `action="run_start"` AFTER extraction.
+- **Spool hardening:** dir 0700 / file 0600 re-tightened on EVERY append (not
+  just at creation); partial-drain duplication documented (code comment +
+  architecture.md failure-modes row — audit duplication tolerable, local log
+  stays source of truth).
+- migration_progress.xml: consistent `tostring(...)` in the human-readable
+  volume eval; trailing newline at EOF. audit.xml comment: dropped an
+  unverified subsearch-limit claim.
 
 ## v2.2.0
 

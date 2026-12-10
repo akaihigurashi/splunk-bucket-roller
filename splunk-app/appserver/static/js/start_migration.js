@@ -199,7 +199,7 @@
       if (!host) return;
       var sm = new mvc.SearchManager({
         managerId: "br_job_status_" + jobId,
-        search: 'index=bucket_roller sourcetype=bucket_roller:cli | spath | search job_id="' + jobId +
+        search: 'index=bucket_roller sourcetype=bucket_roller:cli | spath | spath input=event | search job_id="' + jobId +
                 '" | table _time level action message | sort -_time',
         earliest_time: "-24h@h",
         latest_time: "now",

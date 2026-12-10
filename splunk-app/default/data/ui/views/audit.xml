@@ -5,12 +5,15 @@
     Provenance keys (operator, requested_via, job_id) are ADDITIVE event keys
     introduced in v2.2.0 on run_start / guid_append / run_end events; older
     events simply lack them. `operator` is stamped on run_start only, so the
-    table looks it up per run_id via a left join and falls back to an explicit
-    marker when no run_start is inside the search window (join is the standard
-    Splunk search command; subsearch limit default 50000 runs is ample here).
+    table resolves it per `run_id` with a left `join` (the standard Splunk
+    search command) and falls back to an explicit marker when no run_start is
+    inside the search window.
 
-    Field extraction via "| spath" (HEC event schema: see overview.xml comment;
-    HEC metadata keys documented in "Format events for HTTP Event Collector":
+    Field extraction: HEC events carry a NESTED "event" object, and bare
+    `| spath` may yield dotted keys (event.action...) - every query below
+    therefore uses the defensive `| spath | spath input=event` pattern (a
+    harmless no-op when keys are already flat). Schema: see overview.xml
+    comment; HEC metadata keys documented in "Format events for HTTP Event Collector":
     https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector)
 
     Brand: no red in this view (the ONE-red budget is spent on the dashboard
@@ -23,9 +26,12 @@
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
 | spath
+| spath input=event
 | fields _time, run_id, job_id, level, action, index, bucket, message
-| join type=left run_id [ search index=bucket_roller sourcetype=bucket_roller:cli action="run_start"
+| join type=left run_id [ search index=bucket_roller sourcetype=bucket_roller:cli
     | spath
+    | spath input=event
+    | search action="run_start"
     | fields run_id, operator ]
 | eval operator=if(isnotnull(operator), operator, "(no run_start in window)")
 | sort -_time</query>
@@ -44,7 +50,7 @@
       <chart>
         <search>
           <query>index=bucket_roller sourcetype=bucket_roller:cli
-| spath action
+| spath | spath input=event
 | timechart count by action</query>
           <earliest>-7d@h</earliest>
           <latest>now</latest>

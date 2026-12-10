@@ -208,6 +208,7 @@ path; drain partially failing → spool kept (self-heals next run), WARN.
 |---|---|
 | HEC unreachable / Splunk down | 3 delivery attempts with backoff, then the event is **spooled** (`<log-dir>/bucket_roller.hec-spool/`, see above) and a WARN follows locally; re-POSTed after the next successful `splunk start`. Stopped-window events spool immediately (no retries). The migration never fails because logging is down; the local log file remains the source of truth. |
 | Spool undrainable (HEC unconfigured / still failing) | Spool file kept for the next run, WARN with its path; events also remain in the file log. A >10 MB spool WARNs once per run. |
+| Partial drain failure | A drain failing part-way keeps the WHOLE spool, so already-accepted events are re-POSTed on the next run (audit duplication). Tolerable by design: spooled events are append-only observations, the local log stays the source of truth. Spool perms (dir 0700 / file 0600) are re-tightened on every append, not just at creation. |
 | `curl` not installed | HEC silently skipped (transport is optional); console + file logging unaffected. |
 | Lock held by another run | Fail fast before confirmation, clear message, exit 1. |
 | Capability check fails (no rename perms, or `--as-root` without actual root) | ERROR event + guidance (run as splunk user / use `sudo --as-root`), exit 1 — before any side effects. |
