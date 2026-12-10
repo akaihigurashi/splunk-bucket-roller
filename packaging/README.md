@@ -22,33 +22,44 @@ See the repository README ("Privileges") for the exact check commands.
 The worker is a **separate process from splunkd**: it survives the `splunk stop`
 phase of a migration and keeps draining the queue.
 
-## Queue directory
+## Tool directory (single self-contained folder)
 
-Default state dir: `/var/lib/bucket-roller` (override with `--state-dir` or
-`BUCKET_ROLLER_STATE_DIR`). Subdirs: `queue/ inprogress/ done/ failed/`.
+Since v2.4.0 the tool is ONE folder — `/opt/splunk-bucket-roller` by default
+(override with `BUCKET_ROLLER_HOME`; all three scripts derive it from their own
+location):
 
-The splunk user must be able to write `queue/` (the app's `bucket_roller_queue`
-search command and `bin/bucket-roller-enqueue` run as splunk):
-
-```bash
-sudo install -d -o splunk -g splunk -m 0750 /var/lib/bucket-roller
-# alternative (shared group): sudo install -d -m 2770 -g splunk /var/lib/bucket-roller
 ```
+/opt/splunk-bucket-roller/
+├── bin/     bucket-roller, bucket-roller-enqueue, bucket-roller-worker
+├── conf/    bucket-roller.conf (config default read path)
+├── log/     bucket_roller.log, worker.log, bucket_roller.hec-spool/
+└── state/   queue/, inprogress/, done/, failed/, bucket-roller.lock,
+             <job_id>.state.json
+```
+
+The state dir can be overridden with `--state-dir` / `BUCKET_ROLLER_STATE_DIR`.
+The splunk user must be able to write `state/` and `log/` (the app's
+`bucket_roller_queue` search command and `bin/bucket-roller-enqueue` run as
+splunk) — the install below creates the folder splunk-owned, so the standard
+run needs zero sudo.
 
 **Token hygiene:** job files may carry `options.hec_token` until the worker
 processes them (files are written 0600; the worker blanks the token before
-filing into `done/`+`failed/`). Prefer 0700 over 0750 for the state dir if
-other local users exist. The search command deliberately has no `-hec_token`
-option (search history would capture it) — tokens reach the worker via env /
-config file only.
+filing into `done/`+`failed/`). The search command deliberately has no
+`-hec_token` option (search history would capture it) — tokens reach the
+worker via env / config file only.
 
 ## Install the CLI + worker on the instance
 
 ```bash
-sudo install -d -o root -g root -m 0755 /opt/splunk-bucket-roller/bin
+# ONE self-contained tool folder, splunk-owned (zero sudo for the standard run):
+sudo install -d -o splunk -g splunk /opt/splunk-bucket-roller \
+    /opt/splunk-bucket-roller/bin /opt/splunk-bucket-roller/conf \
+    /opt/splunk-bucket-roller/log /opt/splunk-bucket-roller/state
 sudo install -m 0755 bin/bucket-roller bin/bucket-roller-enqueue bin/bucket-roller-worker \
     /opt/splunk-bucket-roller/bin/
-sudo install -d -o splunk -g splunk -m 0750 /var/lib/bucket-roller
+sudo install -m 0644 conf/bucket-roller.conf.example /opt/splunk-bucket-roller/conf/bucket-roller.conf
+sudo chown -R splunk:splunk /opt/splunk-bucket-roller
 sudo systemctl daemon-reload
 sudo systemctl enable --now bucket-roller-worker.service
 ```

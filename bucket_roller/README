@@ -11,7 +11,7 @@ search head (or deploy via bundle), then restart Splunk.
 Before first use, create the required indexes **cluster-wide** (Splunk Web →
 Settings → Indexes, or REST `POST /data/indexes/<name>` per your cluster
 process) and an HEC token scoped to `bucket_roller` (Settings → Data → HTTP
-Event Collector → New). See the Setup view in the app, or docs/splunk-app.md
+Event Collector → New). See the Setup view in the app, or docs/app.md
 in the repository.
 
 Queue bridge (optional): install `bin/bucket-roller-worker` on each instance
@@ -21,4 +21,4 @@ that the Start Migration view / `| bucket_roller_queue` search command fills.
 Everything is file-based on localhost; no network listener is involved.
 
 Note: the dashboard JS/SWF cannot be runtime-tested outside a live Splunk
-instance — validate on a live Splunk instance (docs/splunk-app.md).
+instance — validate on a live Splunk instance (docs/app.md).

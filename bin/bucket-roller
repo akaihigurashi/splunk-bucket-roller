@@ -18,7 +18,24 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="2.2.0"
+SCRIPT_VERSION="2.4.0"
+
+# TOOL_DIR (v2.4.0): ONE self-contained tool folder. Everything the tool
+# writes lives under it - layout:
+#   bin/    the scripts (this file, enqueue, worker)
+#   conf/   bucket-roller.conf (config default read path)
+#   log/    bucket_roller.log + bucket_roller.hec-spool/
+#   state/  queue/, inprogress/, done/, failed/, lock file, <job_id>.state.json
+# Derived from this script's own location (scripts live in <TOOL_DIR>/bin/,
+# symlinks resolved); override with BUCKET_ROLLER_HOME. Documented default
+# install root: /opt/splunk-bucket-roller. The worker and enqueue resolve
+# TOOL_DIR identically (same snippet).
+TOOL_DIR="${BUCKET_ROLLER_HOME:-}"
+if [[ -n "$TOOL_DIR" ]]; then
+    TOOL_DIR="$(cd "$TOOL_DIR" 2>/dev/null && pwd -P)" || TOOL_DIR="$BUCKET_ROLLER_HOME"
+else
+    TOOL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd -P)" || TOOL_DIR="/opt/splunk-bucket-roller"
+fi
 
 # UUID shape used by Splunk for clustered bucket names.
 # Confirmed naming convention (hot_v1_<localid> for hot, db_/rb_<times>_<localid>[_<guid>]
@@ -34,10 +51,16 @@ ALWAYS_EXCLUDE_DEFAULT=(_internaldb audit _metrics _introspection _configtracker
 SPLUNK_HOME_DEFAULT="/opt/splunk"
 SPLUNK_USER_DEFAULT="splunk"
 SPLUNK_GROUP_DEFAULT="splunk"
-LOG_FILE_DEFAULT="/var/log/bucket_roller.log"
-CONFIG_FILE_DEFAULT="/etc/bucket-roller.conf"
-LOCK_FILE_DEFAULT="/run/lock/bucket-roller.lock"
-LOCK_FILE_FALLBACK="/var/lock/bucket-roller.lock"
+# v2.4.0: all tool-written files live under TOOL_DIR (see above). The HEC
+# spool default derives from dirname(LOG_FILE) and follows automatically.
+# --log-file / BUCKET_ROLLER_LOG_FILE / cfg log_file overrides work exactly
+# as before. Legacy locations are HINTED on first run, never moved.
+LOG_FILE_DEFAULT="$TOOL_DIR/log/bucket_roller.log"
+CONFIG_FILE_DEFAULT="$TOOL_DIR/conf/bucket-roller.conf"
+LOCK_FILE_DEFAULT="$TOOL_DIR/state/bucket-roller.lock"
+LEGACY_OLD_LOG="/var/log/bucket_roller.log"          # pre-v2.4.0 log default; hint only
+LEGACY_OLD_STATE_DIR="/var/lib/bucket-roller"        # pre-v2.4.0 state root; hint only
+LEGACY_OLD_CONFIG="/etc/bucket-roller.conf"          # pre-v2.4.0 config path; hint only
 
 # Resolved at runtime by resolve_options():
 SPLUNK_HOME="$SPLUNK_HOME_DEFAULT"
@@ -53,6 +76,12 @@ DRY_RUN=0
 ASSUME_YES=0
 MULTI_MODE=0
 ROLL_WAIT=10
+# v2.4.0 --test-mode: SEED synthetic legacy buckets into a user-selected,
+# EXISTING index (ingest + roll-hot-buckets; never creates indexes, never
+# stops/starts Splunk). Migration stays a separate explicit run.
+TEST_MODE=0
+TEST_BUCKETS=3        # warm (legacy-format) bucket cycles to produce
+TEST_EVENTS=200       # synthetic events per cycle (sourcetype bucket_roller:testdata)
 HEC_URL=""
 HEC_TOKEN=""
 HEC_INDEX="bucket_roller"
@@ -65,6 +94,14 @@ AS_ROOT=0
 SPLUNK_SERVICE="Splunk"          # systemd unit name used by --as-root
 ROOT_RESTART_MASKED=0            # internal: we changed Restart= at runtime
 ROOT_RESTART_ORIG=""
+# v2.4.0 auto-chown rule: euid==0 (sudo, with OR without --as-root) => every
+# artifact this run creates or renames ends up owned by splunk:splunk.
+# EUID_EFFECTIVE mirrors $EUID so tests can exercise the root branches;
+# IS_ROOT_RUN/ROOT_CHOWN_OK are resolved by resolve_root_chown().
+EUID_EFFECTIVE="$EUID"
+IS_ROOT_RUN=0
+ROOT_CHOWN_OK=""        # "" unresolved | 1 enabled | 0 user/group missing (WARNed)
+declare -a RENAMED_PATHS=()   # bucket dirs renamed by THIS run (root-chown targets)
 
 declare -a SELECTED_INDEXES=()
 declare -a USER_EXCLUDES=()
@@ -294,6 +331,9 @@ hec_spool_append() {
         : > "$file" 2>/dev/null || { log WARN hec_spool "could not create spool file ${file}; event stays in the file log only"; return 1; }
     fi
     chmod 600 "$file" 2>/dev/null || true
+    # v2.4.0: root-run artifact net - spool dir/file end up splunk-owned.
+    root_chown "$dir"
+    root_chown "$file"
     if ! printf '%s\n' "$payload" >> "$file" 2>/dev/null; then
         log WARN hec_spool "spool append failed (${file}); event stays in the file log only"
         return 1
@@ -654,6 +694,11 @@ append_guid_to_buckets() {
                 log INFO guid_append "[dry-run] would rename ${bucket_name} -> ${bucket_name}_${guid}" "$index" "$bucket_name" "$guid"
             else
                 mv "$bucket" "${bucket}_${guid}"
+                # v2.4.0 root-run artifact net: the rename is a path THIS run
+                # touched - if it ends up non-splunk-owned (e.g. the dir was
+                # root-owned before), chown exactly that path. Best effort.
+                RENAMED_PATHS+=("${bucket}_${guid}")
+                root_chown "${bucket}_${guid}"
                 # Audit-grade rename record: old_name/new_name/index/guid as
                 # structured event keys - the index alone then is a complete
                 # record of every bucket rename (v2.2.0, additive keys).
@@ -685,11 +730,83 @@ find_stray_dirs() {
     return 0
 }
 
+# resolve_root_chown - ONE rule (v2.4.0): euid==0 (sudo, with or without
+# --as-root) => every artifact this run creates or renames must end up owned
+# by splunk:splunk ("when needed" = only what the run touched; no recursive
+# sweeps of untouched trees - the stray-dir sweep in chown_index stays
+# --as-root-only on purpose). Non-root runs never chown anything. If the
+# splunk user/group does not exist on this host: WARN once, skip, continue.
+resolve_root_chown() {
+    IS_ROOT_RUN=0
+    ROOT_CHOWN_OK=""
+    [[ "$EUID_EFFECTIVE" -eq 0 ]] || return 0
+    IS_ROOT_RUN=1
+    if ! getent passwd "$SPLUNK_USER" >/dev/null 2>&1 || ! getent group "$SPLUNK_GROUP" >/dev/null 2>&1; then
+        ROOT_CHOWN_OK=0
+        log WARN chown "user/group ${SPLUNK_USER}:${SPLUNK_GROUP} not found on this host; running as root but SKIPPING auto-chown of touched artifacts"
+        return 0
+    fi
+    ROOT_CHOWN_OK=1
+}
+
+# root_chown PATH - best-effort: when running as root, make sure a path this
+# run created/renamed is owned by splunk:splunk. Already-correct ownership is
+# a no-op; a failed chown WARNs and NEVER fails the migration (invariant).
+root_chown() {
+    local p="$1" owner
+    [[ "$IS_ROOT_RUN" -eq 1 && "$ROOT_CHOWN_OK" -eq 1 ]] || return 0
+    [[ -e "$p" ]] || return 0
+    owner="$(stat -c %U "$p" 2>/dev/null || echo unknown)"
+    [[ "$owner" == "$SPLUNK_USER" ]] && return 0
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        log INFO chown "[dry-run] would chown ${SPLUNK_USER}:${SPLUNK_GROUP} ${p} (root run; currently ${owner})"
+        return 0
+    fi
+    if chown "${SPLUNK_USER}:${SPLUNK_GROUP}" "$p" 2>/dev/null; then
+        log INFO chown "chown ${SPLUNK_USER}:${SPLUNK_GROUP} ${p} (root run; was ${owner})"
+    else
+        log WARN chown "chown failed for ${p} (root run); migration continues - local log remains source of truth"
+    fi
+}
+
+# ensure_tool_layout - v2.4.0: make sure the TOOL_DIR log/ and state/ dirs
+# exist and the log file is present (root runs: splunk-owned), then print a
+# ONE-LINE hint for each legacy pre-v2.4.0 location that still holds data
+# (old log, old state dir, old /etc config) - never moved, never deleted;
+# cheap, no magic. Never fails the run.
+ensure_tool_layout() {
+    local d
+    for d in "$(dirname "$LOG_FILE")" "$(dirname "$LOCK_FILE")"; do
+        if [[ ! -d "$d" ]] && ! mkdir -p "$d" 2>/dev/null; then
+            log WARN log_file "could not create ${d}; console logging unaffected, file logging will be missing"
+        fi
+    done
+    : >> "$LOG_FILE" 2>/dev/null || true   # create if missing (first write would too)
+    root_chown "$(dirname "$LOG_FILE")"
+    root_chown "$(dirname "$LOCK_FILE")"
+    root_chown "$LOG_FILE"
+    if [[ "$LOG_FILE" == "$LOG_FILE_DEFAULT" && -s "$LEGACY_OLD_LOG" && ! -e "$LOG_FILE" ]]; then
+        log INFO log_file "hint: an older, non-empty log exists at ${LEGACY_OLD_LOG} (pre-v2.4.0 default) - it was NOT moved; new log: ${LOG_FILE}"
+    fi
+    if [[ -n "$(find "$LEGACY_OLD_STATE_DIR" -maxdepth 0 -type d ! -empty 2>/dev/null)" ]]; then
+        log INFO log_file "hint: an older state/queue directory exists at ${LEGACY_OLD_STATE_DIR} (pre-v2.4.0 default) - it was NOT moved or deleted; new state dir: $(dirname "$LOCK_FILE")"
+    fi
+    if [[ "$CONFIG_FILE" == "$CONFIG_FILE_DEFAULT" && -f "$LEGACY_OLD_CONFIG" ]]; then
+        log INFO log_file "hint: a config file exists at ${LEGACY_OLD_CONFIG} (pre-v2.4.0 default) - it was NOT moved; config is now read from ${CONFIG_FILE} (move it there, or pass --config)"
+    fi
+    return 0
+}
+
 # chown_index INDEX
 # Privilege model: renames preserve splunk ownership, so in the standard
-# (splunk-user) mode we do NOT chown at all. The chown safety net runs only
-# on the optional root path (--as-root) AND only when stray non-splunk-owned
-# bucket dirs were detected. A missing/failed chown never fails the migration.
+# (splunk-user) mode we do NOT chown at all. TWO distinct mechanisms (v2.4.0):
+#   1. root_chown() - the artifact net: whenever euid==0, everything THIS run
+#      creates or renames (log file, HEC spool, renamed bucket dirs) is
+#      chowned to splunk:splunk. Not --as-root exclusive.
+#   2. chown_index below - the STRAY sweep: pre-existing non-splunk-owned
+#      bucket dirs are a root-path (--as-root) concern only, because fixing
+#      them means a recursive chown of the WHOLE index (untouched trees).
+# A missing/failed chown never fails the migration.
 chown_index() {
     local index="$1" strays strays_joined
     strays="$(find_stray_dirs "$index")"
@@ -701,14 +818,14 @@ chown_index() {
         return 0
     fi
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        if [[ "$AS_ROOT" -eq 1 && $EUID -eq 0 ]]; then
+        if [[ "$AS_ROOT" -eq 1 && "$EUID_EFFECTIVE" -eq 0 ]]; then
             log INFO chown "[dry-run] would chown -R ${SPLUNK_USER}:${SPLUNK_GROUP} ${SPLUNK_DB}/${index} (root path; stray dirs: ${strays_joined})" "$index"
         else
             log WARN chown "[dry-run] stray non-${SPLUNK_USER}-owned bucket dir(s) in index ${index}: ${strays_joined}- would skip chown in standard splunk-user mode; fixing them needs the root path: sudo $SCRIPT_NAME --as-root --index ${index}" "$index"
         fi
         return 0
     fi
-    if [[ "$AS_ROOT" -eq 1 && $EUID -eq 0 ]]; then
+    if [[ "$AS_ROOT" -eq 1 && "$EUID_EFFECTIVE" -eq 0 ]]; then
         if chown -R "${SPLUNK_USER}:${SPLUNK_GROUP}" "$SPLUNK_DB/$index" 2>/dev/null; then
             log INFO chown "chown -R ${SPLUNK_USER}:${SPLUNK_GROUP} ${SPLUNK_DB}/${index} (root path; stray dirs: ${strays_joined})" "$index"
         else
@@ -754,35 +871,33 @@ start_splunk() {
 # Locking (fail fast if another run holds the lock)
 # ----------------------------------------------------------------------------
 acquire_lock() {
-    local lock_dir candidate
-    for lock_dir in "$(dirname "$LOCK_FILE")" "$(dirname "$LOCK_FILE_FALLBACK")"; do
-        [[ -d "$lock_dir" ]] || continue
-        if [[ ! -w "$lock_dir" ]] && ! mkdir -p "$lock_dir" 2>/dev/null; then
-            continue
-        fi
-        if [[ "$lock_dir" == "$(dirname "$LOCK_FILE")" ]]; then
-            candidate="$LOCK_FILE"
-        else
-            candidate="$LOCK_FILE_FALLBACK"
-        fi
-        # shellcheck disable=SC2094  # intentional: read-write fd for flock
-        exec {LOCK_FD}>"$candidate" || continue
-        if flock -n "$LOCK_FD"; then
-            LOCK_FILE="$candidate"
-            LOCK_HELD=1
-            return 0
-        fi
-        # Candidate dir is usable but the lock is held: fail fast. Do NOT fall
-        # through to the fallback file - that would silently drop mutual
-        # exclusion with the run that actually holds the primary lock.
-        exec {LOCK_FD}>&- 2>/dev/null || true
-        log ERROR error "another bucket-roller run holds the lock (${candidate}); exiting"
+    # v2.4.0: ONE lock location - <tool dir>/state/bucket-roller.lock (the old
+    # /run/lock + /var/lock fallback pair is gone; state/ is the tool's own,
+    # install-created directory).
+    local lock_dir
+    lock_dir="$(dirname "$LOCK_FILE")"
+    if [[ ! -d "$lock_dir" ]] && ! mkdir -p "$lock_dir" 2>/dev/null; then
+        log ERROR error "cannot create the lock directory ${lock_dir}; exiting"
         EXIT_STATUS=1
         exit 1
-    done
-    log ERROR error "cannot create a usable lock file (tried ${LOCK_FILE} and ${LOCK_FILE_FALLBACK}); exiting"
-    EXIT_STATUS=1
-    exit 1
+    fi
+    # shellcheck disable=SC2094  # intentional: read-write fd for flock
+    if ! exec {LOCK_FD}>"$LOCK_FILE"; then
+        log ERROR error "cannot create the lock file ${LOCK_FILE}; exiting"
+        EXIT_STATUS=1
+        exit 1
+    fi
+    if ! flock -n "$LOCK_FD"; then
+        # Dir usable but the lock is held: fail fast (never silently drop
+        # mutual exclusion with the run that holds it).
+        exec {LOCK_FD}>&- 2>/dev/null || true
+        log ERROR error "another bucket-roller run holds the lock (${LOCK_FILE}); exiting"
+        EXIT_STATUS=1
+        exit 1
+    fi
+    LOCK_HELD=1
+    root_chown "$LOCK_FILE"   # v2.4.0: lock file is a root-run artifact
+    return 0
 }
 
 release_lock() {
@@ -899,6 +1014,9 @@ load_config() {
             log_file)           CFG_LOG_FILE="$value" ;;
             lock_file)          CFG_LOCK_FILE="$value" ;;
             dry_run)            CFG_DRY_RUN="$value" ;;
+            test_mode)          CFG_TEST_MODE="$value" ;;
+            test_buckets)       CFG_TEST_BUCKETS="$value" ;;
+            test_events)        CFG_TEST_EVENTS="$value" ;;
             yes)                CFG_YES="$value" ;;
             multi)              CFG_MULTI="$value" ;;
             roll_wait)          CFG_ROLL_WAIT="$value" ;;
@@ -991,6 +1109,22 @@ resolve_options() {
     elif truthy "${CFG_DRY_RUN:-}"; then DRY_RUN=1
     fi
 
+    # v2.4.0 test-mode knobs (same flag > env > config > default pattern).
+    if [[ -n "${FLAG_TEST_MODE:-}" ]]; then TEST_MODE=1
+    elif truthy "${BUCKET_ROLLER_TEST_MODE:-}"; then TEST_MODE=1
+    elif truthy "${CFG_TEST_MODE:-}"; then TEST_MODE=1
+    fi
+    if [[ -n "${FLAG_TEST_BUCKETS:-}" ]]; then TEST_BUCKETS="$FLAG_TEST_BUCKETS"
+    elif [[ -n "${BUCKET_ROLLER_TEST_BUCKETS:-}" ]]; then TEST_BUCKETS="$BUCKET_ROLLER_TEST_BUCKETS"
+    elif [[ -n "${CFG_TEST_BUCKETS:-}" ]]; then TEST_BUCKETS="$CFG_TEST_BUCKETS"
+    fi
+    if [[ -n "${FLAG_TEST_EVENTS:-}" ]]; then TEST_EVENTS="$FLAG_TEST_EVENTS"
+    elif [[ -n "${BUCKET_ROLLER_TEST_EVENTS:-}" ]]; then TEST_EVENTS="$BUCKET_ROLLER_TEST_EVENTS"
+    elif [[ -n "${CFG_TEST_EVENTS:-}" ]]; then TEST_EVENTS="$CFG_TEST_EVENTS"
+    fi
+    [[ "$TEST_BUCKETS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: --test-buckets must be a positive integer, got '${TEST_BUCKETS}'" >&2; exit 2; }
+    [[ "$TEST_EVENTS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: --test-events must be a positive integer, got '${TEST_EVENTS}'" >&2; exit 2; }
+
     if [[ -n "${FLAG_YES:-}" ]]; then ASSUME_YES=1
     elif truthy "${BUCKET_ROLLER_YES:-}"; then ASSUME_YES=1
     elif truthy "${CFG_YES:-}"; then ASSUME_YES=1
@@ -1053,6 +1187,10 @@ resolve_options() {
         local i
         for i in "${exc_src[@]}"; do USER_EXCLUDES+=("$i"); done
     fi
+
+    # v2.4.0: root-run auto-chown rule + tool-dir layout (helpers above).
+    resolve_root_chown
+    ensure_tool_layout
 }
 
 # effective exclusion list = always-exclude + user excludes
@@ -1084,10 +1222,13 @@ Options:
       --splunk-home PATH   Splunk installation path (default: /opt/splunk).
       --splunk-user USER   OS user owning Splunk (default: splunk).
       --splunk-group GRP   OS group owning Splunk (default: splunk).
-      --log-file PATH      Log file path (default: /var/log/bucket_roller.log).
-      --lock-file PATH     Lock file path (default: /run/lock/bucket-roller.lock,
-                           fallback /var/lock/bucket-roller.lock).
-      --config FILE        Config file (default: /etc/bucket-roller.conf, optional).
+      --log-file PATH      Log file path (default: <tool dir>/log/
+                           bucket_roller.log; the tool dir is this script's
+                           install root, env BUCKET_ROLLER_HOME).
+      --lock-file PATH     Lock file path (default: <tool dir>/state/
+                           bucket-roller.lock).
+      --config FILE        Config file (default: <tool dir>/conf/
+                           bucket-roller.conf, optional).
                            Safe key=value parsing; never eval'd.
       --hec-url URL        Splunk HEC endpoint (enables JSON event logging).
       --hec-token TOKEN    HEC token (Authorization: Splunk <token>).
@@ -1107,17 +1248,32 @@ Options:
                            Uses systemctl stop/start on the service unit and
                            enables the chown safety net. Requires sudo.
       --splunk-service UNIT  systemd unit for --as-root (default: Splunk).
+      --test-mode          SEED synthetic legacy buckets into an explicitly
+                            selected, EXISTING index (ingest via HEC + roll-
+                            hot-buckets; online, no splunk stop/start).
+                            NEVER creates indexes; migration stays a separate
+                            explicit run. Requires hec_url+hec_token. Needs
+                            an index selection (-i / interactive); mutually
+                            exclusive with --as-root. Combine with --dry-run
+                            to print the seed plan only.
+      --test-buckets N     Warm-bucket cycles to produce in test mode
+                            (default: 3).
+      --test-events M      Synthetic events per cycle in test mode
+                            (default: 200; sourcetype bucket_roller:testdata).
       -m, --multi              Multi-select mode in the interactive index loop.
       --no-color           Disable colored console output (also honors \$NO_COLOR).
   -h, --help               Show this help.
   -V, --version            Show version.
 
 Precedence: flag > env var (BUCKET_ROLLER_*) > config file > default.
-Env vars: BUCKET_ROLLER_SPLUNK_HOME, _SPLUNK_USER, _SPLUNK_GROUP, _LOG_FILE,
+Tool dir (v2.4.0): ALL tool-written files live under ONE self-contained
+folder derived from this script's location (bin/ conf/ log/ state/); override
+with BUCKET_ROLLER_HOME. Documented default install: /opt/splunk-bucket-roller.
+Env vars: BUCKET_ROLLER_HOME, BUCKET_ROLLER_SPLUNK_HOME, _SPLUNK_USER, _SPLUNK_GROUP, _LOG_FILE,
   _LOCK_FILE, _DRY_RUN, _YES, _MULTI, _INDEX (comma/space separated),
   _EXCLUDE (comma/space separated), _ROLL_WAIT, _HEC_URL, _HEC_TOKEN,
   _HEC_INDEX, _AS_ROOT, _SPLUNK_SERVICE, _REQUESTED_VIA, _JOB_ID,
-  _HEC_SPOOL_DIR.
+  _HEC_SPOOL_DIR, _TEST_MODE, _TEST_BUCKETS, _TEST_EVENTS.
 
 Always-excluded indexes: _internaldb audit _metrics _introspection
   _configtracker _telemetry
@@ -1141,6 +1297,7 @@ parse_args() {
     FLAG_HEC_INDEX="" FLAG_AS_ROOT="" FLAG_SPLUNK_SERVICE=""
     FLAG_REQUESTED_VIA="" FLAG_JOB_ID="" FLAG_HEC_SPOOL_DIR=""
     FLAG_HEC_SPOOL_DIR_GIVEN=""
+    FLAG_TEST_MODE="" FLAG_TEST_BUCKETS="" FLAG_TEST_EVENTS=""
     CONFIG_FILE_GIVEN=""
     declare -ga FLAG_INDEX_LIST=() FLAG_EXCLUDE_LIST=()
 
@@ -1177,6 +1334,11 @@ parse_args() {
             --hec-spool-dir)   [[ $# -ge 2 ]] || { echo "ERROR: --hec-spool-dir requires a value" >&2; exit 2; }; FLAG_HEC_SPOOL_DIR="$2"; FLAG_HEC_SPOOL_DIR_GIVEN=1; shift ;;
             --hec-spool-dir=*) FLAG_HEC_SPOOL_DIR="${1#*=}"; FLAG_HEC_SPOOL_DIR_GIVEN=1 ;;
             --as-root)         FLAG_AS_ROOT=1 ;;
+            --test-mode)      FLAG_TEST_MODE=1 ;;
+            --test-buckets)   [[ $# -ge 2 ]] || { echo "ERROR: --test-buckets requires a value" >&2; exit 2; }; FLAG_TEST_BUCKETS="$2"; shift ;;
+            --test-buckets=*) FLAG_TEST_BUCKETS="${1#*=}" ;;
+            --test-events)    [[ $# -ge 2 ]] || { echo "ERROR: --test-events requires a value" >&2; exit 2; }; FLAG_TEST_EVENTS="$2"; shift ;;
+            --test-events=*)  FLAG_TEST_EVENTS="${1#*=}" ;;
             --splunk-service)  [[ $# -ge 2 ]] || { echo "ERROR: --splunk-service requires a value" >&2; exit 2; }; FLAG_SPLUNK_SERVICE="$2"; shift ;;
             --splunk-service=*) FLAG_SPLUNK_SERVICE="${1#*=}" ;;
             -m|--multi)        FLAG_MULTI=1 ;;
@@ -1299,6 +1461,116 @@ print_header() {
     echo "runs as the 'splunk' user - no sudo needed (root only via --as-root, see --help)"
 }
 
+# hec_post_testdata PAYLOAD IDX -> 0 on 2xx. The token rides in curl's
+# --config (stdin), never in argv/ps (same safe mechanism as audit events).
+# On 400/403 (index not allowed / token scoped elsewhere) WARNs with guidance
+# and returns 1 - the caller aborts the current cycle safely.
+hec_post_testdata() {
+    local payload="$1" idx="$2" http_code url body_file
+    url="${HEC_URL%/}/services/collector/event"
+    body_file="$(mktemp 2>/dev/null)" || { log WARN test_seed "could not create a temp file for the HEC response" "$idx"; return 1; }
+    http_code="$(
+        {
+            printf 'header = "Authorization: Splunk %s"\n' "$(hec_cfg_escape "$HEC_TOKEN")"
+            printf 'header = "Content-Type: application/json"\n'
+        } | curl -sS -m 10 -o "$body_file" -w '%{http_code}' --config - \
+            -d "$payload" "$url" 2>/dev/null
+    )" || http_code="000"
+    rm -f "$body_file"
+    if [[ "$http_code" =~ ^2 ]]; then return 0; fi
+    if [[ "$http_code" == "400" || "$http_code" == "403" ]]; then
+        log WARN test_seed "HEC rejected the synthetic event for index ${idx} (HTTP ${http_code}): the HEC token must allow the TARGET index - check Settings > Data > HTTP Event Collector (allowed indexes), see https://docs.splunk.com/Documentation/Splunk/latest/Admin/HTTPEventCollector" "$idx"
+    else
+        log WARN test_seed "HEC POST for index ${idx} failed (HTTP ${http_code:-none}); is the HEC endpoint reachable?" "$idx"
+    fi
+    return 1
+}
+
+# run_test_mode - v2.4.0 --test-mode: SEED synthetic legacy-format buckets
+# into the user-selected, EXISTING index(es). Mechanism: on a standalone
+# instance, buckets Splunk writes have NO GUID suffix - that IS the legacy
+# format. So: ingest synthetic events via HEC (sourcetype=bucket_roller:
+# testdata) + roll-hot-buckets after each cycle => genuine warm legacy dirs,
+# visible to dbinspect, the app views and the migrator. NO fake directories,
+# NO suffix stripping, NO Splunk stop/start anywhere (ingest + roll are
+# online). NEVER creates indexes. Dry-run prints the plan only.
+run_test_mode() {
+    local idx cycle e seq_total=0
+    # HEC is the ingest transport - hard requirement.
+    if [[ -z "$HEC_URL" || -z "$HEC_TOKEN" ]]; then
+        echo "ERROR: --test-mode requires HEC to be configured (hec_url + hec_token via --hec-url/--hec-token, BUCKET_ROLLER_HEC_URL/_HEC_TOKEN, or the config file). Configure HEC first (Settings > Data > HTTP Event Collector)." >&2
+        EXIT_STATUS=2
+        exit 2
+    fi
+
+    # Loud banner BEFORE any write, then type-yes confirmation (--yes skips
+    # the prompt; the banner always prints).
+    echo -e "${YELLOW}${BOLD}TEST MODE${NC} - writing synthetic data to index(es): ${BOLD}${SELECTED_INDEXES[*]}${NC} on THIS instance."
+    echo -e "${YELLOW}Confirm these are throwaway/test indexes. Your HEC token must allow the selected index(es).${NC}"
+    echo -e "${YELLOW}No index will be created; Splunk is NOT stopped or started. Test data is tagged sourcetype=bucket_roller:testdata.${NC}"
+    if [[ $ASSUME_YES -eq 0 ]]; then
+        read -r -p "$(echo -e "${YELLOW}Type '${BOLD}yes${NC}${YELLOW}' to continue: ${NC}")" confirm || confirm=""
+        if [[ "$confirm" != "yes" ]]; then
+            echo -e "${RED}Aborted.${NC}"
+            log INFO test_seed "user declined test-mode confirmation; aborting"
+            RUN_END_LOGGED=1
+            exit 1
+        fi
+    else
+        log INFO test_seed "--yes given (or configured); skipping interactive confirmation"
+    fi
+
+    for idx in "${SELECTED_INDEXES[@]}"; do
+        # The index must already exist - test mode NEVER creates indexes.
+        if [[ ! -d "$SPLUNK_DB/$idx" ]]; then
+            echo "ERROR: index '${idx}' does not exist on this instance (${SPLUNK_DB}/${idx}); test mode never creates indexes." >&2
+            log ERROR test_seed "index '${idx}' does not exist on this instance; create it first (Settings > Indexes) or pick another index" "$idx"
+            EXIT_STATUS=1
+            exit 1
+        fi
+        if [[ $DRY_RUN -eq 1 ]]; then
+            log INFO test_seed "[dry-run] seed plan for index ${idx}: ${TEST_BUCKETS} cycle(s) x ${TEST_EVENTS} synthetic event(s) (sourcetype=bucket_roller:testdata), roll-hot-buckets after each cycle; nothing will be written" "$idx"
+            continue
+        fi
+        log INFO test_seed "seeding index ${idx}: ${TEST_BUCKETS} cycle(s) x ${TEST_EVENTS} event(s), sourcetype=bucket_roller:testdata" "$idx"
+        local aborted=0
+        for (( cycle=1; cycle<=TEST_BUCKETS; cycle++ )); do
+            for (( e=1; e<=TEST_EVENTS; e++ )); do
+                local payload
+                payload="$(printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}' \
+                    "$(date +%s)" "$seq_total" "$cycle")"
+                seq_total=$((seq_total + 1))
+                if ! hec_post_testdata "$payload" "$idx"; then
+                    aborted=1
+                    break
+                fi
+            done
+            if [[ $aborted -eq 1 ]]; then
+                log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} aborted safely (see WARN above); moving on to the next index" "$idx"
+                break
+            fi
+            roll_hot_buckets "$idx"   # existing helper: POST roll-hot-buckets + settle wait
+            sleep 2                   # brief settle between cycles
+            log INFO test_seed "cycle ${cycle}/${TEST_BUCKETS} done for index ${idx}" "$idx"
+        done
+    done
+
+    # Post-seed summary: legacy-format bucket dirs the seed produced (same
+    # predicate the migrator uses - is_legacy_bucket via count_legacy_buckets).
+    local idx2 cnt summary=""
+    for idx2 in "${SELECTED_INDEXES[@]}"; do
+        cnt="$(count_legacy_buckets "$idx2")"
+        summary+="${idx2}=${cnt} "
+        log INFO test_seed "legacy-format bucket dirs under ${SPLUNK_DB}/${idx2}/db: ${cnt}" "$idx2"
+    done
+    echo -e "${GREEN}${BOLD}Test seeding complete.${NC} Legacy-format buckets per index: ${summary% }"
+    echo "Next step: start the migration from the app (Bucket Roller -> Start Migration) or run the CLI."
+    echo "(Test data is identifiable via sourcetype=bucket_roller:testdata; cleanup is an operator action - see README.)"
+    log INFO test_seed "test seeding complete; indexes=${SELECTED_INDEXES[*]}; legacy_buckets=${summary% }; events_posted=${seq_total}; dry_run=${DRY_RUN}"
+    RUN_END_LOGGED=1   # the summary above is the run_end for this mode
+    HEC_EVENT_EXTRA=""
+}
+
 main() {
     parse_args "$@"
 
@@ -1309,6 +1581,13 @@ main() {
     fi
     load_config "$CONFIG_FILE"
     resolve_options
+
+    # v2.4.0 mutual exclusion: test mode SEEDS ONLY and never stops Splunk -
+    # combining it with the root path makes no sense. Fail before any prompt.
+    if [[ $TEST_MODE -eq 1 && $AS_ROOT -eq 1 ]]; then
+        echo "ERROR: --test-mode is mutually exclusive with --as-root (seeding never stops Splunk; no root needed)." >&2
+        exit 2
+    fi
 
     # The Splunk base dir must actually exist - a typo in --splunk-home would
     # otherwise fail obscurely deep in the run. Fail fast with guidance.
@@ -1354,8 +1633,10 @@ main() {
     # Fail fast if another run is in progress.
     acquire_lock
 
-    # Confirmation (v1 UX), unless --yes / config / env says so.
-    if [[ $ASSUME_YES -eq 0 ]]; then
+    # Confirmation (v1 UX), unless --yes / config / env says so. Test mode
+    # shows its OWN banner + confirmation after index selection (the warning
+    # below - "shut down Splunk" - does not apply to seeding).
+    if [[ $ASSUME_YES -eq 0 && $TEST_MODE -eq 0 ]]; then
         echo -e "${YELLOW}${BOLD}WARNING:${NC} This tool will ${RED}roll hot buckets to warm${NC} for selected indexes and ${RED}shut down Splunk${NC}."
         read -r -p "$(echo -e "${YELLOW}Type '${BOLD}yes${NC}${YELLOW}' to continue: ${NC}")" confirm || confirm=""
         if [[ "$confirm" != "yes" ]]; then
@@ -1376,6 +1657,12 @@ main() {
     fi
 
     if [[ ${#SELECTED_INDEXES[@]} -eq 0 ]]; then
+        if [[ $TEST_MODE -eq 1 ]]; then
+            echo "ERROR: --test-mode requires an explicit index selection (-i NAME, repeatable; or pick one in the interactive list). The tool never creates indexes and never picks a default." >&2
+            log ERROR test_seed "test mode started without an index selection; exiting"
+            EXIT_STATUS=2
+            exit 2
+        fi
         echo -e "${YELLOW}No indexes selected. Exiting.${NC}"
         log INFO run_end "no indexes selected; nothing to do"
         exit 0
@@ -1396,6 +1683,13 @@ main() {
             exit 2
         fi
     done
+
+    # v2.4.0 test mode: seeding-only branch - it never reaches the migration
+    # phases below (no stop/start, no renames, no index creation).
+    if [[ $TEST_MODE -eq 1 ]]; then
+        run_test_mode
+        exit 0
+    fi
 
     # Capability check (rename perms, Splunkd ownership, root-path validity).
     if ! check_capabilities; then

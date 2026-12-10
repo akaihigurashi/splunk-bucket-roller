@@ -15,10 +15,12 @@
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now bucket-roller-worker.service
 #
-# Queue-dir ownership (the splunk user must be able to write queue/ - the app's
-# search command and bin/bucket-roller-enqueue run as splunk):
-#   sudo install -d -o splunk -g splunk -m 0750 /var/lib/bucket-roller
-#   (or: install -d -m 2770 + chgrp splunk, if a shared group is preferred)
+# Tool-dir ownership (v2.4.0: the tool is ONE self-contained folder; the
+# splunk user must be able to write state/ and log/ - the app's search command
+# and bin/bucket-roller-enqueue run as splunk):
+#   sudo install -d -o splunk -g splunk /opt/splunk-bucket-roller \
+#       /opt/splunk-bucket-roller/{bin,conf,log,state}
+#   sudo chown -R splunk:splunk /opt/splunk-bucket-roller
 
 [Unit]
 Description=Bucket Roller job-queue worker (splunk-user migrations)
@@ -29,7 +31,8 @@ After=network.target
 Type=simple
 User=splunk
 Group=splunk
-ExecStart=/opt/splunk-bucket-roller/bin/bucket-roller-worker --daemon --interval 5 --state-dir /var/lib/bucket-roller
+# state/log defaults derive from the install root (<tool dir>/state, <tool dir>/log)
+ExecStart=/opt/splunk-bucket-roller/bin/bucket-roller-worker --daemon --interval 5
 Restart=on-failure
 RestartSec=5
 

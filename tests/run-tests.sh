@@ -17,7 +17,7 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLI="$REPO_ROOT/bin/bucket-roller"
-APP_DIR="$REPO_ROOT/splunk-app"
+APP_DIR="$REPO_ROOT/bucket_roller"
 
 FIXTURE_GUID="A1B2C3D4-E5F6-7A8B-9C0D-EF1234567890"
 TMPDIR_TEST="$(mktemp -d "${TMPDIR:-/tmp}/bucket-roller-tests.XXXXXX")"
@@ -271,7 +271,7 @@ test_shellcheck() {
 }
 
 # ----------------------------------------------------------------------------
-# Test 8: XML well-formedness of all splunk-app XML files
+# Test 8: XML well-formedness of all bucket_roller app XML files
 # ----------------------------------------------------------------------------
 test_xml_wellformed() {
     command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
@@ -380,7 +380,8 @@ test_worker_dry_run_e2e() {
         --state-dir "$state" --log-file "$TMPDIR_TEST/worker-job.log")" || return 1
     [[ -n "$job_id" ]] || return 1
 
-    "$REPO_ROOT/bin/bucket-roller-worker" --once \
+    BUCKET_ROLLER_HOME="$TMPDIR_TEST/toolhome" \
+        "$REPO_ROOT/bin/bucket-roller-worker" --once \
         --state-dir "$state" \
         --lock-file "$TMPDIR_TEST/worker.lock" \
         --cli-bin "$CLI" \
@@ -416,8 +417,8 @@ PYEOF
     grep -q 'stopping Splunk' "$TMPDIR_TEST/worker-job.log" \
         && { printf '  Splunk was actually stopped during a dry-run job!\n' >&2; return 1; }
 
-    # worker log exists
-    [[ -s "$state/worker.log" ]] || { printf '  worker.log missing\n' >&2; return 1; }
+    # worker log exists under the tool dir's log/ (v2.4.0 single tool dir)
+    [[ -s "$TMPDIR_TEST/toolhome/log/worker.log" ]] || { printf '  worker.log missing\n' >&2; return 1; }
     return 0
 }
 
@@ -444,7 +445,8 @@ test_worker_revalidates_indexes() {
     printf '%s' '{"job_id":"tampered-dotdot","created_at":1,"created_by":"x","requested_via":"cli","indexes":["main"],"options":{"dry_run":true,"roll_wait":10,"hec_url":"","hec_token":"","hec_index":"","log_file":"","splunk_home":"/opt/splunk/../etc"},"status":"queued"}' \
         > "$state/queue/tampered-dotdot.json"
 
-    "$REPO_ROOT/bin/bucket-roller-worker" --once \
+    BUCKET_ROLLER_HOME="$TMPDIR_TEST/toolhome" \
+        "$REPO_ROOT/bin/bucket-roller-worker" --once \
         --state-dir "$state" \
         --lock-file "$TMPDIR_TEST/worker-tamper.lock" \
         --cli-bin "$CLI" \
@@ -598,7 +600,7 @@ test_conf_wellformed() {
     # (app, commands, searchbnf, savedsearches) and one bin script. Index
     # definitions and setup tooling must NOT ship with the app: indexes are
     # created cluster-wide by the operator (documented in README +
-    # docs/splunk-app.md), so any new file in those spots is a regression.
+    # docs/app.md), so any new file in those spots is a regression.
     local confs bins
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
     assert_eq "$confs" "app.conf commands.conf savedsearches.conf searchbnf.conf " "shipped conf files" || return 1
@@ -820,7 +822,8 @@ test_worker_blanks_hec_token() {
     perms="$(stat -c '%a' "$state/queue/${job_id}.json")"
     assert_eq "$perms" "600" "queue job file perms" || return 1
 
-    "$REPO_ROOT/bin/bucket-roller-worker" --once \
+    BUCKET_ROLLER_HOME="$TMPDIR_TEST/toolhome" \
+        "$REPO_ROOT/bin/bucket-roller-worker" --once \
         --state-dir "$state" --lock-file "$TMPDIR_TEST/token.lock" \
         --cli-bin "$CLI" --splunk-home "$FIXTURE" >/dev/null 2>&1 || return 1
 
@@ -1089,6 +1092,279 @@ PYEOF
 }
 
 # ----------------------------------------------------------------------------
+# Test 25: v2.4.0 single tool dir - TOOL_DIR-relative defaults + hint consts
+# ----------------------------------------------------------------------------
+test_tool_dir_defaults() {
+    # Sourced CLI: TOOL_DIR derives from the script's own location (bin/..).
+    assert_eq "$TOOL_DIR" "$REPO_ROOT" "TOOL_DIR must be the repo root when sourced from bin/" || return 1
+    assert_eq "$LOG_FILE_DEFAULT" "$REPO_ROOT/log/bucket_roller.log" "default log path" || return 1
+    assert_eq "$CONFIG_FILE_DEFAULT" "$REPO_ROOT/conf/bucket-roller.conf" "default config path" || return 1
+    assert_eq "$LOCK_FILE_DEFAULT" "$REPO_ROOT/state/bucket-roller.lock" "default lock path" || return 1
+
+    # HEC spool default derives from dirname(LOG_FILE) (follows the log dir).
+    grep -q 'dirname "$LOG_FILE")/bucket_roller.hec-spool' "$CLI" \
+        || { printf '  spool default no longer derives from the log dir\n' >&2; return 1; }
+
+    # All three scripts resolve TOOL_DIR via BUCKET_ROLLER_HOME identically.
+    local f
+    for f in "$REPO_ROOT/bin/bucket-roller" "$REPO_ROOT/bin/bucket-roller-enqueue" "$REPO_ROOT/bin/bucket-roller-worker"; do
+        grep -q 'BUCKET_ROLLER_HOME' "$f" || { printf '  %s does not honor BUCKET_ROLLER_HOME\n' "$f" >&2; return 1; }
+        grep -q 'TOOL_DIR=' "$f" || { printf '  %s has no TOOL_DIR\n' "$f" >&2; return 1; }
+    done
+
+    # Legacy-location hint constants exist (hint only, never moved).
+    grep -q 'LEGACY_OLD_LOG="/var/log/bucket_roller.log"' "$CLI" || return 1
+    grep -q 'LEGACY_OLD_STATE_DIR="/var/lib/bucket-roller"' "$CLI" || return 1
+    grep -q 'LEGACY_OLD_CONFIG="/etc/bucket-roller.conf"' "$CLI" || return 1
+
+    # Usage + conf example reflect the tool-dir defaults.
+    "$CLI" --help | grep -q '<tool dir>/log/' || { printf '  usage missing <tool dir>/log/ default\n' >&2; return 1; }
+    grep -q 'test_mode' "$REPO_ROOT/conf/bucket-roller.conf.example" || return 1
+    grep -q 'test_buckets' "$REPO_ROOT/conf/bucket-roller.conf.example" || return 1
+    grep -q 'test_events' "$REPO_ROOT/conf/bucket-roller.conf.example" || return 1
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 26: root_chown helper (fake chown/stat stubs; no real root needed)
+# ----------------------------------------------------------------------------
+test_root_chown_helper() {
+    local fakebin="$TMPDIR_TEST/rootchown-bin" chowned="$TMPDIR_TEST/chown.calls" target
+    mkdir -p "$fakebin"; : > "$chowned"
+    cat > "$fakebin/chown" <<'CHOWN_EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${CHOWN_CALL_LOG:-/dev/null}"
+CHOWN_EOF
+    cat > "$fakebin/stat" <<'STAT_EOF'
+#!/usr/bin/env bash
+# Fake stat: reports $FAKE_STAT_OWNER for any path.
+printf '%s\n' "${FAKE_STAT_OWNER:-nobody}"
+STAT_EOF
+    chmod +x "$fakebin/chown" "$fakebin/stat"
+
+    target="$(mktemp)"
+    export PATH="$fakebin:$PATH" CHOWN_CALL_LOG="$chowned" LOG_FILE="$TMPDIR_TEST/rootchown.log" HEC_URL=""
+    SPLUNK_USER="splunk"; SPLUNK_GROUP="splunk"; DRY_RUN=0
+
+    # Case 1: root run, foreign owner -> chown splunk:splunk <path> invoked.
+    IS_ROOT_RUN=1; ROOT_CHOWN_OK=1; FAKE_STAT_OWNER="somebody"
+    export FAKE_STAT_OWNER
+    root_chown "$target"
+    grep -q "^splunk:splunk $target$" "$chowned" || { printf '  chown not invoked for foreign-owned path\n' >&2; return 1; }
+
+    # Case 2: already splunk-owned -> no chown call.
+    : > "$chowned"; FAKE_STAT_OWNER="splunk"; export FAKE_STAT_OWNER
+    root_chown "$target"
+    [[ ! -s "$chowned" ]] || { printf '  chown invoked despite splunk ownership\n' >&2; return 1; }
+
+    # Case 3: dry-run -> "would chown" logged, no chown call.
+    : > "$chowned"; : > "$LOG_FILE"; DRY_RUN=1; FAKE_STAT_OWNER="somebody"; export FAKE_STAT_OWNER
+    root_chown "$target"
+    [[ ! -s "$chowned" ]] || { printf '  chown invoked in dry-run\n' >&2; return 1; }
+    grep -q 'would chown splunk:splunk' "$LOG_FILE" || { printf '  dry-run did not log "would chown"\n' >&2; return 1; }
+
+    # Case 4: user/group missing (ROOT_CHOWN_OK=0) -> silent no-op.
+    DRY_RUN=0; : > "$chowned"; : > "$LOG_FILE"; ROOT_CHOWN_OK=0
+    root_chown "$target"
+    [[ ! -s "$chowned" ]] || { printf '  chown invoked with ROOT_CHOWN_OK=0\n' >&2; return 1; }
+
+    # Case 5: non-root run -> never chowns.
+    ROOT_CHOWN_OK=1; IS_ROOT_RUN=0
+    root_chown "$target"
+    [[ ! -s "$chowned" ]] || { printf '  chown invoked in non-root run\n' >&2; return 1; }
+
+    rm -f "$target"
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 27: rename guard (no old app-folder refs outside CHANGELOG) + app structure
+# ----------------------------------------------------------------------------
+test_rename_guard_and_structure() {
+    local hits tok
+    # Token assembled at runtime: this harness must not itself contain the
+    # literal string the guard greps for.
+    tok="splunk"; tok="$tok-app"
+    hits="$(grep -rn "$tok" --exclude-dir=.git "$REPO_ROOT" 2>/dev/null | grep -v "/CHANGELOG.md:" || true)"
+    if [[ -n "$hits" ]]; then
+        printf '  %s references outside CHANGELOG:\n%s\n' "$tok" "$hits" >&2
+        return 1
+    fi
+    # One clearly-named deployment folder: app.conf + default/ + bin/.
+    [[ -f "$APP_DIR/default/app.conf" ]] || { printf '  bucket_roller/default/app.conf missing\n' >&2; return 1; }
+    [[ -d "$APP_DIR/default" && -d "$APP_DIR/bin" ]] || { printf '  bucket_roller/ structure incomplete\n' >&2; return 1; }
+    grep -q '^version = 2.4.0$' "$APP_DIR/default/app.conf" || { printf '  app.conf not bumped to 2.4.0\n' >&2; return 1; }
+    grep -q '^SCRIPT_VERSION="2.4.0"$' "$CLI" || { printf '  SCRIPT_VERSION not bumped to 2.4.0\n' >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 28: --test-mode argument validation (index required, mutex, HEC req)
+# ----------------------------------------------------------------------------
+test_testmode_arg_validation() {
+    local fx out rc common
+    fx="$(build_fixture)"
+    common=(--splunk-home "$fx" --log-file "$TMPDIR_TEST/tm-val.log" --lock-file "$TMPDIR_TEST/tm-val.lock")
+
+    # No index selection -> usage error, exit 2 (stdin closed: interactive
+    # list gets EOF -> accept with an empty selection).
+    out="$("$CLI" --test-mode --yes "${common[@]}" </dev/null 2>&1)"; rc=$?
+    [[ $rc -eq 2 ]] || { printf '  no-index test-mode exit %d (want 2)\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
+
+    # Mutual exclusion with --as-root -> exit 2.
+    out="$("$CLI" --test-mode --as-root -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
+    [[ $rc -eq 2 ]] || { printf '  test-mode+as-root exit %d (want 2)\n' "$rc" >&2; return 1; }
+    printf '%s' "$out" | grep -qi 'mutually exclusive' || { printf '  mutex error message missing\n' >&2; return 1; }
+
+    # HEC not configured -> clear error, exit 2.
+    out="$("$CLI" --test-mode --yes -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
+    [[ $rc -eq 2 ]] || { printf '  missing-HEC test-mode exit %d (want 2)\n' "$rc" >&2; return 1; }
+    printf '%s' "$out" | grep -q 'HEC' || { printf '  missing-HEC error does not mention HEC\n' >&2; return 1; }
+
+    # Bad --test-buckets value -> exit 2.
+    out="$("$CLI" --test-mode --test-buckets 0 -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
+    [[ $rc -eq 2 ]] || { printf '  test-buckets=0 exit %d (want 2)\n' "$rc" >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 29: --test-mode --dry-run prints the seed plan, makes ZERO calls
+# ----------------------------------------------------------------------------
+test_testmode_dry_run_plan() {
+    local fx fakebin curl_log out before after rc
+    fx="$(build_fixture)"
+    mkdir -p "$fx/var/lib/splunk/testidx/db"
+    fakebin="$TMPDIR_TEST/tm-dry-bin"; make_fake_curl "$fakebin"
+    curl_log="$TMPDIR_TEST/tm-dry-curl.log"; : > "$curl_log"
+
+    before="$(find "$fx/var/lib/splunk" | sort)"
+    out="$(PATH="$fakebin:$PATH" FAKE_CURL_LOG="$curl_log" \
+        "$CLI" --test-mode --dry-run --yes -i testidx \
+        --splunk-home "$fx" --hec-url https://splunk.example.com:8088 --hec-token t \
+        --log-file "$TMPDIR_TEST/tm-dry.log" --lock-file "$TMPDIR_TEST/tm-dry.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  dry-run test-mode exit %d\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
+
+    after="$(find "$fx/var/lib/splunk" | sort)"
+    assert_eq "$after" "$before" "dry-run test-mode changed the tree" || return 1
+
+    printf '%s' "$out" | grep -q '\[dry-run\] seed plan' || { printf '  no seed-plan line in output\n' >&2; return 1; }
+    printf '%s' "$out" | grep -q 'TEST MODE' || { printf '  banner missing\n' >&2; return 1; }
+    # Zero synthetic ingest POSTs (audit events may ride the same fake curl,
+    # and their MESSAGES quote the sourcetype - count the payload marker).
+    if grep -q '"test_mode":true' "$curl_log"; then
+        printf '  dry-run test-mode POSTed synthetic data\n' >&2
+        return 1
+    fi
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 30: --test-mode seeding end-to-end against stubbed REST/HEC
+# (fake su/splunk/curl; fake splunk materializes a legacy bucket dir per
+#  roll-hot-buckets call, proving the post-seed summary predicate)
+# ----------------------------------------------------------------------------
+test_testmode_seeding_e2e() {
+    local fx fakebin curl_log splunk_log su_log out rc n
+    fx="$(build_fixture)"
+    mkdir -p "$fx/var/lib/splunk/testidx/db"
+    fakebin="$TMPDIR_TEST/tm-seed-bin"
+    mkdir -p "$fakebin"
+
+    # Fake curl: records payloads, prints the HTTP code hec_post_testdata reads.
+    cat > "$fakebin/curl" <<'CURL_EOF'
+#!/usr/bin/env bash
+payload=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --config) shift; [[ "${1:-}" == "-" ]] && cat >/dev/null ;;
+        -d) payload="${2:-}"; shift ;;
+    esac
+    shift
+done
+if [[ -n "${FAKE_CURL_LOG:-}" && -n "$payload" ]]; then
+    printf '%s\n' "$payload" >> "$FAKE_CURL_LOG"
+fi
+printf '%s' "${FAKE_HTTP_CODE:-200}"
+CURL_EOF
+    # Fake su: run the -c command string in this (already faked) environment.
+    cat > "$fakebin/su" <<'SU_EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${FAKE_SU_LOG:-/dev/null}"
+eval "${@: -1}"
+SU_EOF
+    chmod +x "$fakebin/curl" "$fakebin/su"
+
+    curl_log="$TMPDIR_TEST/tm-seed-curl.log"; : > "$curl_log"
+    splunk_log="$TMPDIR_TEST/tm-seed-splunk.log"; : > "$splunk_log"
+    su_log="$TMPDIR_TEST/tm-seed-su.log"; : > "$su_log"
+
+    # Fake splunk binary: logs invocations; roll-hot-buckets materializes one
+    # legacy-format warm bucket dir for the target index (what real Splunk
+    # would leave behind online).
+    cat > "$fx/bin/splunk" <<SPLUNK_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${splunk_log}"
+for a in "\$@"; do
+    if [[ "\$a" == /data/indexes/*/roll-hot-buckets ]]; then
+        idx="\$(printf '%s' "\$a" | sed -E 's|/data/indexes/([^/]+)/.*|\1|')"
+        n=\$(cat '${fx}/.rollcount' 2>/dev/null || echo 0)
+        n=\$((n + 1))
+        printf '%s' "\$n" > '${fx}/.rollcount'
+        mkdir -p ${fx}/var/lib/splunk/\$idx/db/db_170000000\${n}_1700000000_\${n}
+    fi
+done
+exit 0
+SPLUNK_EOF
+    chmod +x "$fx/bin/splunk"
+
+    out="$(PATH="$fakebin:$PATH" \
+        FAKE_CURL_LOG="$curl_log" FAKE_HTTP_CODE=200 \
+        FAKE_SPLUNK_LOG_FILE="$splunk_log" FAKE_SU_LOG="$su_log" \
+        "$CLI" --test-mode --yes -i testidx --test-buckets 2 --test-events 5 --roll-wait 1 \
+        --splunk-home "$fx" --hec-url https://splunk.example.com:8088 --hec-token t \
+        --log-file "$TMPDIR_TEST/tm-seed.log" --lock-file "$TMPDIR_TEST/tm-seed.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  seeding exit %d\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
+
+    # 2 cycles x 5 events = 10 synthetic ingest POSTs (payload marker;
+    # audit-event messages also quote the sourcetype string).
+    n="$(grep -c '"test_mode":true' "$curl_log" || true)"
+    [[ "$n" -eq 10 ]] || { printf '  synthetic POSTs: %d (want 10)\n' "$n" >&2; return 1; }
+
+    # roll-hot-buckets issued exactly twice, for the SELECTED index only.
+    n="$(grep -c 'roll-hot-buckets' "$splunk_log" || true)"
+    [[ "$n" -eq 2 ]] || { printf '  roll calls: %d (want 2)\n' "$n" >&2; return 1; }
+    grep -q '/data/indexes/testidx/roll-hot-buckets' "$splunk_log" || { printf '  roll targeted the wrong index\n' >&2; return 1; }
+
+    # NEVER stops/starts Splunk in test mode.
+    if grep -Eq '(^|[[:space:]])(stop|start)([[:space:]]|$)' "$splunk_log"; then
+        printf '  test mode touched splunk stop/start:\n%s\n' "$(cat "$splunk_log")" >&2
+        return 1
+    fi
+
+    # Post-seed summary counts the materialized legacy dirs (2) and hints next step.
+    printf '%s' "$out" | grep -q 'testidx=2' || { printf '  summary missing testidx=2:\n%s\n' "$out" >&2; return 1; }
+    printf '%s' "$out" | grep -q 'Start Migration' || { printf '  summary missing next-step hint\n' >&2; return 1; }
+
+    # Confirmation decline path: no POSTs, exit 1.
+    : > "$curl_log"
+    out="$(printf 'no\n' | PATH="$fakebin:$PATH" FAKE_CURL_LOG="$curl_log" FAKE_HTTP_CODE=200 \
+        FAKE_SPLUNK_LOG_FILE="$splunk_log" FAKE_SU_LOG="$su_log" \
+        "$CLI" --test-mode -i testidx --splunk-home "$fx" \
+        --hec-url https://splunk.example.com:8088 --hec-token t \
+        --log-file "$TMPDIR_TEST/tm-seed2.log" --lock-file "$TMPDIR_TEST/tm-seed2.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 1 ]] || { printf '  declined confirmation exit %d (want 1)\n' "$rc" >&2; return 1; }
+    if grep -q '"test_mode":true' "$curl_log"; then
+        printf '  declined run still POSTed synthetic data\n' >&2
+        return 1
+    fi
+    printf '%s' "$out" | grep -q 'TEST MODE' || { printf '  banner missing on declined run\n' >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
 # Run all tests
 # ----------------------------------------------------------------------------
 FIXTURE="$(build_fixture)"
@@ -1104,7 +1380,7 @@ run_test "4. dry-run changes nothing, prints plan"             test_dry_run
 run_test "5. append_guid_to_buckets renames exactly legacy"    test_append_guid
 run_test "6. HEC JSON builder valid + required keys"           test_hec_json
 run_test "7. shellcheck gate (all shell scripts)"              test_shellcheck
-run_test "8. XML well-formedness (splunk-app)"                 test_xml_wellformed
+run_test "8. XML well-formedness (bucket_roller)"                 test_xml_wellformed
 run_test "9. enqueue valid job JSON (round-trip, allowlist ok)" test_enqueue_valid_job
 run_test "10. enqueue rejects system/_-prefixed/bad names"     test_enqueue_rejects_bad_names
 run_test "11. worker --once dry-run job end-to-end (splunk user)" test_worker_dry_run_e2e
@@ -1122,6 +1398,12 @@ run_test "21. HEC spool on failure + drain after start"         test_hec_spool_a
 run_test "22. stopped-window events spooled, no retries"        test_hec_spool_stopped_window
 run_test "23. audit-rich event keys (run_start/guid_append/run_end)" test_audit_event_keys
 run_test "24. v2.2.0 view structure (verdict row, audit view)"  test_v22_view_structure
+run_test "25. tool-dir defaults + legacy-hint consts"           test_tool_dir_defaults
+run_test "26. root_chown helper (fake chown/stat stubs)"        test_root_chown_helper
+run_test "27. rename guard + bucket_roller structure"           test_rename_guard_and_structure
+run_test "28. --test-mode argument validation"                  test_testmode_arg_validation
+run_test "29. --test-mode dry-run prints plan, zero calls"      test_testmode_dry_run_plan
+run_test "30. --test-mode seeding e2e (stubbed REST/HEC)"       test_testmode_seeding_e2e
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

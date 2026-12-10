@@ -336,7 +336,7 @@
         Mechanism per official docs:
         collect (<code class="br-mono">index=</code> must pre-exist; a non-<code class="br-mono">stash</code>
         sourcetype counts against license usage) and the saved-search stanza shape - see
-        docs/splunk-app.md for citations.</p>
+        docs/app.md for citations.</p>
         <p>After a migration run the CLI also prints a progress one-liner for a cluster peer
         and this v1-compatible snippet for non-replicated buckets:</p>
         <pre class="br-mono">| dbinspect index=&lt;index&gt;

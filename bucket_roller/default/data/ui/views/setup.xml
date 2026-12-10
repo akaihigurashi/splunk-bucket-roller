@@ -4,8 +4,9 @@
     <panel>
       <title>1. Install the app</title>
       <html>
-        <p>Copy the <code>splunk-app/</code> directory from the repository to
-        <code>$SPLUNK_HOME/etc/apps/bucket_roller</code> on your search head (or deploy
+        <p>Copy the <code>bucket_roller/</code> folder from the repository to
+        <code>$SPLUNK_HOME/etc/apps/</code> on your search head (the folder is named exactly
+        what it becomes: <code>$SPLUNK_HOME/etc/apps/bucket_roller</code>; or deploy
         it via bundle), then restart Splunk. The app appears in the Apps list as
         <strong>Bucket Roller</strong>.</p>
       </html>
@@ -38,16 +39,23 @@
   </row>
   <row>
     <panel>
-      <title>3. Install the CLI on each instance</title>
+      <title>3. Install the tool + worker on each instance</title>
       <html>
-        <p>Copy <code>bin/bucket-roller</code> to each standalone indexer / instance you
-        want to migrate (for example <code>/usr/local/bin/bucket-roller</code>, mode
-        0755). Requirements: bash, coreutils, findutils, grep/sed/awk; curl is optional
-        (HEC logging only).</p>
-        <p>Run <code>bucket-roller --help</code> for the full flag list, or configure
-        defaults in <code>/etc/bucket-roller.conf</code> (see
+        <p>Install the ONE self-contained tool folder on each standalone
+        indexer / instance you want to migrate (default
+        <code>/opt/splunk-bucket-roller</code>, splunk-owned — see the
+        repository README for the exact install commands; layout:
+        <code>bin/ conf/ log/ state/</code>). Then start the worker
+        (systemd <code>User=splunk</code> or cron fallback — see
+        <code>packaging/</code>): it is <strong>required for app-triggered
+        migrations</strong> — jobs queued from the Start Migration view never
+        run without it.</p>
+        <p>The app starts migrations; the CLI is the engine and the
+        fallback/legacy interface. Run
+        <code>bucket-roller --help</code> for the full flag list, or configure
+        defaults in <code>&lt;tool dir&gt;/conf/bucket-roller.conf</code> (see
         <code>conf/bucket-roller.conf.example</code> in the repository):</p>
-        <pre>sudo bucket-roller --hec-url https://splunk.example.com:8088 \
+        <pre>/opt/splunk-bucket-roller/bin/bucket-roller --hec-url https://splunk.example.com:8088 \
   --hec-token &lt;token-from-step-2&gt; --hec-index bucket_roller --dry-run</pre>
       </html>
     </panel>
@@ -61,7 +69,7 @@
           <li>Migrate <strong>one instance at a time</strong>.</li>
           <li>Always run <code>--dry-run</code> first to preview planned actions.</li>
           <li>HEC logging is best-effort: if Splunk/HEC is down, the local log file
-              (<code>/var/log/bucket_roller.log</code> by default) remains the source of truth.</li>
+              (<code>&lt;tool dir&gt;/log/bucket_roller.log</code> by default) remains the source of truth.</li>
         </ul>
       </html>
     </panel>

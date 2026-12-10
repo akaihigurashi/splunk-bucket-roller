@@ -11,7 +11,7 @@
  *   - job status panel reading recent bucket_roller:cli events for the job_id
  *
  * NOTE: this integration cannot be runtime-tested outside a live Splunk Web
- * instance (see docs/splunk-app.md). It degrades gracefully: if splunkjs is
+ * instance (see docs/app.md). It degrades gracefully: if splunkjs is
  * missing it shows an explanatory message instead of throwing.
  *
  * Brand rules honored: single accent-red CTA per view; warnings/failures use

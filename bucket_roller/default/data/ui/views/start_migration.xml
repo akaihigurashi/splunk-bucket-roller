@@ -14,7 +14,7 @@
 
     The JS (appserver/static/js/start_migration.js) and dashboard XML CANNOT
     be runtime-tested outside a live Splunk instance - validate on a live
-    Splunk Web instance (see docs/splunk-app.md). The bash layers (enqueue,
+    Splunk Web instance (see docs/app.md). The bash layers (enqueue,
     search command, worker, queue/state) ARE covered by tests/run-tests.sh.
 
     Brand rules: ONE accent-red CTA per view ("Queue Migration"); the modal's

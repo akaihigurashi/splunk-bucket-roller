@@ -31,8 +31,8 @@
 #      verifies Splunk is up and starts it if not (belt and braces).
 #
 # Options:
-#   --state-dir DIR     state/queue root (default /var/lib/bucket-roller,
-#                       env BUCKET_ROLLER_STATE_DIR)
+#   --state-dir DIR     state/queue root (default <tool dir>/state; env
+#                       BUCKET_ROLLER_STATE_DIR; tool dir = BUCKET_ROLLER_HOME)
 #   --lock-file PATH    lock file (same default logic as the CLI)
 #   --cli-bin PATH      bucket-roller CLI (default: sibling of this script)
 #   --splunk-home PATH  passed through to the CLI (default /opt/splunk; a job's
@@ -44,16 +44,28 @@
 #   --once | --daemon   mode (default --once)
 #   -h, --help
 #
-# Env: BUCKET_ROLLER_STATE_DIR, BUCKET_ROLLER_CLI_BIN, BUCKET_ROLLER_SPLUNK_HOME,
+# Env: BUCKET_ROLLER_HOME (tool dir), BUCKET_ROLLER_STATE_DIR,
+#      BUCKET_ROLLER_CLI_BIN, BUCKET_ROLLER_SPLUNK_HOME,
 #      BUCKET_ROLLER_LOCK_FILE, BUCKET_ROLLER_HEC_URL, BUCKET_ROLLER_HEC_TOKEN,
-#      BUCKET_ROLLER_HEC_INDEX.
+#      BUCKET_ROLLER_HEC_INDEX, BUCKET_ROLLER_SPLUNK_USER, BUCKET_ROLLER_SPLUNK_GROUP.
+# Running as root (euid 0): the state artifacts this worker creates or moves
+# are chowned to splunk:splunk (best effort). Non-root: never chowns anything.
 
 set -Eeuo pipefail
 
-STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-/var/lib/bucket-roller}"
-LOCK_FILE="${BUCKET_ROLLER_LOCK_FILE:-/run/lock/bucket-roller.lock}"
-LOCK_FILE_FALLBACK="/var/lock/bucket-roller.lock"
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+# TOOL_DIR (v2.4.0): ONE self-contained tool folder (bin/ conf/ log/ state/),
+# derived from this script's location; override with BUCKET_ROLLER_HOME.
+# Resolved identically by the CLI and enqueue (same snippet).
+TOOL_DIR="${BUCKET_ROLLER_HOME:-}"
+if [[ -n "$TOOL_DIR" ]]; then
+    TOOL_DIR="$(cd "$TOOL_DIR" 2>/dev/null && pwd -P)" || TOOL_DIR="$BUCKET_ROLLER_HOME"
+else
+    TOOL_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || TOOL_DIR="/opt/splunk-bucket-roller"
+fi
+
+STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$TOOL_DIR/state}"
+LOCK_FILE="${BUCKET_ROLLER_LOCK_FILE:-$TOOL_DIR/state/bucket-roller.lock}"
 CLI_BIN="${BUCKET_ROLLER_CLI_BIN:-$(dirname "$SCRIPT_PATH")/bucket-roller}"
 SPLUNK_HOME="${BUCKET_ROLLER_SPLUNK_HOME:-/opt/splunk}"
 SPLUNK_USER="splunk"
@@ -81,7 +93,7 @@ splunk_home_has_dotdot() {
     return 1
 }
 
-WORKER_LOG="$STATE_DIR/worker.log"   # re-resolved after --state-dir parsing
+WORKER_LOG="$TOOL_DIR/log/worker.log"   # log/ is tool-dir-local (v2.4.0)
 LOCK_HELD=0
 LOCK_FD=""
 JOB_ID_CUR=""
@@ -107,6 +119,34 @@ worker_log() {
     printf '[%s] [%s] %s\n' "$ts" "$level" "$msg"
     mkdir -p "$(dirname "$WORKER_LOG")" 2>/dev/null || true
     ( printf '[%s] [%s] %s\n' "$ts" "$level" "$msg" >> "$WORKER_LOG" ) 2>/dev/null || true
+}
+
+# worker_root_chown PATH - v2.4.0 rule (mirrors the CLI's root_chown): when
+# the worker runs as root (euid 0, e.g. under sudo), every state artifact it
+# creates or moves under STATE_DIR must end up owned by splunk:splunk. A
+# non-root worker NEVER chowns anything. Best effort: user/group missing ->
+# WARN once and skip; failed chown -> WARN and keep draining.
+WORKER_CHOWN_USER="${BUCKET_ROLLER_SPLUNK_USER:-splunk}"
+WORKER_CHOWN_GROUP="${BUCKET_ROLLER_SPLUNK_GROUP:-splunk}"
+WORKER_CHOWN_STATE=0    # 0 unchecked | 1 enabled | 2 user/group missing (warned)
+worker_root_chown() {
+    local p="$1" owner
+    [[ $EUID -eq 0 ]] || return 0
+    if [[ "$WORKER_CHOWN_STATE" -eq 0 ]]; then
+        if getent passwd "$WORKER_CHOWN_USER" >/dev/null 2>&1 && getent group "$WORKER_CHOWN_GROUP" >/dev/null 2>&1; then
+            WORKER_CHOWN_STATE=1
+        else
+            WORKER_CHOWN_STATE=2
+            worker_log WARN "user/group ${WORKER_CHOWN_USER}:${WORKER_CHOWN_GROUP} not found; running as root but SKIPPING auto-chown of state artifacts"
+        fi
+    fi
+    [[ "$WORKER_CHOWN_STATE" -eq 1 ]] || return 0
+    [[ -e "$p" ]] || return 0
+    owner="$(stat -c %U "$p" 2>/dev/null || echo unknown)"
+    [[ "$owner" == "$WORKER_CHOWN_USER" ]] && return 0
+    if ! chown "${WORKER_CHOWN_USER}:${WORKER_CHOWN_GROUP}" "$p" 2>/dev/null; then
+        worker_log WARN "chown failed for ${p}; continuing (worker log remains source of truth)"
+    fi
 }
 
 # hec_cfg_escape S -> escape backslash/quote for a curl --config quoted string.
@@ -219,41 +259,32 @@ write_state() {
         "$idx_json" \
         "$(json_escape "$via")" \
         "$(json_escape "$message")" > "$file"
+    worker_root_chown "$file"
 }
 
 # ----------------------------------------------------------------------------
 # Locking (same file as the CLI; held ONLY for the queue->inprogress move)
 # ----------------------------------------------------------------------------
 # acquire_pickup_lock -> 0 if held, 1 on timeout/unavailable.
-# Uses flock -w on the same lock file the CLI uses, so worker pickup and a
-# manual CLI run serialize. The fallback lock file is only used when the
-# PRIMARY directory is unusable; if the primary lock exists and is held we
-# time out rather than silently switching to a different (non-mutual-exclusive)
-# file.
+# Uses flock -w on the same lock file the CLI uses (<tool dir>/state/, single
+# location since v2.4.0), so worker pickup and a manual CLI run serialize.
 acquire_pickup_lock() {
-    local lock_dir candidate
-    for lock_dir in "$(dirname "$LOCK_FILE")" "$(dirname "$LOCK_FILE_FALLBACK")"; do
-        [[ -d "$lock_dir" ]] || continue
-        if [[ ! -w "$lock_dir" ]] && ! mkdir -p "$lock_dir" 2>/dev/null; then
-            continue
-        fi
-        if [[ "$lock_dir" == "$(dirname "$LOCK_FILE")" ]]; then
-            candidate="$LOCK_FILE"
-        else
-            candidate="$LOCK_FILE_FALLBACK"
-        fi
-        # shellcheck disable=SC2094  # intentional: read-write fd for flock
-        exec {LOCK_FD}>"$candidate" || continue
-        if flock -w "$LOCK_TIMEOUT" "$LOCK_FD" 2>/dev/null; then
-            LOCK_FILE="$candidate"
-            LOCK_HELD=1
-            return 0
-        fi
-        # Candidate dir is usable but the lock is held: do NOT fall through to
-        # a different lock file (that would break mutual exclusion).
-        exec {LOCK_FD}>&- 2>/dev/null || true
+    local lock_dir
+    lock_dir="$(dirname "$LOCK_FILE")"
+    [[ -d "$lock_dir" ]] || mkdir -p "$lock_dir" 2>/dev/null || true
+    [[ -d "$lock_dir" ]] || return 1
+    # shellcheck disable=SC2094  # intentional: read-write fd for flock
+    if ! exec {LOCK_FD}>"$LOCK_FILE"; then
         return 1
-    done
+    fi
+    if flock -w "$LOCK_TIMEOUT" "$LOCK_FD" 2>/dev/null; then
+        LOCK_HELD=1
+        worker_root_chown "$LOCK_FILE"   # v2.4.0: root-run artifact
+        return 0
+    fi
+    # Usable dir but the lock is held: time out rather than silently switching
+    # to a different (non-mutual-exclusive) file.
+    exec {LOCK_FD}>&- 2>/dev/null || true
     return 1
 }
 
@@ -355,6 +386,7 @@ process_job() {
     fi
     local inprogress_file="$STATE_DIR/inprogress/${job_id}.json"
     mkdir -p "$STATE_DIR/inprogress" 2>/dev/null || true
+    worker_root_chown "$STATE_DIR/inprogress"
     # Re-check the job file UNDER the lock: a concurrent worker (cron overlap,
     # daemon+cron mix) may have taken it between our queue scan and the lock.
     # Never continue with a stale job file.
@@ -364,6 +396,7 @@ process_job() {
         return 3
     fi
     mv "$job_file" "$inprogress_file"
+    worker_root_chown "$inprogress_file"
     release_pickup_lock
     job_file="$inprogress_file"
     send_hec "$run_id" INFO job_step "$job_id" "$via" "job moved to inprogress"
@@ -476,9 +509,11 @@ finalize_job() {
     local started="${6:-$(date +%s)}" finished="${7:-$(date +%s)}"
     local destdir="$STATE_DIR/$status"
     mkdir -p "$destdir" 2>/dev/null || true
+    worker_root_chown "$destdir"
     # Blank any HEC token BEFORE the job file lands in a terminal directory.
     blank_hec_token "$job_file"
     mv "$job_file" "$destdir/" 2>/dev/null || true
+    worker_root_chown "$destdir/$(basename "$job_file")"
     write_state "$destdir/${JOB_ID_CUR}.state.json" "$status" "$exit_code" "$message" "$idx_csv" "$JOB_VIA_CUR" "$started" "$finished"
     worker_log INFO "job ${JOB_ID_CUR}: state written to ${destdir}/${JOB_ID_CUR}.state.json (status=${status})"
 }
@@ -541,21 +576,29 @@ main() {
             --hec-index=*)     HEC_INDEX="${1#*=}" ;;
             --once)            MODE="once" ;;
             --daemon)          MODE="daemon" ;;
-            -h|--help)         sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+            -h|--help)         sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
             *)                 echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
         esac
         shift
     done
 
-    WORKER_LOG="$STATE_DIR/worker.log"
+    WORKER_LOG="$TOOL_DIR/log/worker.log"
 
     # No root requirement: the standard deployment runs this as the `splunk`
     # user (splunk owns its instance; renames preserve ownership). Root is only
-    # used via the CLI's optional --as-root path.
+    # used via the CLI's optional --as-root path; IF this worker runs as root,
+    # the state/log artifacts it creates or moves are chowned to splunk (v2.4.0
+    # auto-chown rule, see worker_root_chown).
 
     [[ -x "$CLI_BIN" ]] || { echo "ERROR: CLI not found or not executable: $CLI_BIN (use --cli-bin)" >&2; exit 1; }
     [[ "$INTERVAL" =~ ^[0-9]+$ ]] || { echo "ERROR: --interval must be a non-negative integer" >&2; exit 2; }
     mkdir -p "$STATE_DIR/queue" "$STATE_DIR/inprogress" "$STATE_DIR/done" "$STATE_DIR/failed" 2>/dev/null || true
+    # v2.4.0: state dir + worker log are artifacts THIS process owns - when
+    # running as root they must end up splunk-owned (non-root: no-op).
+    : >> "$WORKER_LOG" 2>/dev/null || true
+    worker_root_chown "$STATE_DIR"
+    worker_root_chown "$(dirname "$WORKER_LOG")"
+    worker_root_chown "$WORKER_LOG"
 
     worker_log INFO "worker starting (mode=${MODE}, state_dir=${STATE_DIR}, cli=${CLI_BIN})"
     if [[ "$MODE" == "daemon" ]]; then

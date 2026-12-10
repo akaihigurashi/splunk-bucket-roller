@@ -2,13 +2,21 @@
 
 ## Privilege model
 
-Standard case: **everything runs as the `splunk` user, no sudo.** Splunk owns
-its instance, can stop/start it, and bucket renames preserve splunk ownership.
-Root is only used via the CLI's optional `--as-root` edge-case path (root-
-managed systemd unit, aggressive `Restart=always`, stray root-owned bucket
-files — see README "Privileges" for the exact check commands).
+Standard case: **everything runs as the `splunk` user, no sudo** — the tool
+is installed as ONE splunk-owned folder (`/opt/splunk-bucket-roller` by
+default, `bin/ conf/ log/ state/`), so nothing needs elevation. Root is only
+used via the CLI's optional `--as-root` edge-case path (root-managed systemd
+unit, aggressive `Restart=always`, stray root-owned bucket files — see README
+"Privileges" for the exact check commands). Since v2.4.0, IF the CLI or the
+worker runs under sudo (euid 0), an auto-chown net makes every artifact the
+run creates or renames splunk-owned again (best effort; details under
+Security posture).
 
-- app (`splunk-app/`) + `bucket_roller_queue` search command + `bin/bucket-roller-enqueue`:
+**App-first:** the Splunk app (Start Migration view → CSC → enqueue → file
+queue → worker → CLI) is the primary interface; the CLI is the engine and
+the fallback/legacy path for headless instances or troubleshooting.
+
+- app (`bucket_roller/`) + `bucket_roller_queue` search command + `bin/bucket-roller-enqueue`:
   unprivileged (splunk), write job files only.
 - `bin/bucket-roller-worker`: unprivileged (splunk; systemd `User=splunk` or
   cron fallback), drains the queue, invokes the CLI.
@@ -76,7 +84,7 @@ files — see README "Privileges" for the exact check commands).
  +------------------------------+              |   4. done/|failed/ + state file |
                                                |      + HEC job_start/job_step/  |
  state dir (--state-dir,                        |        job_end (job_id +        |
- default /var/lib/bucket-roller):               |        requested_via)           |
+ default <tool dir>/state):                      |        requested_via)           |
    queue/ inprogress/ done/ failed/             +---------------------------------+
    worker.log  .  <job_id>.state.json
 ```
@@ -106,6 +114,18 @@ files — see README "Privileges" for the exact check commands).
 - **No network listener / HTTP service / tunnel / port-forward** anywhere —
   everything is file-based on localhost.
 
+## Test mode (`--test-mode`, v2.4.0)
+
+Seeding-only branch of the CLI for generating legacy-format buckets on a REAL
+(test) instance: ingest synthetic events via HEC (`sourcetype=bucket_roller:
+testdata`) into an explicitly selected, EXISTING index + `roll-hot-buckets`
+per cycle. On a standalone instance Splunk-written buckets have no GUID
+suffix — that *is* the legacy format — so the seeded warm dirs are visible to
+dbinspect, the app views and the migrator. Online only (no splunk stop/
+start), never creates indexes, dry-run prints the plan. The data-flow diagram
+above is unchanged: test mode is a CLI-side path that ends after seeding —
+the migration itself stays a separate explicit run (app or CLI).
+
 ## Event schema (HEC)
 
 One JSON object per log event:
@@ -120,7 +140,7 @@ One JSON object per log event:
   "event": {
     "run_id": "8f1c...uuid...",
     "level": "INFO|WARN|ERROR",
-    "action": "run_start|index_selected|roll_hot_buckets|promote_cold|legacy_count|splunk_stop|splunk_start|guid_append|chown|run_end|error|job_start|job_step|job_end",
+    "action": "run_start|index_selected|roll_hot_buckets|promote_cold|legacy_count|splunk_stop|splunk_start|guid_append|chown|run_end|error|job_start|job_step|job_end|test_seed",
     "index": "<index name or empty>",
     "bucket": "<bucket dir name or empty>",
     "guid": "<instance guid or empty>",
@@ -187,7 +207,11 @@ vanish in that window — nor on any delivery failure:
    failure the event is spooled too.
 2. **Spool file.** `<log-dir>/bucket_roller.hec-spool/events.ndjson` —
    NDJSON (one JSON object per line), append-only, dir mode 0700 / file mode
-   0600. The payload never contains the HEC token (the token rides in curl's
+   0600 (perms re-tightened on every append; root runs also chown dir/file to
+   splunk). `<log-dir>` is the log file's directory — since v2.4.0 the log
+   default is `<tool dir>/log/bucket_roller.log` (ONE self-contained tool
+   folder), so the spool lives at `<tool dir>/log/bucket_roller.hec-spool/`.
+   The payload never contains the HEC token (the token rides in curl's
    `--config` on stdin, never in the payload). Above 10 MB the CLI WARNs once
    per run. Location: `--hec-spool-dir` / `BUCKET_ROLLER_HEC_SPOOL_DIR`;
    default anchored next to the log file; passing an explicitly empty value
@@ -225,11 +249,9 @@ service automatically (manual fallback:
 
 ## Concurrency
 
-`flock` (non-blocking) on `--lock-file` (default `/run/lock/bucket-roller.lock`,
-fallback `/var/lock/bucket-roller.lock` when the primary directory is not
-writable — the fallback is only used when the primary *directory* is
-unusable, never when the primary lock is merely held, so mutual exclusion is
-never silently dropped). The fd is held for the whole CLI run and released in
+`flock` (non-blocking) on `--lock-file` (default `<tool dir>/state/bucket-roller.lock` — a SINGLE location since v2.4.0; the old `/run/lock` +
+`/var/lock` fallback pair is gone, and a held lock always fails fast rather
+than silently switching files, so mutual exclusion is never dropped). The fd is held for the whole CLI run and released in
 the EXIT trap. The worker uses the **same lock file** but holds it only for
 the queue→inprogress move (with a bounded `--lock-timeout` wait), so worker
 pickup and manual CLI runs serialize without blocking the migration itself.
@@ -239,6 +261,13 @@ pickup and manual CLI runs serialize without blocking the migration itself.
 - **Unprivileged by default:** app, search command, enqueue, worker, and CLI
   all run as the splunk user. Root exists only as the optional `--as-root`
   CLI path for documented edge cases.
+- **Root-run auto-chown (v2.4.0):** whenever CLI or worker runs with euid 0
+  (sudo, with or without `--as-root`), every artifact the run *creates or
+  renames* — log file + dir, HEC spool dir/file, renamed bucket dirs (exactly
+  those paths, tracked in `RENAMED_PATHS`), worker state files — is chowned
+  to `splunk:splunk`. Best effort: failed chown WARNs, never aborts; missing
+  splunk user/group → WARN once + skip. Non-root runs never chown. The
+  recursive stray-dir sweep stays `--as-root`-only (untouched trees).
 - **No network exposure:** app → queue → worker is file-based on localhost.
   No listener, no HTTP service, no tunnel/port-forward anywhere in the design.
 - **Input handling:** index names validated against an allowlist (charset +
@@ -261,7 +290,7 @@ chown-skip behavior in splunk mode, the EXIT-trap Splunk-restart safety net
 (unit level), brand assets + NOTICE presence, shellcheck gate on every shell
 script, and XML/conf well-formedness of the app views and command stanzas.
 
-Not runtime-testable here (labeled in docs/splunk-app.md): the Splunk Web
+Not runtime-testable here (labeled in docs/app.md): the Splunk Web
 dashboard JS (SWF/splunkjs) and the custom search command's behavior *inside*
 Splunk — validate those on a live Splunk instance. The bash layers (enqueue,
 search-command argv parsing, worker, queue/state files) are fully covered.

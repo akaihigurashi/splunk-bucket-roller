@@ -1,5 +1,79 @@
 # Changelog
 
+## v2.4.0
+
+### Single self-contained tool dir
+
+- **All tool-written files now live under ONE folder** — the tool's install
+  root, derived from each script's own location (`bin/..`, symlinks
+  resolved); override with `BUCKET_ROLLER_HOME` (documented default install:
+  `/opt/splunk-bucket-roller`). Layout: `bin/` (scripts), `conf/`
+  (`bucket-roller.conf` — the default config read path; **no `/etc` lookup
+  anymore**), `log/` (`bucket_roller.log`, `worker.log`,
+  `bucket_roller.hec-spool/`), `state/` (`queue/ inprogress/ done/ failed/`,
+  lock file, `<job_id>.state.json`). All three scripts (CLI, enqueue,
+  worker) resolve `TOOL_DIR` identically. Defaults:
+  `LOG_FILE=<tool dir>/log/bucket_roller.log` (HEC spool follows),
+  `STATE_DIR=<tool dir>/state`, lock at `<tool dir>/state/bucket-roller.lock`
+  (the old `/run/lock` + `/var/lock` fallback pair is gone — one location,
+  a held lock always fails fast).
+- **Legacy locations are hinted, never touched**: the first run prints a
+  one-line INFO for each pre-v2.4.0 location that still holds data — the old
+  log (`/var/log/bucket_roller.log`), the old state/queue root
+  (`/var/lib/bucket-roller`) and the old config (`/etc/bucket-roller.conf`) —
+  pointing at the new `<tool dir>` paths. Nothing is moved or deleted.
+- **Upgrade note:** existing installs should move `conf/bucket-roller.conf`
+  into `<tool dir>/conf/` (or pass `--config`), and either migrate old
+  state/queue files into `<tool dir>/state/` or accept the hints; the tool
+  never does this automatically.
+
+### Auto-chown under sudo
+
+- **Root-run artifact net**: whenever the CLI or the worker runs as **root
+  (euid 0 — with or without `--as-root`)**, every artifact the run *creates
+  or renames* ends up `splunk:splunk`-owned: log file + dirs, lock file, HEC
+  spool dir/file, the bucket dirs renamed by this run (exactly those paths,
+  tracked in `RENAMED_PATHS` — no recursive sweeps of untouched trees), and
+  the worker's state files. Best effort: a failed chown WARNs and never
+  aborts; a missing `splunk` user/group WARNs once and is skipped. Non-root
+  runs never chown anything. The recursive **stray-dir** sweep stays
+  `--as-root`-only on purpose (it touches dirs the run did not create). Env
+  overrides for the owner: `BUCKET_ROLLER_SPLUNK_USER` / `_GROUP`.
+
+### App folder renamed + app-first positioning
+
+- **`splunk-app/` renamed to `bucket_roller/`** (via `git mv`): deployment is
+  one clearly-named folder — `sudo cp -r bucket_roller "$SPLUNK_HOME/etc/apps/"`.
+  Every reference fixed (docs, tests, packaging, views, CSC).
+- **App-first:** the Splunk app (Start Migration view → CSC → enqueue → file
+  queue → worker → CLI) is the primary way to start and monitor migrations;
+  installing the worker is now STANDARD/required for app-triggered runs
+  (without it, jobs queued from the UI never run). The CLI ships in `bin/`
+  and is the engine the worker invokes; direct CLI invocation is documented
+  as the **fallback/legacy** path (headless instances, troubleshooting).
+  README install/usage sections, docs/app.md, docs/architecture.md and the
+  app's Setup view repositioned accordingly. `docs/splunk-app.md` renamed to
+  `docs/app.md`.
+
+### Test mode (`--test-mode`)
+
+- **Seed synthetic legacy buckets** into an explicitly selected, EXISTING
+  index on a real (test) instance: ingest synthetic events via HEC
+  (`sourcetype=bucket_roller:testdata`) + `roll-hot-buckets` per cycle —
+  online, no splunk stop/start, and the tool **never creates indexes**.
+  Flags: `--test-mode`, `--test-buckets N` (default 3), `--test-events M`
+  (default 200); env `BUCKET_ROLLER_TEST_MODE/_TEST_BUCKETS/_TEST_EVENTS`;
+  config keys `test_mode`/`test_buckets`/`test_events`. Requires
+  `hec_url`+`hec_token`; an index selection is mandatory (usage error
+  otherwise); loud banner + type-yes confirmation; `--dry-run` prints the
+  seed plan only; mutually exclusive with `--as-root`. Cleanup of test data
+  is an operator action (documented, never automated).
+
+### Versioning
+
+- CLI `SCRIPT_VERSION` and `bucket_roller/default/app.conf` both bumped to
+  **2.4.0**.
+
 ## v2.3.0
 
 ### Packaging & docs — public-repo rework
@@ -11,7 +85,7 @@
   REST `POST /data/indexes/<name>` per their cluster process), and the HEC
   token is created in Splunk Web (Settings → Data → HTTP Event Collector),
   scoped to `bucket_roller`. Exact index stanzas + citations live in
-  docs/splunk-app.md; the app's Setup view mirrors the steps.
+  docs/app.md; the app's Setup view mirrors the steps.
 - **Dropped the bundled `splunk-app/default/indexes.conf`**: index
   definitions must not be implied by app deployment — the customer creates
   them in the cluster. `savedsearches.conf` stays shipped (enabled); its

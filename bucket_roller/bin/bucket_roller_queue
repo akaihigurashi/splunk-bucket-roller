@@ -30,7 +30,7 @@ set -Eeuo pipefail
 #   2. sibling copy inside this app's bin/ (if the operator put one there)
 #   3. /opt/splunk-bucket-roller/bin/bucket-roller-enqueue (packaged layout)
 #   4. <repo-layout> ../../bin relative to this script (dev checkout:
-#      splunk-app/bin/../../bin == repo bin/)
+#      bucket_roller/bin/../../bin == repo bin/)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 find_enqueue() {
     local c

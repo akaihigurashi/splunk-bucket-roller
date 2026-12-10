@@ -23,8 +23,8 @@
 #   --log-file PATH     log file for the migration run (optional)
 #   --splunk-home PATH  Splunk base dir for the job (optional; e.g.
 #                       /opt/splunk - defaults to the worker/CLI default)
-#   --state-dir DIR     state/queue root (default: /var/lib/bucket-roller,
-#                       env BUCKET_ROLLER_STATE_DIR)
+#   --state-dir DIR     state/queue root (default: <tool dir>/state; env
+#                       BUCKET_ROLLER_STATE_DIR; tool dir = BUCKET_ROLLER_HOME)
 #   --requested-via V   provenance tag: "app" (Splunk UI) or "cli" (default)
 #   -h, --help          show help
 #
@@ -33,7 +33,17 @@
 
 set -Eeuo pipefail
 
-STATE_DIR_DEFAULT="/var/lib/bucket-roller"
+# TOOL_DIR (v2.4.0): ONE self-contained tool folder (bin/ conf/ log/ state/),
+# derived from this script's location; override with BUCKET_ROLLER_HOME.
+# Resolved identically by the CLI and worker (same snippet).
+TOOL_DIR="${BUCKET_ROLLER_HOME:-}"
+if [[ -n "$TOOL_DIR" ]]; then
+    TOOL_DIR="$(cd "$TOOL_DIR" 2>/dev/null && pwd -P)" || TOOL_DIR="$BUCKET_ROLLER_HOME"
+else
+    TOOL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd -P)" || TOOL_DIR="/opt/splunk-bucket-roller"
+fi
+
+STATE_DIR_DEFAULT="$TOOL_DIR/state"
 STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$STATE_DIR_DEFAULT}"
 
 # Index allowlist policy (same system set the CLI always excludes, plus the

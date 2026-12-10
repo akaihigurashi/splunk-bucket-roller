@@ -1,22 +1,30 @@
 # Splunk app: Bucket Roller
 
-The `splunk-app/` directory installs as a Splunk app and provides the
+The `bucket_roller/` folder installs as a Splunk app and provides the
 dashboards (including the **Start Migration** queue bridge), the
 `bucket_roller_queue` custom search command, and Calaguard branding for the
 `bucket-roller` CLI's HEC logging.
 
+**Positioning:** the app is the PRIMARY way to start and monitor migrations;
+the CLI is its engine (the worker invokes it per job) and the fallback/legacy
+interface for headless instances or troubleshooting.
+
 **Privilege model:** the app and its search command run as the **splunk user —
 no sudo in the standard case**. The job-queue worker
 (`bin/bucket-roller-worker`, installed via `packaging/`) also runs as the
-splunk user. Root is only ever the CLI's optional `--as-root` edge-case path
-(see repository README).
+splunk user. Root is only ever needed for the CLI's optional `--as-root`
+edge-case path (see repository README). Since v2.4.0, running the CLI or the
+worker under sudo (euid 0) additionally triggers an **auto-chown net**: every
+artifact the run creates or renames (log file, HEC spool, renamed bucket dirs,
+worker state files) ends up `splunk:splunk`-owned — best effort, never fatal.
 
 ## Install
 
-1. Copy the app directory to your search head (or deploy via bundle/restart):
+1. Copy the app folder to your search head (or deploy via bundle/restart).
+   The repo folder is named exactly what it becomes under `etc/apps/`:
 
    ```bash
-   sudo cp -r splunk-app "$SPLUNK_HOME/etc/apps/bucket_roller"
+   sudo cp -r bucket_roller "$SPLUNK_HOME/etc/apps/"
    sudo chown -R splunk:splunk "$SPLUNK_HOME/etc/apps/bucket_roller"
    ```
 
@@ -31,14 +39,17 @@ splunk user. Root is only ever the CLI's optional `--as-root` edge-case path
 3. Navigation: Home → the views below
    (`default/data/ui/nav/default.xml`).
 
-4. **Queue bridge (optional):** install the worker on each instance you want
-   to migrate from the UI — it runs as the **splunk** user, no root:
+4. **Queue bridge (REQUIRED for app-triggered migrations):** install the
+   worker on each instance you want to migrate from the UI — it runs as the
+   **splunk** user, no root. Jobs queued from the view are file-queue jobs;
+   without the worker they never run:
 
    ```bash
    # systemd (User=splunk), or the cron fallback - see packaging/
    sudo systemctl enable --now bucket-roller-worker.service
-   # queue dir must be writable by splunk (the app writes job files):
-   sudo install -d -o splunk -g splunk -m 0750 /var/lib/bucket-roller
+   # the tool dir (state/ + log/) must be splunk-writable (the app writes job files):
+   sudo install -d -o splunk -g splunk /opt/splunk-bucket-roller \
+       /opt/splunk-bucket-roller/{bin,conf,log,state}
    ```
 
    The worker is a separate process from splunkd, so it **survives the
@@ -85,7 +96,7 @@ normally listens on **8088**, management on 8089). Token management via REST
 is documented at
 <https://docs.splunk.com/Documentation/Splunk/9.3.0/Data/HTTPEventCollectortokenmanagement>.
 Then configure the CLI/worker with `hec_url` / `hec_token` in
-`/etc/bucket-roller.conf` (or the `BUCKET_ROLLER_HEC_URL` /
+`<tool dir>/conf/bucket-roller.conf` (or the `BUCKET_ROLLER_HEC_URL` /
 `BUCKET_ROLLER_HEC_TOKEN` env vars, or `--hec-url` / `--hec-token` flags).
 
 ## Views
@@ -181,9 +192,10 @@ trend → (demoted) rename-% + history.
 
 Static instructions: install the app, create the indexes cluster-wide + the
 HEC token manually (Settings → Indexes / Settings → Data → HTTP Event
-Collector), install the CLI on each instance, configure
-`/etc/bucket-roller.conf`, plus the safety reminders (stop Splunk, backup
-first, one instance at a time, dry-run first).
+Collector), install the tool folder on each instance and start the worker
+(required for app-triggered runs), plus the safety reminders (stop Splunk,
+backup first, one instance at a time, dry-run first). The CLI is the
+fallback/legacy interface; the app starts migrations.
 
 ### Start Migration (`start_migration.xml`) — queue bridge UI
 
@@ -209,7 +221,7 @@ first, one instance at a time, dry-run first).
 
 ## Custom search command: `bucket_roller_queue`
 
-- Executable: `splunk-app/bin/bucket_roller_queue` (bash; Splunk runs
+- Executable: `bucket_roller/bin/bucket_roller_queue` (bash; Splunk runs
   `bin/<cmd>` with the command's arguments as argv, as the splunk user).
   Registered in `default/commands.conf` (`filename` is looked up in the app's
   `bin/` and cannot reference files outside it; `maxinputs=0`,
@@ -233,7 +245,7 @@ first, one instance at a time, dry-run first).
   dir 0700/0750 splunk-owned (job files are written 0600).
 - It never runs root and never touches Splunk internals: it only writes a job
   file into the state/queue directory (`--state-dir` / `BUCKET_ROLLER_STATE_DIR`,
-  default `/var/lib/bucket-roller`; subdirs `queue/ inprogress/ done/ failed/`).
+  default `<tool dir>/state`; subdirs `queue/ inprogress/ done/ failed/`).
 
 ## appserver/static
 
