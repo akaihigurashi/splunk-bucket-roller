@@ -18,7 +18,7 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="2.7.2"
+SCRIPT_VERSION="2.8.0"
 
 # APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT. Everything the tool
 # writes lives under the app folder - layout:
@@ -91,6 +91,9 @@ ROLL_WAIT=10
 TEST_MODE=0
 TEST_BUCKETS=3        # warm (legacy-format) bucket cycles to produce
 TEST_EVENTS=200       # synthetic events per cycle (sourcetype bucket_roller:testdata)
+TEST_COLD_BUCKETS=0   # v2.8.0 colddb parity (stage-d): synthetic legacy colddb fixtures
+                      # staged per index in test mode (TEST-ONLY; 0 = off). Rehearsal
+                      # parity for the promote_cold path; empty dirs, throwaway indexes.
 HEC_URL=""
 HEC_TOKEN=""
 HEC_INDEX="bucket_roller"
@@ -1373,11 +1376,21 @@ resolve_options() {
     elif [[ -n "${BUCKET_ROLLER_TEST_EVENTS:-}" ]]; then TEST_EVENTS="$BUCKET_ROLLER_TEST_EVENTS"
     elif [[ -n "${CFG_TEST_EVENTS:-}" ]]; then TEST_EVENTS="$CFG_TEST_EVENTS"
     fi
+    if [[ -n "${FLAG_TEST_COLD_BUCKETS:-}" ]]; then TEST_COLD_BUCKETS="$FLAG_TEST_COLD_BUCKETS"
+    elif [[ -n "${BUCKET_ROLLER_TEST_COLD_BUCKETS:-}" ]]; then TEST_COLD_BUCKETS="$BUCKET_ROLLER_TEST_COLD_BUCKETS"
+    fi
     # Validate ONLY in test mode: a stray test_buckets=abc in the config must
     # not kill a normal migration run.
     if [[ $TEST_MODE -eq 1 ]]; then
         [[ "$TEST_BUCKETS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: --test-buckets must be a positive integer, got '${TEST_BUCKETS}'" >&2; exit 2; }
         [[ "$TEST_EVENTS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: --test-events must be a positive integer, got '${TEST_EVENTS}'" >&2; exit 2; }
+        if ! [[ "$TEST_COLD_BUCKETS" =~ ^(0|[1-9][0-9]*)$ ]] || [[ "$TEST_COLD_BUCKETS" -gt 50 ]]; then
+            echo "ERROR: --test-cold-buckets must be an integer 0..50, got '${TEST_COLD_BUCKETS}'" >&2
+            exit 2
+        fi
+    elif [[ "$TEST_COLD_BUCKETS" =~ ^[0-9]+$ ]] && [[ "$TEST_COLD_BUCKETS" -gt 0 ]]; then
+        echo "ERROR: --test-cold-buckets stages TEST fixtures; it requires --test-mode (throwaway indexes only)" >&2
+        exit 2
     fi
 
     if [[ -n "${FLAG_YES:-}" ]]; then ASSUME_YES=1
@@ -1535,6 +1548,14 @@ Options:
                             (default: 3).
       --test-events M      Synthetic events per cycle in test mode
                             (default: 200; sourcetype bucket_roller:testdata).
+      --test-cold-buckets N  TEST-ONLY: stage N synthetic legacy-format EMPTY
+                            bucket dirs into each selected index's colddb/ so
+                            rehearsal also exercises the promote_cold path
+                            (default: 0 = off). Requires --test-mode; use
+                            throwaway indexes. The fixtures are empty dirs:
+                            Splunk fsck may quarantine empty buckets, which is
+                            harmless on a throwaway index; the real migration
+                            still promotes+renames them like real cold buckets.
       -m, --multi              Multi-select mode in the interactive index loop.
       --print-app-dir     Print the resolved app dir (APP_ROOT) and exit.
                            (--print-tool-dir is kept as an alias.)
@@ -1582,7 +1603,7 @@ parse_args() {
     FLAG_HEC_INDEX="" FLAG_AS_ROOT="" FLAG_SPLUNK_SERVICE=""
     FLAG_REQUESTED_VIA="" FLAG_JOB_ID="" FLAG_HEC_SPOOL_DIR=""
     FLAG_HEC_SPOOL_DIR_GIVEN=""
-    FLAG_TEST_MODE="" FLAG_TEST_BUCKETS="" FLAG_TEST_EVENTS=""
+    FLAG_TEST_MODE="" FLAG_TEST_BUCKETS="" FLAG_TEST_EVENTS="" FLAG_TEST_COLD_BUCKETS=""
     FLAG_I_KNOW_STANDALONE=""
     CONFIG_FILE_GIVEN=""
     declare -ga FLAG_INDEX_LIST=() FLAG_EXCLUDE_LIST=()
@@ -1626,6 +1647,8 @@ parse_args() {
             --test-buckets=*) FLAG_TEST_BUCKETS="${1#*=}" ;;
             --test-events)    [[ $# -ge 2 ]] || { echo "ERROR: --test-events requires a value" >&2; exit 2; }; FLAG_TEST_EVENTS="$2"; shift ;;
             --test-events=*)  FLAG_TEST_EVENTS="${1#*=}" ;;
+            --test-cold-buckets)     [[ $# -ge 2 ]] || { echo "ERROR: --test-cold-buckets requires a value" >&2; exit 2; }; FLAG_TEST_COLD_BUCKETS="$2"; shift ;;
+            --test-cold-buckets=*)   FLAG_TEST_COLD_BUCKETS="${1#*=}" ;;
             --splunk-service)  [[ $# -ge 2 ]] || { echo "ERROR: --splunk-service requires a value" >&2; exit 2; }; FLAG_SPLUNK_SERVICE="$2"; shift ;;
             --splunk-service=*) FLAG_SPLUNK_SERVICE="${1#*=}" ;;
             -m|--multi)        FLAG_MULTI=1 ;;
@@ -1993,6 +2016,22 @@ run_test_mode() {
         if ! test_mode_ensure_legacy_buckets "$idx"; then
             verify_failed=1
         fi
+        # v2.8.0 colddb parity (stage-d, TEST-ONLY): stage synthetic legacy-format
+        # EMPTY dirs in colddb/ so rehearsal exercises promote_cold as well as the
+        # db/ seed path. Off by default; never in dry-run (plan-only stays).
+        if [[ "$TEST_COLD_BUCKETS" -gt 0 && "$DRY_RUN" -eq 0 ]]; then
+            local cold_dir="$SPLUNK_DB/$idx/colddb" seed_epoch ci
+            seed_epoch="$(date +%s)"
+            if mkdir -p "$cold_dir"; then
+                for (( ci=1; ci<=TEST_COLD_BUCKETS; ci++ )); do
+                    if mkdir -p "${cold_dir}/db_${seed_epoch}_${ci}"; then
+                        log INFO test_seed "staged synthetic legacy colddb fixture db_${seed_epoch}_${ci} (TEST-ONLY empty dir; throwaway indexes only)" "$idx"
+                    fi
+                done
+            else
+                log WARN test_seed "could not create ${cold_dir}; skipping cold fixtures for ${idx}" "$idx"
+            fi
+        fi
     done
 
     # Post-seed summary: legacy-format bucket dirs the seed produced (same
@@ -2023,13 +2062,17 @@ run_test_mode() {
     # v2.6.0 tile fix: emit a run_end WITH the seeded legacy total, so the
     # overview "Legacy buckets remaining" tile (latest run_end) reflects test
     # runs too - not just real migrations. summary is "idx=N idx2=M " pairs.
-    local seed_total=0 seed_pair seed_n
+    local seed_total=0 seed_pair seed_n cold_total=0
     for seed_pair in $summary; do
         seed_n="${seed_pair##*=}"
         [[ "$seed_n" =~ ^[0-9]+$ ]] || seed_n=0
         seed_total=$((seed_total + seed_n))
     done
-    log INFO run_end "test-mode rehearsal complete; total_legacy_buckets=${seed_total}; outcome=success; renamed=0; skipped=0; skipped_indexes=none; note=synthetic legacy buckets created (the real migration will rename them)"
+    if [[ "$TEST_COLD_BUCKETS" -gt 0 && "$DRY_RUN" -eq 0 ]]; then
+        cold_total=$((TEST_COLD_BUCKETS * ${#SELECTED_INDEXES[@]}))
+    fi
+    seed_total=$((seed_total + cold_total))
+    log INFO run_end "test-mode rehearsal complete; total_legacy_buckets=${seed_total}; colddb_fixtures=${cold_total}; outcome=success; renamed=0; skipped=0; skipped_indexes=none; note=synthetic legacy buckets created (the real migration will rename them)"
     RUN_END_LOGGED=1   # the summary above is the run_end for this mode
     HEC_EVENT_EXTRA=""
 }

@@ -2514,6 +2514,48 @@ sys.stdout.write(s)' "$APP_DIR/appserver/static/js/setup.js" \
 run_test "44. view renderer safety (no fieldset forms) + queue wiring + setup links" test_jsfree_view_controls
 
 # ----------------------------------------------------------------------------
+# Test 45: colddb promotion parity (steer 2026-12-10, stage-d): legacy dirs in
+# colddb/ must be promoted into db/ AND renamed with the instance GUID, with
+# count parity db/+colddb/ (pre-push functional evidence depends on this path).
+# Also: --test-cold-buckets validation (test-mode-only, 0..50).
+# ----------------------------------------------------------------------------
+test_cold_parity() {
+    local fx cold_left db_legacy guid_n
+    fx="$(build_fixture)"
+    SPLUNK_DB="$fx/var/lib/splunk"
+    DRY_RUN=0
+    ONESHOT_SPOOL_DIR="$fx/spool"
+    mkdir -p "$ONESHOT_SPOOL_DIR"
+    LOG_FILE="$fx/promote.log"
+    : > "$LOG_FILE"
+    # fixture main/: db/ legacy = 3 (db_.._1, rb_.._3, tb_.._4) + 1 pre-migrated;
+    #                colddb/ legacy = 1 (db_1599999000_1599998600_9)
+    promote_cold main || return 1
+    cold_left="$(find "$fx/var/lib/splunk/main/colddb" -maxdepth 1 -type d -name 'db_*' ! -name "*_${FIXTURE_GUID}" | wc -l)"
+    [[ "$cold_left" -eq 0 ]] || { printf '  colddb still holds %d legacy dir(s)\n' "$cold_left" >&2; return 1; }
+    grep -q "moved cold bucket db_1599999000_1599998600_9 -> db/" "$LOG_FILE" \
+        || { printf '  promote_cold did not move the colddb fixture\n' >&2; return 1; }
+    grep -q "1 cold bucket(s) promoted" "$LOG_FILE" \
+        || { printf '  promoted count != 1 (colddb legacy parity)\n' >&2; return 1; }
+    append_guid_to_buckets main "$FIXTURE_GUID" || return 1
+    db_legacy="$(count_legacy_buckets main)"
+    guid_n="$(find "$fx/var/lib/splunk/main/db" -maxdepth 1 -type d -name "*_${FIXTURE_GUID}" | wc -l)"
+    [[ "$db_legacy" -eq 0 ]] || { printf '  %d legacy dir(s) left in db/ (want 0)\n' "$db_legacy" >&2; return 1; }
+    # parity: 3 db-legacy + 1 promoted + 1 pre-existing migrated = 5
+    [[ "$guid_n" -eq 5 ]] || { printf '  GUID-suffixed dirs = %d (want 5 = L3+C1+pre1)\n' "$guid_n" >&2; return 1; }
+    # --test-cold-buckets validation: test-mode-only + range
+    local rc=0
+    ( set +e; "$REPO_ROOT/bucket_roller/bin/bucket-roller" --test-cold-buckets 5 --yes >/dev/null 2>&1 ) || rc=$?
+    [[ $rc -eq 2 ]] || { printf '  cold flag without --test-mode: rc %d (want 2)\n' "$rc" >&2; return 1; }
+    rc=0
+    ( set +e; "$REPO_ROOT/bucket_roller/bin/bucket-roller" --test-mode --index main --test-cold-buckets 51 --yes --dry-run >/dev/null 2>&1 ) || rc=$?
+    [[ $rc -eq 2 ]] || { printf '  cold flag >50: rc %d (want 2)\n' "$rc" >&2; return 1; }
+    return 0
+}
+
+run_test "45. colddb promotion parity + --test-cold-buckets validation" test_cold_parity
+
+# ----------------------------------------------------------------------------
 # Test 46: tile-SPL / event-builder field contract (steer 2026-12-10): every
 # `path=event{}.KEY` referenced by a view must be a key the CLI event builder
 # actually emits (grep-level contract; the nested-envelope tile bug of

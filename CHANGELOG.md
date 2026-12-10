@@ -1,5 +1,31 @@
 # Changelog
 
+## v2.8.0
+
+Stage-d colddb parity (steer 2026-12-10; folded out of the 2.7.x rounds and
+re-applied last per steer - minor bump: new feature surface):
+
+- **`--test-cold-buckets N` (TEST-ONLY, 0..50, default 0):** test mode stages
+  N synthetic legacy-format EMPTY bucket dirs into each selected index's
+  `colddb/` (`db_<epoch>_<n>`), so a rehearsal also exercises the
+  `promote_cold` path - parity between the `db/` seed path and the cold path.
+  Requires `--test-mode` (exit 2 otherwise; throwaway indexes only); never in
+  dry-run (plan-only stays plan-only). Flag + `BUCKET_ROLLER_TEST_COLD_BUCKETS`
+  env; usage documents the empty-dir/fsck caveat.
+- **run_end (test mode):** gains `colddb_fixtures=<n>` next to the seeded
+  total; `total_legacy_buckets` now includes the staged cold fixtures.
+  Additive token - the overview rex (`total_legacy_buckets=` split) and the
+  run_history outcome extraction are unaffected (verified against both SPL).
+- Harness test 45 (fills the numbering hole): colddb promotion parity on a
+  filesystem fixture (promote moves the colddb legacy dir into db/, count
+  parity, GUID-rename parity db/+colddb/ = 5) + `--test-cold-buckets`
+  validation (test-mode-only rc 2; >50 rc 2).
+- Live proof on akasplunk 9.2.1: REAL migration on the standalone lab via the
+  documented `--i-know-standalone` escape hatch (3 colddb fixtures promoted
+  colddb->db, 6 dirs renamed with the hyphenated instance GUID, rc 0, scratch
+  index cleaned) + test-mode run staging cold fixtures (log lines
+  "staged synthetic legacy colddb fixture ..." + run_end `colddb_fixtures=`).
+
 ## v2.7.2
 
 Dark overhaul (steer 2026-12-10; CSS-first, live-verified per view on
