@@ -9,20 +9,67 @@
     nothing is installed on the host) picks the job up from the local queue
     directory.
 
-    SAFETY UI: a fat warning modal must be clicked away ("I understand the
-    risks") before the Queue Migration CTA is enabled. The CTA is born
-    disabled in the markup; only the JS enables it after dismissal.
+    JS-FREE FUNCTIONALITY (v2.6.0 fast-ship): every control here is server-side
+    Simple XML - a search-populated MULTISELECT for indexes, checkbox/text
+    inputs, and a SUBMIT button whose panel search runs the queue command
+    (gated by an explicit "arm" checkbox so nothing enqueues on page load).
+    Verified live on Splunk 9.2.1: the sanitizer keeps form inputs and panel
+    searches but STRIPS <script> tags, so the view must work without JS - and
+    does. start_migration.js is progressive enhancement ONLY (first-visit
+    warning modal); if scripts are stripped, everything below still works.
 
-    The JS (appserver/static/js/start_migration.js) and dashboard XML CANNOT
-    be runtime-tested outside a live Splunk instance - validate on a live
-    Splunk Web instance (see docs/app.md). The bash layers (enqueue,
-    search command, worker, queue/state) ARE covered by tests/run-tests.sh.
+    SAFETY: the persistent warning strip is always visible; the fat warning
+    modal (JS) adds a blocking ack on first visit; the arm checkbox makes the
+    queue action deliberate. Token persistence note: form tokens live in the
+    URL, so do NOT reload with "arm" still checked after queueing - clear it
+    or navigate away; each armed Submit enqueues exactly one job.
 
-    Brand rules: ONE accent-red CTA per view ("Queue Migration"); the modal's
-    dismiss button stays aubergine (secondary); the ridge-contour pattern is
-    decoration only (hero band), never behind running text; warnings pair icon
-    + word, never color alone; calm, precise voice - no fear-mongering.
+    Brand rules: ONE accent-red CTA per view (the Submit-driven queue panel);
+    warnings pair icon + word, never color alone; calm, precise voice.
   -->
+  <fieldset autoRun="true" submitButton="true">
+    <input type="multiselect" token="br_idx" searchWhenChanged="true">
+      <label>Indexes to migrate (multi-select; populated from | dbinspect-class REST on this instance)</label>
+      <search>
+        <query>| rest /services/data/indexes | eval idx=title | where NOT match(idx, "^_") | table idx | sort idx</query>
+        <earliest>0</earliest>
+        <latest></latest>
+      </search>
+      <fieldForLabel>idx</fieldForLabel>
+      <fieldForValue>idx</fieldForValue>
+      <!-- token becomes a repeated-arg fragment: "-index a -index b" -->
+      <valuePrefix>-index </valuePrefix>
+      <valueSuffix></valueSuffix>
+      <delimiter> </delimiter>
+    </input>
+    <input type="checkbox" token="br_dry">
+      <label>dry run (preview only, changes nothing)</label>
+      <choice value="true">true</choice>
+      <choice value="false">false</choice>
+      <default>true</default>
+    </input>
+    <input type="checkbox" token="br_tm">
+      <label>test mode - seed synthetic data into the selected index (online; Splunk is NOT stopped)</label>
+      <choice value="true">true</choice>
+      <choice value="false">false</choice>
+      <default>false</default>
+    </input>
+    <input type="text" token="br_tb" default="3">
+      <label>test buckets (1..50; warm-bucket cycles per index in test mode)</label>
+    </input>
+    <input type="text" token="br_te" default="200">
+      <label>test events per cycle (1..10000; sourcetype bucket_roller:testdata)</label>
+    </input>
+    <input type="text" token="br_home" default="">
+      <label>Splunk base dir (auto-detected when empty: env / app-relative / splunkd process / defaults)</label>
+    </input>
+    <input type="checkbox" token="br_arm">
+      <label>ARM the queue action (Submit then runs the queue command once; leave unchecked on page load)</label>
+      <choice value="true">true</choice>
+      <choice value="false">false</choice>
+      <default>false</default>
+    </input>
+  </fieldset>
   <row>
     <panel>
       <html>
@@ -62,7 +109,7 @@
   <row>
     <panel>
       <html>
-        <!-- Persistent warning strip (always visible, even if JS fails):
+        <!-- Persistent warning strip (always visible, even without JS):
              icon + word, never color alone. -->
         <div class="br-status br-warn br-warning-strip">
           <span class="br-icon">(!)</span>
@@ -70,50 +117,38 @@
           the rename phase and renames live index data with no built-in undo. Take a
           backup or snapshot first. Run dry-run first. One instance at a time.</span>
         </div>
+        <p class="br-hint">Test mode seeds synthetic events (sourcetype
+        <code class="br-mono">bucket_roller:testdata</code>) into the SELECTED existing index and
+        rolls hot buckets, so real legacy buckets appear; the tool NEVER creates indexes and
+        never picks a default - selecting at least one index is mandatory in test mode.
+        Test mode + dry run = plan only. After queueing, do NOT reload with
+        &quot;ARM&quot; still checked - clear it or navigate away.</p>
       </html>
     </panel>
   </row>
   <row>
     <panel>
+      <title>Queue result (runs only when ARM is checked and Submit is pressed)</title>
+      <table>
+        <search>
+          <query>| makeresults count=1 | eval br_arm="$br_arm$" | where br_arm="true" | bucket_roller_queue $br_idx$ -dry_run $br_dry$ -test_mode $br_tm$ -test_buckets $br_tb$ -test_events $br_te$ -splunk_home "$br_home$"</query>
+          <earliest>-5m</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">5</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
       <html>
-        <div id="br-start-migration" class="br-dashboard">
-          <div class="br-card" style="padding:16px;">
-            <p><strong>Splunk base dir</strong> (<code class="br-mono">$SPLUNK_HOME</code> on the target instance):</p>
-            <p><input type="text" id="br-splunk-home" class="br-select" value="/opt/splunk" style="min-width:320px;" /></p>
-            <p><strong>Indexes to migrate</strong> (multi-select; populated from
-            <code class="br-mono">| dbinspect</code>):</p>
-            <select id="br-index-select" class="br-select" multiple="multiple" size="6"></select>
-            <p class="br-hint">Populated from <code class="br-mono">| dbinspect</code> on this instance — select at least one index.</p>
-            <p style="margin-top:12px;">
-              <label><input type="checkbox" id="br-dry-run" checked="checked" /> dry run (preview only, changes nothing)</label>
-            </p>
-            <p style="margin-top:12px;">
-              <input type="checkbox" id="br-test-mode" class="br-test-toggle" />
-              <label for="br-test-mode">test mode — seed synthetic data into the selected index (online; Splunk is NOT stopped)</label>
-            </p>
-            <div class="br-test-fields">
-              <p>
-                <label>buckets <input type="number" id="br-test-buckets" class="br-number" value="3" min="1" max="50" /></label>
-                <label style="margin-left:16px;">events / cycle <input type="number" id="br-test-events" class="br-number" value="200" min="1" max="10000" /></label>
-              </p>
-              <p class="br-hint">Seeds synthetic events (sourcetype <code class="br-mono">bucket_roller:testdata</code>) into the SELECTED existing index and rolls hot buckets, so real legacy buckets appear. The tool NEVER creates indexes — selecting at least one index is mandatory in test mode. Test mode + dry run = plan only.</p>
-            </div>
-            <p style="margin-top:12px;">
-              <!-- THE one accent-red call-to-action per view (brand rule).
-                   Born disabled: the fat warning modal must be clicked away first. -->
-              <button type="button" id="br-queue-btn" class="br-cta" disabled="disabled">Queue Migration</button>
-            </p>
-            <div id="br-status" class="br-status"></div>
-            <div id="br-job-results"></div>
-          </div>
-          <p style="margin-top:12px;">Prefer plain SPL? Run directly in a search:</p>
-          <pre class="br-mono">| bucket_roller_queue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true] [-roll_wait 15] [-splunk_home /opt/splunk]</pre>
-        </div>
-        <!-- Fat warning modal: blocking, must be clicked away before the CTA is
-             enabled. Hidden in the markup; the JS reveals it on load. It is
-             position:fixed, so DOM position is irrelevant — it lives inside THIS
-             panel (not a row of its own) so a hidden modal does not render an
-             empty panel card. -->
+        <p>Prefer plain SPL? Run directly in a search (no ARM needed):</p>
+        <pre class="br-mono">| bucket_roller_queue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true] [-roll_wait 15] [-splunk_home /opt/splunk]</pre>
+        <div id="br-job-status"></div>
+        <!-- Fat warning modal: JS-only progressive enhancement (first visit).
+             Hidden in markup; without JS the strip above + ARM checkbox carry
+             the safety messaging. position:fixed, so DOM position is irrelevant. -->
         <div id="br-modal-overlay" class="br-modal-overlay" style="display:none;">
           <div class="br-modal" role="alertdialog" aria-labelledby="br-modal-title" aria-describedby="br-modal-body">
             <h2 id="br-modal-title"><span class="br-icon br-modal-icon">(!)</span> Potentially dangerous operation</h2>

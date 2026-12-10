@@ -2402,6 +2402,32 @@ test_splunk_home_detection() {
 
 run_test "43. resolve_splunk_home order + validation + error text" test_splunk_home_detection
 
+# ----------------------------------------------------------------------------
+# Test 44: JS-free functional controls (v2.6.0 fast-ship): the Start Migration
+# view must work with <script> stripped - search-populated multiselect, ARM-
+# gated Submit-driven queue panel search; Setup view exposes the CSC actions
+# as clickable search-app links + a server-side detect panel.
+# ----------------------------------------------------------------------------
+test_jsfree_view_controls() {
+    local sm="$APP_DIR/default/data/ui/views/start_migration.xml"
+    local su="$APP_DIR/default/data/ui/views/setup.xml"
+    grep -q '<input type="multiselect" token="br_idx"' "$sm" || { printf '  no multiselect index input\n' >&2; return 1; }
+    grep -q '<fieldForLabel>idx</fieldForLabel>' "$sm" || { printf '  no fieldForLabel on populating search\n' >&2; return 1; }
+    grep -q '<input type="checkbox" token="br_arm"' "$sm" || { printf '  no ARM checkbox\n' >&2; return 1; }
+    grep -q 'submitButton="true"' "$sm" || { printf '  no Submit button fieldset\n' >&2; return 1; }
+    grep -qF 'where br_arm="true" | bucket_roller_queue $br_idx$' "$sm" || { printf '  ARM-gated queue panel search missing\n' >&2; return 1; }
+    # the queue search must NOT run on page load un-armed (arm default false)
+    grep -q '<default>false</default>' "$sm" || { printf '  arm/dry defaults missing\n' >&2; return 1; }
+    grep -q 'href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20create_indexes"' "$su" \
+        || { printf '  setup create_indexes link missing\n' >&2; return 1; }
+    grep -q 'href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20detect"' "$su" \
+        || { printf '  setup detect link missing\n' >&2; return 1; }
+    grep -q '| bucket_roller_setup -action detect' "$su" || { printf '  setup detect panel search missing\n' >&2; return 1; }
+    return 0
+}
+
+run_test "44. JS-free view controls (multiselect + ARM queue + setup links)" test_jsfree_view_controls
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

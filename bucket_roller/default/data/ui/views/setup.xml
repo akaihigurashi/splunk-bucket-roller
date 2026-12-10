@@ -56,13 +56,35 @@
             <button type="button" id="br-setup-hec" class="br-btn-secondary">Create local HEC token (optional - for remote forwarding)</button>
           </p>
           <p id="br-setup-status-hec" class="br-status br-info"><span class="br-icon">(i)</span><span>Optional. Creates the input <code class="br-mono">bucket_roller_app</code> scoped to the <code class="br-mono">bucket_roller</code> index; the CLI/worker auto-discover its token. NOT required: event ingestion defaults to on-instance <code class="br-mono">splunk add oneshot</code> (zero configuration).</span></p>
-          <p class="br-hint">No-JS / CLI equivalent (runs the same actions as the splunk user on the instance):</p>
+          <p class="br-hint">No-JS route (this build strips &lt;script&gt;, so the buttons above
+          may not respond): click an action link below - it opens the same command in a
+          search - or run the SPL directly (same actions as the splunk user on the instance):</p>
+          <p>
+            <a class="br-btn-secondary" href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20create_indexes">run create_indexes in search</a>
+            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20create_hec">run create_hec in search</a>
+            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20status">run status in search</a>
+            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20detect">run detect in search</a>
+          </p>
           <pre class="br-mono">| bucket_roller_setup -action status
 | bucket_roller_setup -action create_indexes
-| bucket_roller_setup -action create_hec</pre>
+| bucket_roller_setup -action create_hec
+| bucket_roller_setup -action detect</pre>
           <script src="/static/app/bucket_roller/js/setup.js"></script>
         </div>
       </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Detected Splunk base dir (server-side, refreshed on load)</title>
+      <table>
+        <search>
+          <query>| bucket_roller_setup -action detect</query>
+          <earliest>0</earliest>
+          <latest></latest>
+        </search>
+        <option name="drilldown">none</option>
+      </table>
     </panel>
   </row>
   <row>
