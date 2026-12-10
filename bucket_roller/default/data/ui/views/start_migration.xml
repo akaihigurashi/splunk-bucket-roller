@@ -26,9 +26,13 @@
   <row>
     <panel>
       <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
         <div class="br-header">
-          <img class="br-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal.svg" alt="calaguard" />
-          <span class="br-tagline">Informationssicherheit aus Graubünden. · Information security from the Swiss Alps.</span>
+          <img class="br-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          <div class="br-header-text">
+            <span class="br-eyebrow">Bucket Roller</span>
+            <span class="br-header-title">Start Migration</span>
+          </div>
         </div>
       </html>
     </panel>
@@ -37,10 +41,10 @@
     <panel>
       <html>
         <div class="br-hero">
-          <h1>Start Migration</h1>
-          <p>Queue a GUID-suffix bucket migration. The job runs as the splunk
-          user (no sudo); the root worker path is only for documented edge
-          cases. A failed run always ends with Splunk restarted.</p>
+          <h1>Queue a GUID-suffix bucket migration</h1>
+          <p>The job runs as the splunk user (no sudo); the root worker path is only for
+          documented edge cases. A failed run always ends with Splunk restarted.</p>
+          <div class="br-hero-accent"></div>
         </div>
       </html>
     </panel>
@@ -69,6 +73,7 @@
             <p><strong>Indexes to migrate</strong> (multi-select; populated from
             <code class="br-mono">| dbinspect</code>):</p>
             <select id="br-index-select" class="br-select" multiple="multiple" size="6"></select>
+            <p class="br-hint">Populated from <code class="br-mono">| dbinspect</code> on this instance — select at least one index.</p>
             <p style="margin-top:12px;">
               <label><input type="checkbox" id="br-dry-run" checked="checked" /> dry run (preview only, changes nothing)</label>
             </p>
@@ -83,18 +88,11 @@
           <p style="margin-top:12px;">Prefer plain SPL? Run directly in a search:</p>
           <pre class="br-mono">| bucket_roller_queue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true] [-roll_wait 15] [-splunk_home /opt/splunk]</pre>
         </div>
-        <script src="/static/app/bucket_roller/js/start_migration.js"></script>
-      </html>
-    </panel>
-  </row>
-
-  <!-- Fat warning modal: blocking, must be clicked away. Hidden in the markup;
-       the JS reveals it on load and keeps the CTA disabled until dismissed.
-       NOTE: SimpleXML only renders dashboard content inside row/panel/html -
-       a bare div here would be dropped and initModal would never find it. -->
-  <row>
-    <panel>
-      <html>
+        <!-- Fat warning modal: blocking, must be clicked away before the CTA is
+             enabled. Hidden in the markup; the JS reveals it on load. It is
+             position:fixed, so DOM position is irrelevant — it lives inside THIS
+             panel (not a row of its own) so a hidden modal does not render an
+             empty panel card. -->
         <div id="br-modal-overlay" class="br-modal-overlay" style="display:none;">
           <div class="br-modal" role="alertdialog" aria-labelledby="br-modal-title" aria-describedby="br-modal-body">
             <h2 id="br-modal-title"><span class="br-icon br-modal-icon">(!)</span> Potentially dangerous operation</h2>
@@ -113,6 +111,7 @@
             </p>
           </div>
         </div>
+        <script src="/static/app/bucket_roller/js/start_migration.js"></script>
       </html>
     </panel>
   </row>
@@ -120,7 +119,7 @@
   <row>
     <panel>
       <html>
-        <div class="br-footer">© 2026 Calaguard · Informationssicherheit aus Graubünden ·
+        <div class="br-footer">© 2026 Calaguard ·
         <a href="https://github.com/akaihigurashi/splunk-bucket-roller">github.com/akaihigurashi/splunk-bucket-roller</a></div>
       </html>
     </panel>

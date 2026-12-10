@@ -21,6 +21,20 @@
   -->
   <row>
     <panel>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <div class="br-header">
+          <img class="br-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          <div class="br-header-text">
+            <span class="br-eyebrow">Bucket Roller</span>
+            <span class="br-header-title">Audit Trail</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
       <title>Audit events (last 7 days) — operator resolved from run_start per run_id</title>
       <table>
         <search>

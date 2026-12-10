@@ -1302,7 +1302,7 @@ Safety: a run STOPS SPLUNK on the instance during renames and ALWAYS restarts
 it afterwards - even if the run fails. Take a backup/snapshot first and run
 one instance at a time. Use --dry-run first.
 
-© 2026 Calaguard · Apache-2.0 · Informationssicherheit aus Graubünden.
+© 2026 Calaguard · Apache-2.0.
 EOF
 }
 
@@ -1361,7 +1361,7 @@ parse_args() {
             --print-app-dir|--print-tool-dir) printf '%s\n' "$APP_ROOT"; exit 0 ;;
             --no-color)        NO_COLOR=1; apply_color_mode ;;
             -h|--help)         usage; exit 0 ;;
-            -V|--version)      printf '%s %s - Splunk bucket migration utility\n%s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" "© 2026 Calaguard · Apache-2.0 · Informationssicherheit aus Graubünden."; exit 0 ;;
+            -V|--version)      printf '%s %s - Splunk bucket migration utility\n%s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" "© 2026 Calaguard · Apache-2.0."; exit 0 ;;
             *)                 echo "ERROR: unknown option '$1' (try --help)" >&2; exit 2 ;;
         esac
         shift
@@ -1496,7 +1496,7 @@ print_header() {
     echo "   Splunk Hot-to-Warm & GUID Append Utility   "
     echo "=============================================="
     echo -e "${NC}"
-    echo -e "${BOLD}calaguard${NC} · Informationssicherheit aus Graubünden. · Information security from the Swiss Alps."
+    echo -e "${BOLD}calaguard${NC}"
     echo "runs as the 'splunk' user - no sudo needed (root only via --as-root, see --help)"
 }
 

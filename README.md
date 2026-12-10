@@ -4,8 +4,6 @@
 
 # splunk-bucket-roller
 
-*Informationssicherheit aus Graubünden. · Information security from the Swiss Alps.*
-
 Splunk Hot-to-Warm & GUID Append Utility — migrates **standalone (non-clustered)**
 Splunk index buckets to **indexer-cluster-compatible naming** by appending the
 instance GUID to bucket directories. Runs as the `splunk` user — **no sudo
@@ -426,4 +424,4 @@ Copyright 2026 Calaguard.
 
 ---
 
-<p>© 2026 Calaguard · Informationssicherheit aus Graubünden · <a href="https://github.com/akaihigurashi/splunk-bucket-roller">github.com/akaihigurashi/splunk-bucket-roller</a></p>
+<p>© 2026 Calaguard · <a href="https://github.com/akaihigurashi/splunk-bucket-roller">github.com/akaihigurashi/splunk-bucket-roller</a></p>

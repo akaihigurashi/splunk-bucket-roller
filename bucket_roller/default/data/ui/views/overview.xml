@@ -6,7 +6,27 @@
     keys at search time. (HEC metadata keys - time/host/source/sourcetype/index - are
     documented in "Format events for HTTP Event Collector":
     https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector)
+
+  Branding: the first html block carries the ONE reliable CSS channel for
+  Splunk 9.2 Simple XML (inline <style> + @import of the app theme; <link>,
+  <script> and application.css autoload are all stripped by the view
+  sanitizer — verified live). The aubergine header band is the app "nav area"
+  identity; panels/tables below are themed by the same stylesheet.
   -->
+  <row>
+    <panel>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <div class="br-header">
+          <img class="br-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          <div class="br-header-text">
+            <span class="br-eyebrow">Bucket Roller</span>
+            <span class="br-header-title">Overview</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
   <row>
     <panel>
       <title>Latest run outcome</title>

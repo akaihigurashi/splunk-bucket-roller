@@ -10,6 +10,17 @@
   stop/remove any old worker unit/cron, and optionally delete
   `/opt/splunk-bucket-roller` (the run hints at it once; it never deletes
   anything itself).
+- **UI restyle (Calaguard branding) + tagline removal.** The app UI is fully
+  rebranded: aubergine gradient header bands with animated ridge contours,
+  Archivo / JetBrains Mono type, card surfaces on a grained snow ground, one
+  Swiss-red CTA per view, calm staggered entrances and micro-interactions — all
+  pure CSS/SVG and disabled under `prefers-reduced-motion`. The brand tagline
+  ("Informationssicherheit aus Graubünden." / "Information security from the
+  Swiss Alps.") is **removed from every user-facing surface** (views, CLI
+  banner/`--version`/usage, README, NOTICE); brand references ("Calaguard")
+  remain. Mechanism note: Splunk 9.2 Simple XML strips `<script>`/`<link>` and
+  does **not** autoload `application.css`, so each view loads the theme via an
+  inline `<style>` `@import` (verified live on 9.2.1).
 
 ### Self-contained app — the app folder IS the product
 

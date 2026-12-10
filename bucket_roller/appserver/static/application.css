@@ -1,109 +1,242 @@
-/* Bucket Roller app theme — Calaguard branding.
- * Splunk auto-loads appserver/static/application.css for this app's pages.
- * Tokens + @font-face come from css/calaguard.css (vendored brand kit).
- * Rules: snow ground, granite ink, aubergine brand moments, ONE accent-red
- * call-to-action per view, hairlines instead of shadows, modest radii,
- * Archivo for UI/headings, JetBrains Mono for commands/log/config blocks.
- * The ridge-contour pattern is decoration only (hero bands), never behind
- * running text. */
+/* ============================================================================
+ * Bucket Roller — Calaguard app theme.
+ *
+ * LOADING MECHANISM (empirically verified on Splunk 9.2.1, 2026-12-10):
+ *   Simple XML <html> blocks are sanitized — <script>, <link> and any
+ *   appserver/static/application.css|application.js|dashboard.css autoload are
+ *   ALL dropped. The one reliable channel is an INLINE <style> whose @import
+ *   pulls this file:  <style>@import url("/static/app/bucket_roller/application.css");</style>
+ *   Each view carries that one line in its first html block; CSS is global once
+ *   loaded, so it themes the whole view (including Splunk-rendered panels).
+ *
+ * Brand rules (Brand Book.md / tokens.json — never ad-hoc colours):
+ *   snow ground, granite ink, aubergine brand moments, ONE Swiss-red CTA per
+ *   view, hairlines over shadows, modest radii, Archivo (UI/headings) +
+ *   JetBrains Mono (data/paths/SPL/job ids). Ridge contours are decoration
+ *   only — never behind running text. Calm + precise: no bounce, no loops that
+ *   distract; every animation is disabled under prefers-reduced-motion.
+ * ==========================================================================*/
 
 @import url("css/calaguard.css");
 
-/* ---- dashboard chrome ---- */
-body.br-app,
-.br-dashboard {
-  background: var(--bg);
+/* ---- page ground: snow + faint grain ------------------------------------ */
+body.dashboard-dashboardpage,
+.dashboard-body {
+  background-color: var(--bg);
   color: var(--ink);
   font-family: var(--font-sans);
 }
+/* Faint fractal-noise grain on the snow ground (static background image —
+   painted once, never a repaint loop). */
+.dashboard-body {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+}
 
-.br-dashboard h1, .br-dashboard h2, .br-dashboard h3,
-.dashboard-heading, .page-header h1 {
+/* ---- typography ---------------------------------------------------------- */
+.dashboard-body h1, .dashboard-body h2, .dashboard-body h3,
+.br-header-title, .br-hero h1, .br-hero h2 {
   font-family: var(--font-display);
+  color: var(--brand-text);
+  letter-spacing: -0.01em;
+}
+.br-eyebrow {
+  font-family: var(--font-sans);
   font-weight: 600;
-  color: var(--brand);
-  letter-spacing: 0;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--aubergine-300);
 }
-
-/* brand header band (logo + title) */
-.br-header {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
-  padding: var(--space-4) var(--space-6);
-  background: var(--surface-1);
-  border-bottom: 1px solid var(--line);
-}
-.br-header img.br-logo { height: 32px; width: auto; }
-.br-header .br-tagline {
-  color: var(--ink-muted);
-  font-size: 13px;
-  margin-left: auto;
-  white-space: nowrap;
-}
-
-/* hero band with the ridge pattern (decoration only) */
-.br-hero {
-  background-color: var(--brand);
-  background-image: url("../img/calaguard-ridge-contours.svg");
-  background-repeat: no-repeat;
-  background-position: right bottom;
-  background-size: auto 100%;
-  color: var(--on-brand);
-  padding: var(--space-6);
-  border-radius: var(--radius-lg);
-}
-.br-hero h1, .br-hero h2 { color: var(--on-brand); margin: 0 0 var(--space-2); }
-.br-hero p { color: var(--brand-tint); margin: 0; }
-
-/* cards / panels: hairlines, no heavy shadows */
-.br-card,
-.dashboard-panel {
-  background: var(--surface-1);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  box-shadow: none;
-}
-
-/* code / SPL / command blocks */
-.br-dashboard code, .br-dashboard pre,
-code.br-mono, pre.br-mono {
+/* data / paths / SPL / job ids / bucket names -> mono */
+.dashboard-body code, .dashboard-body pre, .dashboard-body kbd,
+.br-mono, code.br-mono, pre.br-mono {
   font-family: var(--font-mono);
   font-size: 13px;
+}
+.dashboard-body pre.br-mono, .dashboard-body pre {
   background: var(--surface-2);
   color: var(--ink);
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
+  padding: var(--space-3) var(--space-4);
+  overflow-x: auto;
 }
 
-/* form controls */
-.br-dashboard select, .br-dashboard input[type="text"], .br-dashboard input[type="checkbox"] {
-  font-family: var(--font-sans);
+/* ---- brand header band (aubergine gradient + drifting ridge contours) ----
+   Splunk's own dashboard header (page title + Edit/Export controls) is
+   redundant with this branded band, so it is hidden inside the app area. The
+   GLOBAL nav (.splunk-header) is deliberately never touched. */
+.dashboard-header { display: none; }
+
+.br-header {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-6);
+  border-radius: var(--radius-lg);
+  background: linear-gradient(120deg, var(--aubergine-900) 0%, var(--brand) 52%, var(--aubergine-700) 100%);
+  color: var(--on-brand);
 }
-.br-select {
-  min-width: 220px;
-  padding: var(--space-2);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
+/* ridge-contour layer: slow parallax drift (transform = compositor-only, no
+   repaint loop). Tile is 600px wide; drift one tile for a seamless loop. */
+.br-header::before {
+  content: "";
+  position: absolute;
+  top: 0; bottom: 0; left: 0;
+  width: calc(100% + 600px);
+  background-image: url("img/calaguard-ridge-contours-on-dark.svg");
+  background-repeat: repeat-x;
+  background-position: left center;
+  background-size: auto 130%;
+  opacity: 0.3;
+  pointer-events: none;
+  animation: br-ridge-drift 48s linear infinite;
+}
+@keyframes br-ridge-drift {
+  from { transform: translateX(0); }
+  to   { transform: translateX(-600px); }
+}
+.br-header img.br-logo { height: 34px; width: auto; position: relative; }
+.br-header-text { position: relative; display: flex; flex-direction: column; gap: 2px; margin-left: auto; text-align: right; }
+.br-header-title {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--on-brand);
+  line-height: 1.1;
+}
+
+/* ---- hero band (larger intro; gradient + ridge + animated accent) -------- */
+.br-hero {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(120deg, var(--brand) 0%, var(--aubergine-700) 100%);
+  color: var(--on-brand);
+  padding: var(--space-8) var(--space-6);
+  border-radius: var(--radius-lg);
+}
+.br-hero::before {
+  content: "";
+  position: absolute;
+  top: 0; bottom: 0; left: 0;
+  width: calc(100% + 600px);
+  background-image: url("img/calaguard-ridge-contours-on-dark.svg");
+  background-repeat: repeat-x;
+  background-position: left bottom;
+  background-size: auto 150%;
+  opacity: 0.24;
+  pointer-events: none;
+  animation: br-ridge-drift 60s linear infinite;
+}
+.br-hero h1, .br-hero h2 { color: var(--on-brand); margin: 0 0 var(--space-2); position: relative; }
+.br-hero p { color: var(--aubergine-100); margin: 0; position: relative; max-width: 70ch; }
+/* thin animated accent rule under a hero title (draw-in once, then rests) */
+.br-hero-accent {
+  position: relative;
+  height: 3px;
+  width: 96px;
+  margin-top: var(--space-4);
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--accent) 0%, var(--aubergine-300) 100%);
+  transform-origin: left center;
+  animation: br-accent-in 0.6s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes br-accent-in {
+  from { transform: scaleX(0); opacity: 0; }
+  to   { transform: scaleX(1); opacity: 1; }
+}
+
+/* ---- cards / panels: hairline surfaces on snow --------------------------- */
+.br-card,
+.dashboard-body .dashboard-panel {
   background: var(--surface-1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-1, 0 1px 2px rgba(30,15,28,0.06));
+}
+.dashboard-body .dashboard-panel { padding: var(--space-4); }
+.dashboard-body .panel-title,
+.dashboard-body .dashboard-element-title {
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--brand-text);
+  letter-spacing: -0.005em;
+}
+.dashboard-body .dashboard-row { margin-bottom: var(--space-4); }
+.dashboard-body .dashboard-cell { padding: 0 var(--space-2); }
+
+/* ---- data tables: mono, hairline rules, calm row highlight --------------- */
+.dashboard-body table.table-chrome {
+  font-family: var(--font-sans);
+  border-collapse: collapse;
+}
+.dashboard-body table.table-chrome th {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--brand-text);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+}
+.dashboard-body table.table-chrome td {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
   color: var(--ink);
+  border-bottom: 1px solid var(--line);
+}
+.dashboard-body table.table-chrome tr { transition: background-color 0.15s ease; }
+.dashboard-body table.table-chrome tr:hover td { background: var(--brand-tint); }
+
+/* ---- single-value KPI tiles --------------------------------------------- */
+.dashboard-body .single,
+.dashboard-body .splunk-single {
+  font-family: var(--font-display);
+}
+.dashboard-body .single-value-main-body,
+.dashboard-body .shared-singlevalue-mainbody {
+  font-family: var(--font-display);
+  font-weight: 700;
+  color: var(--brand-text);
+}
+.dashboard-body .single-value-label,
+.dashboard-body .shared-singlevalue-label {
+  font-family: var(--font-sans);
+  color: var(--ink-muted);
 }
 
-/* THE one call-to-action per view: accent red */
+/* ---- THE one call-to-action per view: Swiss red, lifts on hover ---------- */
 .br-cta {
   display: inline-block;
   background: var(--accent);
   color: var(--on-brand);
   border: none;
   border-radius: var(--radius-md);
-  padding: var(--space-2) var(--space-6);
+  padding: var(--space-3) var(--space-6);
   font-family: var(--font-display);
   font-weight: 600;
   font-size: 15px;
   cursor: pointer;
+  transition: transform 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
 }
-.br-cta:hover { background: var(--accent-strong); }
-.br-cta:disabled { opacity: .5; cursor: default; }
+.br-cta:hover:not(:disabled) {
+  background: var(--accent-strong);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(216, 35, 42, 0.28);
+}
+.br-cta:active:not(:disabled) { transform: translateY(0); box-shadow: none; }
+/* disabled CTA rests in aubergine (brand) — intentional, not broken grey.
+   (start_migration's CTA is born disabled until the risk modal is acked.) */
+.br-cta:disabled {
+  background: var(--aubergine-500);
+  color: var(--aubergine-100);
+  cursor: default;
+  opacity: 0.85;
+}
 
 /* secondary (non-CTA) actions stay aubergine */
 .br-btn-secondary {
@@ -111,21 +244,49 @@ code.br-mono, pre.br-mono {
   color: var(--on-brand);
   border: none;
   border-radius: var(--radius-md);
-  padding: var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-4);
   font-family: var(--font-display);
   font-weight: 500;
   cursor: pointer;
+  transition: background-color 0.16s ease, transform 0.16s ease;
+}
+.br-btn-secondary:hover { background: var(--brand-strong); transform: translateY(-1px); }
+.br-btn-secondary:active { transform: translateY(0); }
+
+/* ---- form controls ------------------------------------------------------- */
+.dashboard-body select, .dashboard-body input[type="text"],
+.br-select {
+  font-family: var(--font-sans);
+  color: var(--ink);
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2);
+}
+.br-select { min-width: 220px; }
+.dashboard-body select:focus, .dashboard-body input[type="text"]:focus, .br-select:focus {
+  outline: 2px solid var(--brand-tint);
+  border-color: var(--brand);
 }
 
-/* warnings/failures: icon + word, never red alone */
+/* helper captions under controls (calm, muted) */
+.br-hint {
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  margin: var(--space-2) 0 0;
+}
+
+/* ---- status lines: icon + word, never colour alone ----------------------- */
 .br-status { display: flex; align-items: center; gap: var(--space-2); font-size: 14px; }
-.br-status .br-icon { font-weight: 700; }
+.br-status .br-icon { font-weight: 700; font-family: var(--font-mono); }
 .br-status.br-ok .br-icon { color: var(--success); }
 .br-status.br-warn .br-icon { color: var(--warning); }
 .br-status.br-fail .br-icon { color: var(--accent-text); }
+.br-status.br-info .br-icon { color: var(--brand-text); }
 
-/* persistent warning strip on the Start Migration view */
+/* ---- persistent warning strip + single subtle danger pulse --------------- */
 .br-warning-strip {
+  position: relative;
   background: var(--surface-2);
   border: 1px solid var(--line);
   border-left: 3px solid var(--warning);
@@ -133,12 +294,51 @@ code.br-mono, pre.br-mono {
   padding: var(--space-3) var(--space-4);
   margin-bottom: var(--space-4);
 }
+/* ONE gentle pulse on load (not an endless blink); glow via an overlay
+   pseudo-element so we animate opacity (compositor-only), not box-shadow. */
+.br-warning-strip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 3px rgba(148, 83, 10, 0.35);
+  opacity: 0;
+  pointer-events: none;
+  animation: br-danger-pulse 1.8s ease-out 1;
+}
+@keyframes br-danger-pulse {
+  0%   { opacity: 0; }
+  25%  { opacity: 1; }
+  100% { opacity: 0; }
+}
 
-/* fat warning modal (blocking; clicked away before the CTA is enabled) */
+/* ---- job-events table rendered by start_migration.js --------------------- */
+.br-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.br-table th {
+  font-family: var(--font-sans);
+  text-align: left;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--brand-text);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  padding: var(--space-2);
+}
+.br-table td { border-bottom: 1px solid var(--line); padding: var(--space-2); color: var(--ink); }
+.br-table tr { transition: background-color 0.15s ease; }
+.br-table tr:hover td { background: var(--brand-tint); }
+
+/* ---- fat warning modal (blocking; ack before the CTA enables) ------------ */
 .br-modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(26, 22, 26, 0.55);   /* granite ink, dimmed */
+  background: rgba(20, 10, 19, 0.55);   /* granite-900, dimmed */
   display: flex;
   align-items: center;
   justify-content: center;
@@ -163,18 +363,48 @@ code.br-mono, pre.br-mono {
   align-items: center;
   gap: var(--space-2);
 }
-.br-modal-icon { color: var(--warning); font-weight: 700; }
+.br-modal-icon { color: var(--warning); font-weight: 700; font-family: var(--font-mono); }
 .br-modal ul { margin: 0 0 var(--space-4); padding-left: var(--space-5); line-height: 1.6; }
 .br-modal-actions { margin: 0; text-align: right; }
 
-/* job id / mono details */
-.br-mono { font-family: var(--font-mono); font-size: 13px; }
-
-/* footer */
+/* ---- footer -------------------------------------------------------------- */
 .br-footer {
   border-top: 1px solid var(--line);
   color: var(--ink-muted);
   font-size: 12px;
   padding: var(--space-4) var(--space-6);
   background: var(--surface-1);
+  border-radius: var(--radius-md);
+}
+.br-footer a { color: var(--brand-text); }
+
+/* ---- staggered panel entrance (once on load; fade + slide-up) ----------- */
+@keyframes br-rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .dashboard-body .dashboard-cell { animation: br-rise 0.28s ease both; }
+  .dashboard-body .dashboard-row:nth-of-type(1) .dashboard-cell { animation-delay: 0.02s; }
+  .dashboard-body .dashboard-row:nth-of-type(2) .dashboard-cell { animation-delay: 0.08s; }
+  .dashboard-body .dashboard-row:nth-of-type(3) .dashboard-cell { animation-delay: 0.14s; }
+  .dashboard-body .dashboard-row:nth-of-type(4) .dashboard-cell { animation-delay: 0.20s; }
+  .dashboard-body .dashboard-row:nth-of-type(5) .dashboard-cell { animation-delay: 0.26s; }
+  .dashboard-body .dashboard-cell:nth-child(2) { animation-delay: 0.11s; }
+  .dashboard-body .dashboard-cell:nth-child(3) { animation-delay: 0.17s; }
+  .dashboard-body .dashboard-cell:nth-child(4) { animation-delay: 0.23s; }
+  .dashboard-body .dashboard-cell:nth-child(5) { animation-delay: 0.29s; }
+  .dashboard-body .dashboard-cell:nth-child(6) { animation-delay: 0.35s; }
+  .dashboard-body .dashboard-cell:nth-child(7) { animation-delay: 0.41s; }
+}
+
+/* ---- reduced motion: silence every animation/transition ----------------- */
+@media (prefers-reduced-motion: reduce) {
+  .br-header::before, .br-hero::before, .br-hero-accent,
+  .br-warning-strip::after, .dashboard-body .dashboard-cell {
+    animation: none !important;
+  }
+  .br-cta, .br-btn-secondary, .dashboard-body table.table-chrome tr, .br-table tr {
+    transition: none !important;
+  }
 }

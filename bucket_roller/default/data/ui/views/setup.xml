@@ -1,5 +1,20 @@
 <form version="1.1" label="Bucket Roller Setup" restartKeyNone="true">
-  <!-- Static setup instructions; no searches in this view. -->
+  <!-- Static setup instructions; no searches in this view. Branding via the
+       inline <style> @import channel (see overview.xml note) + aubergine band. -->
+  <row>
+    <panel>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <div class="br-header">
+          <img class="br-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          <div class="br-header-text">
+            <span class="br-eyebrow">Bucket Roller</span>
+            <span class="br-header-title">Setup</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
   <row>
     <panel>
       <title>1. Install the app</title>

@@ -326,6 +326,7 @@
     <panel>
       <title>Historical tracking &amp; v1-compatible snippet</title>
       <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
         <p><strong>Trend (shipped):</strong> the two charts above read a scheduled snapshot -
         <code class="br-mono">default/savedsearches.conf</code> runs the per-index replication
         counts every 10 minutes and stores them via <code class="br-mono">| collect</code> into
