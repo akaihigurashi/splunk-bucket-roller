@@ -279,8 +279,9 @@ fallback/legacy interface; the app starts migrations.
   standalone-unknown) + a note that zero-legacy indexes are reported as
   `skipped_indexes=<index>:nothing_to_migrate` in the run_end audit.
 - Branding: Calaguard logo header, ridge-contour hero band (decoration only,
-  never behind running text), snow ground / granite ink / aubergine headers,
-  Archivo UI + JetBrains Mono for SPL blocks, hairline cards.
+  never behind running text), v2.7.2 dark ground (aubergine-800 → granite-950
+  gradient + ridge watermark), snow / granite-300 type, Archivo UI +
+  JetBrains Mono for SPL blocks, hairline cards.
 
 > **⚠️ Validate on a live Splunk instance.** The Splunk Web Framework JS
 > (`appserver/static/js/start_migration.js`) and dashboard XML **cannot be
@@ -350,7 +351,8 @@ Calaguard brand kit, vendored into the repo (no absolute paths):
 - `fonts/` — Archivo + JetBrains Mono (latin, woff2) + SIL OFL 1.1 LICENSE.
 - `css/calaguard.css` — brand tokens + @font-face (paths rewritten for the
   app layout); `application.css` — Splunk auto-loads this for the app's pages
-  (dashboard theme: snow ground, granite ink, aubergine brand moments, ONE
+  (dashboard theme: v2.7.2 dark ground - aubergine-800 → granite-950 gradient
+  with ridge watermark - snow/granite-300 type, aubergine brand moments, ONE
   accent-red CTA per view, hairlines, modest radii).
 - `js/start_migration.js` — the Start Migration view logic (see the live-
   validation note above).

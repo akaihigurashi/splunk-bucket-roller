@@ -10,9 +10,10 @@
  *   loaded, so it themes the whole view (including Splunk-rendered panels).
  *
  * Brand rules (Brand Book.md / tokens.json — never ad-hoc colours):
- *   snow ground, granite ink, aubergine brand moments, ONE Swiss-red CTA per
- *   view, hairlines over shadows, modest radii, Archivo (UI/headings) +
- *   JetBrains Mono (data/paths/SPL/job ids). Ridge contours are decoration
+ *   v2.7.2 DARK ground (aubergine-800 -> granite-950 gradient + ridge
+ *   watermark), snow/granite-300 type, aubergine brand moments, ONE Swiss-red
+ *   CTA per view, hairlines over shadows, modest radii, Archivo (UI/headings)
+ *   + JetBrains Mono (data/paths/SPL/job ids). Ridge contours are decoration
  *   only — never behind running text. Calm + precise: no bounce, no loops that
  *   distract; every animation is disabled under prefers-reduced-motion.
  * ==========================================================================*/
@@ -20,27 +21,67 @@
 @import url("css/calaguard.css");
 @import url("css/webapp-chrome.css");   /* escape hatch: remove this line to keep Splunk's global chrome */
 
-/* ---- page ground: snow + faint grain ------------------------------------ */
-body.dashboard-dashboardpage,
+/* ---- v2.7.2 DARK GROUND (steer 2026-12-10): full-bleed aubergine-800 ->
+   granite-950 gradient + ridge-contour watermark; EVERY surface dark. Splunk's
+   chrome never sets data-theme="dark", so the dark palette is re-declared on
+   the dashboard body - every var()-based rule below follows automatically.
+   The ridge watermark is a fixed pseudo-element at low opacity BEHIND all
+   in-flow content (negative z-index): visible in the ground gaps between
+   panels, never over running text. */
+body.dashboard-dashboardpage {
+  --bg: #140a13;
+  --surface-1: #1e111c;
+  --surface-2: #2a1727;
+  --ink: #faf8f7;
+  --ink-muted: #c2b3bf;
+  --line: #3e2a3b;
+  --brand: #4d2a45;
+  --brand-strong: #cdb8c8;
+  --brand-tint: #2a1727;
+  --brand-text: #cdb8c8;
+  --accent: #d8232a;
+  --accent-strong: #f25a60;
+  --accent-text: #f25a60;
+  --on-brand: #ffffff;
+  --success: #5cc896;
+  --warning: #e9a24c;
+  background-color: var(--granite-950);
+  background-image: linear-gradient(165deg, var(--aubergine-800) 0%, var(--granite-950) 82%);
+  background-attachment: fixed;
+}
+body.dashboard-dashboardpage::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background-image: url("img/calaguard-ridge-contours-on-dark.svg");
+  background-repeat: repeat;
+  background-size: 720px auto;
+  opacity: 0.09;
+  pointer-events: none;
+  z-index: -1;
+}
 .dashboard-body {
-  background-color: var(--bg);
+  background: transparent;
   color: var(--ink);
   font-family: var(--font-sans);
 }
-/* Faint fractal-noise grain on the snow ground (static background image —
-   painted once, never a repaint loop). */
-.dashboard-body {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
-  background-repeat: repeat;
+/* the nav row's panel must not be a card: the nav fuses into the gradient */
+.dashboard-body .dashboard-row:first-of-type .dashboard-panel {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  padding: 0;
 }
 
-/* ---- typography ---------------------------------------------------------- */
+/* ---- typography (v2.7.2: Archivo 600/700 headings on the dark ground) ---- */
 .dashboard-body h1, .dashboard-body h2, .dashboard-body h3,
 .br-header-title, .br-hero h1, .br-hero h2 {
   font-family: var(--font-display);
   color: var(--brand-text);
   letter-spacing: -0.01em;
 }
+.dashboard-body h1, .br-hero h1 { font-weight: 700; }
+.dashboard-body h2, .dashboard-body h3 { font-weight: 600; }
 .br-eyebrow {
   font-family: var(--font-sans);
   font-weight: 600;
@@ -75,7 +116,9 @@ body.dashboard-dashboardpage,
    aubergine gradient + ridge drift as the header band. Active state: deeper
    aubergine fill + red underline accent (tokens; one accent moment per view).
    Pure CSS/markup - no JS, no logic changes. Splunk's app-nav dropdown is
-   hidden via css/webapp-chrome.css (escape hatch documented there). */
+   hidden via css/webapp-chrome.css (escape hatch documented there).
+   v2.7.2: the nav FUSES into the page gradient - transparent band, ridge
+   drift only, no card edge. */
 .br-nav {
   position: relative;
   overflow: hidden;
@@ -85,7 +128,7 @@ body.dashboard-dashboardpage,
   gap: 12px;
   padding: 10px 18px;
   border-radius: var(--radius-lg);
-  background: linear-gradient(120deg, var(--aubergine-900) 0%, var(--brand) 52%, var(--aubergine-700) 100%);
+  background: transparent;
   color: var(--on-brand);
 }
 .br-nav::before {
@@ -149,7 +192,7 @@ body.dashboard-dashboardpage,
   font-size: 11.5px;
   white-space: nowrap;   /* "splunk home" must never wrap mid-link */
 }
-.br-nav-version { color: var(--aubergine-200); }
+.br-nav-version { color: var(--aubergine-300); }
 .br-nav-home {
   color: var(--aubergine-100);
   text-decoration: none;
@@ -278,6 +321,17 @@ body.dashboard-dashboardpage,
   border-bottom: 1px solid var(--line);
 }
 .dashboard-body table.table-chrome tr { transition: background-color 0.15s ease; }
+/* v2.7.2: Splunk's table theme paints WHITE cell/row surfaces (and striped
+   rows beat plain selectors); the dark ground wants transparent cells over
+   the dark panel - hairline rules carry the structure, hover = brand-tint. */
+.dashboard-body table.table-chrome,
+.dashboard-body table.table-chrome tr,
+.dashboard-body table.table-chrome td { background: transparent !important; }
+.dashboard-body table.table-chrome tr:hover td { background: var(--brand-tint) !important; }
+
+/* v2.7.2: single values render as SVG <text> with an INLINE dark fill that
+   outranks plain CSS; the dark ground needs the ink token back. */
+.dashboard-body svg text.single-result { fill: var(--ink) !important; }
 .dashboard-body table.table-chrome tr:hover td { background: var(--brand-tint); }
 
 /* ---- single-value KPI tiles --------------------------------------------- */
@@ -521,36 +575,60 @@ body.dashboard-dashboardpage,
 .br-opts li { margin: 4px 0; font-size: 13.5px; line-height: 1.45; }
 .br-opts .br-icon { font-weight: 700; font-family: var(--font-mono); color: var(--warning); }
 
-/* ---- v2.7.1 cluster guard banner (BIG brand-red refusal messaging; feeds
-   the 2.7.2 dark overhaul - keep the surface token-based) ------------------ */
+/* ---- v2.7.1 cluster guard banner, v2.7.2 dark restyle: BIG refusal strip on
+    the dark surface with a Swiss-red rail + red icon (the refusal stays loud;
+    the FILLED red element of the view remains the CTA - one per view). ----- */
 .br-cluster-banner {
   display: flex;
   align-items: flex-start;
   gap: var(--space-3);
-  background: var(--accent);
-  color: var(--snow);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+  color: var(--ink);
   border-radius: var(--radius-sm);
   padding: var(--space-4) var(--space-6);
   margin-bottom: var(--space-4);
   font-size: 15px;
   line-height: 1.5;
 }
-.br-cluster-banner strong { font-family: var(--font-display); font-weight: 700; }
+.br-cluster-banner strong { font-family: var(--font-display); font-weight: 700; color: var(--ink); }
 .br-cluster-banner-icon {
   font-family: var(--font-mono);
   font-weight: 700;
   font-size: 18px;
   line-height: 1.35;
   flex: 0 0 auto;
+  color: var(--accent-text);
 }
 .br-cluster-banner .br-mono {
-  color: var(--snow);
-  /* the base .br-mono chip carries a light surface - on the red banner that
-     would be snow-on-light (invisible); darken the chip instead */
-  background: rgba(0, 0, 0, 0.28);
+  color: var(--ink);
+  /* chip on the dark surface: granite-950 fill, hairline edge */
+  background: var(--granite-950);
+  border: 1px solid var(--line);
   border-radius: 3px;
   padding: 0 4px;
 }
+
+/* ---- v2.7.2 dark charts: Splunk paints chart surfaces/axis text with its
+    own light theme; force transparency + dark-ground ink so the panels read
+    (empirical loop on akasplunk 9.2.1 tunes what is left). -------------------- */
+.dashboard-body .chart-wrapper,
+.dashboard-body .highcharts-container,
+.dashboard-body .dashboard-panel svg {
+  background: transparent !important;
+}
+/* Highcharts specifics (probe 2026-12-10): the white plot area is
+   rect.highcharts-background (fill PRESENTATION ATTRIBUTE - plain CSS wins);
+   axis/legend/title text carries INLINE fills (needs !important); grid lines
+   are light strokes that vanish on the dark ground. */
+.dashboard-body svg rect.highcharts-background { fill: var(--surface-1); }
+.dashboard-body svg .highcharts-grid-line { stroke: var(--line); }
+.dashboard-body svg text {
+  fill: var(--ink-muted) !important;
+}
+.dashboard-body svg .highcharts-tooltip rect { fill: var(--surface-2) !important; }
+.dashboard-body svg .highcharts-tooltip text { fill: var(--ink) !important; }
 
 /* ---- reduced motion: silence every animation/transition ----------------- */
 @media (prefers-reduced-motion: reduce) {

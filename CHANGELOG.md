@@ -1,5 +1,31 @@
 # Changelog
 
+## v2.7.2
+
+Dark overhaul (steer 2026-12-10; CSS-first, live-verified per view on
+akasplunk 9.2.1):
+
+- **Dark ground:** full-bleed `aubergine-800 #3a1030 -> granite-950 #1e0f1c`
+  gradient (fixed) + ridge-contour watermark as a fixed pseudo-element at
+  0.09 opacity BEHIND all in-flow content (negative z-index): visible in the
+  ground gaps, never over running text. The fractal-noise grain is gone.
+- **Every surface dark, empirically:** Splunk's chrome never sets
+  `data-theme="dark"`, so the dark palette is re-declared on
+  `body.dashboard-dashboardpage` - every var()-based surface in
+  application.css (panels, table chrome, pre/chips, footer, modals, status
+  lines) follows automatically; chart surfaces forced transparent + axis/legend
+  ink on the dark ground.
+- **Nav fuses into the gradient:** the nav band is transparent (ridge drift
+  only, no card edge); its panel row is de-carded so the gradient shows
+  through. Version pill token fixed (`--aubergine-200` never existed ->
+  `--aubergine-300`).
+- **Type:** Archivo 600/700 headings, snow `#faf8f7` / granite-300
+  `#c2b3bf` ink on the dark ground; JetBrains Mono for data (unchanged).
+- **Cluster-refusal banner restyled for the dark ground:** BIG strip on
+  surface-2 with a Swiss-red left rail + red icon (still loud, now on-brand);
+  the FILLED red element of a view remains the single CTA (one per view).
+- Escape-hatch doc line stays (webapp-chrome.css import untouched).
+
 ## v2.7.1
 
 Cluster guard + skipped-indexes audit (steer 2026-12-10; the lab instance is
