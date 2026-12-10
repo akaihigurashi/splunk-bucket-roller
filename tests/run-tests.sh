@@ -1366,7 +1366,7 @@ test_rename_guard_and_structure() {
 }
 
 # ----------------------------------------------------------------------------
-# Test 28: --test-mode argument validation (index required, mutex, HEC req)
+# Test 28: --test-mode argument validation (index required, mutex, oneshot default)
 # ----------------------------------------------------------------------------
 test_testmode_arg_validation() {
     local fx out rc common
@@ -1383,10 +1383,15 @@ test_testmode_arg_validation() {
     [[ $rc -eq 2 ]] || { printf '  test-mode+as-root exit %d (want 2)\n' "$rc" >&2; return 1; }
     printf '%s' "$out" | grep -qi 'mutually exclusive' || { printf '  mutex error message missing\n' >&2; return 1; }
 
-    # HEC not configured -> clear error, exit 2.
-    out="$("$CLI" --test-mode --yes -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
-    [[ $rc -eq 2 ]] || { printf '  missing-HEC test-mode exit %d (want 2)\n' "$rc" >&2; return 1; }
-    printf '%s' "$out" | grep -q 'HEC' || { printf '  missing-HEC error does not mention HEC\n' >&2; return 1; }
+    # v2.6.0: HEC is NOT required anymore - test mode falls back to the
+    # on-instance `splunk add oneshot` DEFAULT (zero config). Without a splunk
+    # CLI in the plain fixture the batch delivery fails and the lines are
+    # spooled (WARN path), but the run must NOT hard-error like the old
+    # HEC requirement did. (The oneshot argv/file-lifecycle itself is covered
+    # by the stubbed-splunk tests below.)
+    out="$(BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$TMPDIR_TEST/tm-spool" "$CLI" --test-mode --yes -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
+    [[ $rc -ne 2 ]] || { printf '  test-mode-without-HEC must not exit 2 anymore\noutput:\n%s\n' "$out" >&2; return 1; }
+    printf '%s' "$out" | grep -q "splunk add oneshot" || { printf '  oneshot-default banner line missing\n' >&2; return 1; }
 
     # Bad --test-buckets value -> exit 2.
     out="$("$CLI" --test-mode --test-buckets 0 -i main "${common[@]}" </dev/null 2>&1)"; rc=$?

@@ -88,6 +88,10 @@ TEST_EVENTS=200       # synthetic events per cycle (sourcetype bucket_roller:tes
 HEC_URL=""
 HEC_TOKEN=""
 HEC_INDEX="bucket_roller"
+# v2.6.0: on-instance ingestion (DEFAULT) via `splunk add oneshot`. HEC stays
+# as the OPTIONAL remote-forwarding path (flag/env/config/auto-discovery).
+ONESHOT_SPOOL_DIR=""     # resolved in resolve_options (default <app>/state/spool)
+ONESHOT_INDEX=""         # index for oneshot-ingested audit events (default: HEC_INDEX value)
 
 # Privilege model (v2.1): standard case runs as the `splunk` user with NO sudo
 # - splunk owns its instance and can stop/start it and rename its own buckets.
@@ -231,10 +235,61 @@ log() {
         ( printf '[%s] [%s] %s\n' "$ts" "$level" "$msg" >> "$LOG_FILE" ) 2>/dev/null || true
     fi
 
-    # HEC (best-effort; never fails the migration)
+    # Ingest (best-effort; never fails the migration). v2.6.0: HEC only when
+    # configured/discovered (OPTIONAL remote forwarding); the DEFAULT is
+    # on-instance `splunk add oneshot` - zero configuration.
+    ingest_log_event "$level" "$action" "$idx" "$bkt" "$g" "$msg"
+}
+
+# ingest_log_event LEVEL ACTION INDEX BUCKET GUID MESSAGE
+# Dispatches one audit/log event to the configured ingestion path (HEC when
+# configured/discovered, else oneshot). Recursion guard: delivery-failure/
+# spool WARNs (and the discovery INFO) never go through ingestion themselves.
+ingest_log_event() {
+    local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
+    case "$action" in
+        hec_error|hec_spool|oneshot_error|oneshot_spool|hec_discovery) return 0 ;;
+    esac
     if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
         hec_send_event "$level" "$action" "$idx" "$bkt" "$g" "$msg"
+    else
+        oneshot_send_event "$level" "$action" "$idx" "$bkt" "$g" "$msg"
     fi
+}
+
+# oneshot_send_event LEVEL ACTION INDEX BUCKET GUID MESSAGE
+# v2.6.0 DEFAULT ingestion: one `splunk add oneshot` call per event into the
+# app's event index. Best-effort: during a stopped Splunk (or on any failure)
+# the event is SPOOLED (state/spool/oneshot.ndjson, drained on a later
+# successful run) and a WARN follows - same semantics as the HEC path. Never
+# fails the migration because ingestion is down.
+oneshot_send_event() {
+    local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
+    local payload file tmpdir
+    [[ -x "${SPLUNK_BIN:-}" ]] || return 0   # no splunk CLI => file log is the truth
+    payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg")"
+
+    # Stopped window (Splunk down during the rename phase): oneshot cannot
+    # succeed - spool straight away (mirrors the HEC path).
+    if [[ "${SPLUNK_STOPPED:-0}" -eq 1 && "${SPLUNK_STARTED:-0}" -eq 0 ]]; then
+        oneshot_spool_append "$payload" || true
+        return 0
+    fi
+
+    tmpdir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}"
+    mkdir -p "$tmpdir" 2>/dev/null || tmpdir="$(dirname "${LOG_FILE:-/tmp/br_oneshot}")"
+    file="$(mktemp "$tmpdir/br_oneshot_event.XXXXXX" 2>/dev/null)" || return 0
+    if ! printf '%s\n' "$payload" > "$file" 2>/dev/null; then
+        rm -f "$file" 2>/dev/null || true
+        return 0
+    fi
+    if oneshot_ingest "$file" "${ONESHOT_INDEX:-$HEC_INDEX}" "bucket_roller:cli"; then
+        rm -f "$file" 2>/dev/null || true
+        return 0
+    fi
+    rm -f "$file" 2>/dev/null || true
+    oneshot_spool_append "$payload" || true   # never abort the run over ingestion
+    log WARN oneshot_error "oneshot delivery failed (action=${action}); event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; local log remains source of truth"
 }
 
 # json_escape STRING -> JSON-safe string body (no surrounding quotes).
@@ -1108,6 +1163,10 @@ resolve_options() {
     elif [[ -n "$LOG_FILE" ]]; then HEC_SPOOL_DIR="$(dirname "$LOG_FILE")/bucket_roller.hec-spool"
     fi
 
+    # v2.6.0: oneshot spool dir (default <app>/state/spool; env override).
+    if [[ -n "${BUCKET_ROLLER_ONESHOT_SPOOL_DIR+set}" ]]; then ONESHOT_SPOOL_DIR="${BUCKET_ROLLER_ONESHOT_SPOOL_DIR:-}"
+    else ONESHOT_SPOOL_DIR="$APP_ROOT/state/spool"; fi
+
     if [[ -n "${FLAG_LOCK_FILE:-}" ]]; then LOCK_FILE="$FLAG_LOCK_FILE"
     elif [[ -n "${BUCKET_ROLLER_LOCK_FILE:-}" ]]; then LOCK_FILE="$BUCKET_ROLLER_LOCK_FILE"
     elif [[ -n "${CFG_LOCK_FILE:-}" ]]; then LOCK_FILE="$CFG_LOCK_FILE"
@@ -1176,6 +1235,10 @@ resolve_options() {
     elif [[ -n "${BUCKET_ROLLER_HEC_INDEX:-}" ]]; then HEC_INDEX="$BUCKET_ROLLER_HEC_INDEX"
     elif [[ -n "${CFG_HEC_INDEX:-}" ]]; then HEC_INDEX="$CFG_HEC_INDEX"
     fi
+    # v2.6.0: optional remote-forwarding auto-discovery (Setup-view-created
+    # HEC input). Runs AFTER flag/env/config resolution so explicit settings
+    # always win; no-op when a token is configured or none exists.
+    discover_hec_from_httpinput || true
 
     # --index NAME (repeatable): flag > env (comma/space separated) > config
     local -a idx_src=()
@@ -1243,9 +1306,15 @@ Options:
       --config FILE        Config file (default: <app dir>/conf/
                            bucket-roller.conf, optional).
                            Safe key=value parsing; never eval'd.
-      --hec-url URL        Splunk HEC endpoint (enables JSON event logging).
+      --hec-url URL        OPTIONAL remote HEC endpoint (event logging goes
+                           to the Splunk instance by default via on-instance
+                           'splunk add oneshot' - zero config). If unset, a
+                           token may be auto-discovered from the optional
+                           'bucket_roller_app' HEC input (Setup view button).
       --hec-token TOKEN    HEC token (Authorization: Splunk <token>).
-      --hec-index NAME     Index for HEC events (default: bucket_roller).
+                           Optional; see --hec-url.
+      --hec-index NAME     Index for ingested events (default: bucket_roller;
+                           also the oneshot target index).
       --roll-wait SECONDS  Max seconds to wait for hot buckets to roll
                            (default: 10; polls, see docs).
       --requested-via V   Audit provenance tag: "cli" (default) or "app"
@@ -1262,10 +1331,11 @@ Options:
                            enables the chown safety net. Requires sudo.
       --splunk-service UNIT  systemd unit for --as-root (default: Splunk).
       --test-mode          SEED synthetic legacy buckets into an explicitly
-                            selected, EXISTING index (ingest via HEC + roll-
-                            hot-buckets; online, no splunk stop/start).
-                            NEVER creates indexes; migration stays a separate
-                            explicit run. Requires hec_url+hec_token. Needs
+                            selected, EXISTING index (ingest via on-instance
+                            'splunk add oneshot' by default, or HEC when
+                            configured - plus roll-hot-buckets; online, no
+                            splunk stop/start). NEVER creates indexes;
+                            migration stays a separate explicit run. Needs
                             an index selection (-i / interactive); mutually
                             exclusive with --as-root. Combine with --dry-run
                             to print the seed plan only.
@@ -1500,6 +1570,85 @@ print_header() {
     echo "runs as the 'splunk' user - no sudo needed (root only via --as-root, see --help)"
 }
 
+# ----------------------------------------------------------------------------
+# v2.6.0 ingestion: on-instance `splunk add oneshot` is the DEFAULT path
+# (zero configuration; runs as the splunk user, no auth needed - verified on
+# Splunk 9.2). HEC remains the OPTIONAL remote-forwarding path (flag/env/
+# config/auto-discovery); when HEC is configured it keeps priority.
+# ----------------------------------------------------------------------------
+
+# discover_hec_from_httpinput - optional remote-forwarding auto-discovery.
+# If no token is configured, look for the app's optional HEC input
+# (bucket_roller_app) in splunk_httpinput's local conf - that is where the
+# Setup view's "Create local HEC token" button stores it (plaintext token in
+# the stanza; verified on Splunk 9.2). hec_url defaults to
+# https://localhost:8088 (standard HEC port; verified: the collector endpoint
+# on the management port 8089 answers 401 on 9.2.1). Skips disabled stanzas.
+discover_hec_from_httpinput() {
+    local conf="$SPLUNK_HOME/etc/apps/splunk_httpinput/local/inputs.conf"
+    [[ -z "$HEC_TOKEN" && -f "$conf" ]] || return 1
+    local stanza
+    stanza="$(awk '
+        /^\[http:\/\/bucket_roller_app\][[:space:]]*$/ { ins=1; next }
+        /^\[/ { ins=0 }
+        ins && /^[[:space:]]*disabled[[:space:]]*=/ { v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); gsub(/[[:space:]]/, "", v); if (v == "1" || v == "True" || v == "true") print "DISABLED"; next }
+        ins && /^[[:space:]]*token[[:space:]]*=/ { v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); gsub(/[[:space:]]/, "", v); print v; exit }
+    ' "$conf" 2>/dev/null)"
+    [[ "$stanza" == "DISABLED" ]] && return 1
+    [[ -n "$stanza" ]] || return 1
+    HEC_TOKEN="$stanza"
+    [[ -n "$HEC_URL" ]] || HEC_URL="https://localhost:8088"
+    log INFO hec_discovery "auto-discovered the optional HEC input 'bucket_roller_app' (splunk_httpinput local conf); remote event forwarding enabled (hec_url=${HEC_URL})"
+    return 0
+}
+
+# oneshot_ingest FILE INDEX SOURCETYPE -> 0 when `splunk add oneshot` accepted
+# the file. The splunk CLI is invoked as the current user (the splunk user in
+# the standard deployment; no -auth needed for the local instance).
+oneshot_ingest() {
+    local file="$1" idx="${2:-bucket_roller}" st="${3:-bucket_roller:cli}"
+    [[ -x "$SPLUNK_BIN" && -f "$file" ]] || return 1
+    "$SPLUNK_BIN" add oneshot "$file" -index "$idx" -sourcetype "$st" >/dev/null 2>&1
+}
+
+# oneshot_spool_append PAYLOAD -> append one event JSON line to the oneshot
+# spool (default <app>/state/spool/oneshot.ndjson). Drained on a later
+# successful run (same semantics as the HEC spool: events never vanish while
+# Splunk is stopped).
+oneshot_spool_append() {
+    local payload="$1" dir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}" file sz
+    mkdir -p "$dir" 2>/dev/null || { log WARN oneshot_spool "could not create spool dir ${dir}; event stays in the file log only"; return 1; }
+    file="$dir/oneshot.ndjson"
+    if [[ ! -f "$file" ]]; then
+        : > "$file" 2>/dev/null || { log WARN oneshot_spool "could not create spool file ${file}; event stays in the file log only"; return 1; }
+    fi
+    printf '%s\n' "$payload" >> "$file" 2>/dev/null || { log WARN oneshot_spool "spool append failed (${file}); event stays in the file log only"; return 1; }
+    sz="$(wc -c < "$file" 2>/dev/null || echo 0)"
+    if [[ "$sz" -gt 10485760 ]]; then
+        log WARN oneshot_spool "oneshot spool ${file} exceeds 10 MB (${sz} bytes) - check ingestion; events also remain in the file log"
+    fi
+    return 0
+}
+
+# oneshot_spool_drain - re-deliver spooled events via one `splunk add oneshot`
+# call (every spooled line shares index/sourcetype). Called next to
+# hec_spool_drain on the normal path only. Keeps the file on failure.
+oneshot_spool_drain() {
+    local file="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot.ndjson" total ok
+    [[ -s "$file" ]] || return 0
+    [[ -x "$SPLUNK_BIN" ]] || { log WARN oneshot_spool "spool kept at ${file} (splunk CLI unavailable); file log remains source of truth"; return 0; }
+    total="$(wc -l < "$file" 2>/dev/null || echo 0)"
+    if oneshot_ingest "$file" "${ONESHOT_INDEX:-$HEC_INDEX}" "bucket_roller:cli"; then
+        : > "$file" 2>/dev/null || true   # truncate; the file stays for reuse
+        if [[ "$total" -gt 0 ]]; then
+            log INFO oneshot_spool "drained spool: re-delivered ${total} event(s) via oneshot"
+        fi
+    else
+        log WARN oneshot_spool "spool drain failed; spool KEPT at ${file} (retried on the next run); file log remains source of truth"
+    fi
+    return 0
+}
+
 # hec_post_testdata PAYLOAD IDX -> 0 on 2xx. The token rides in curl's
 # --config (stdin), never in argv/ps (same safe mechanism as audit events).
 # On 400/403 (index not allowed / token scoped elsewhere) WARNs with guidance
@@ -1535,23 +1684,28 @@ hec_post_testdata() {
 # online). NEVER creates indexes. Dry-run prints the plan only.
 run_test_mode() {
     local idx cycle e seq_total=0
-    # HEC is the ingest transport - hard requirement.
-    if [[ -z "$HEC_URL" || -z "$HEC_TOKEN" ]]; then
-        echo "ERROR: --test-mode requires HEC to be configured (hec_url + hec_token via --hec-url/--hec-token, BUCKET_ROLLER_HEC_URL/_HEC_TOKEN, or the config file). Configure HEC first (Settings > Data > HTTP Event Collector)." >&2
-        EXIT_STATUS=2
-        exit 2
-    fi
-    # One clear error up front - not a per-event "HTTP 000" WARN storm.
-    if ! command -v curl >/dev/null 2>&1; then
-        echo "ERROR: --test-mode requires curl (HEC ingest transport); install curl on this host first." >&2
-        EXIT_STATUS=2
-        exit 2
+    # v2.6.0: ingestion is mode-aware - HEC (configured/discovered) keeps
+    # priority as the OPTIONAL remote path; the DEFAULT is on-instance
+    # `splunk add oneshot` (zero config, splunk user, no auth needed).
+    local ingest_mode="oneshot"
+    if [[ -n "$HEC_URL" && -n "$HEC_TOKEN" ]]; then
+        ingest_mode="hec"
+        # One clear error up front - not a per-event "HTTP 000" WARN storm.
+        if ! command -v curl >/dev/null 2>&1; then
+            echo "ERROR: --test-mode with HEC requires curl (HEC ingest transport); install curl on this host first." >&2
+            EXIT_STATUS=2
+            exit 2
+        fi
     fi
 
     # Loud banner BEFORE any write, then type-yes confirmation (--yes skips
     # the prompt; the banner always prints).
     echo -e "${YELLOW}${BOLD}TEST MODE${NC} - writing synthetic data to index(es): ${BOLD}${SELECTED_INDEXES[*]}${NC} on THIS instance."
-    echo -e "${YELLOW}Confirm these are throwaway/test indexes. Your HEC token must allow the selected index(es).${NC}"
+    if [[ "$ingest_mode" == "hec" ]]; then
+        echo -e "${YELLOW}Confirm these are throwaway/test indexes. Your HEC token must allow the selected index(es).${NC}"
+    else
+        echo -e "${YELLOW}Confirm these are throwaway/test indexes. Events are ingested on-instance via 'splunk add oneshot' (no configuration needed).${NC}"
+    fi
     echo -e "${YELLOW}No index will be created; Splunk is NOT stopped or started. Test data is tagged sourcetype=bucket_roller:testdata.${NC}"
     if [[ $ASSUME_YES -eq 0 ]]; then
         read -r -p "$(echo -e "${YELLOW}Type '${BOLD}yes${NC}${YELLOW}' to continue: ${NC}")" confirm || confirm=""
@@ -1578,21 +1732,49 @@ run_test_mode() {
             continue
         fi
         log INFO test_seed "seeding index ${idx}: ${TEST_BUCKETS} cycle(s) x ${TEST_EVENTS} event(s), sourcetype=bucket_roller:testdata" "$idx"
-        local aborted=0
+        local aborted=0 batch_file="" bl
         for (( cycle=1; cycle<=TEST_BUCKETS; cycle++ )); do
-            for (( e=1; e<=TEST_EVENTS; e++ )); do
-                local payload
-                payload="$(printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}' \
-                    "$(date +%s)" "$seq_total" "$cycle")"
-                seq_total=$((seq_total + 1))
-                if ! hec_post_testdata "$payload" "$idx"; then
-                    aborted=1
+            if [[ "$ingest_mode" == "oneshot" ]]; then
+                # v2.6.0 DEFAULT: batch the whole cycle into ONE temp file and
+                # deliver with a single `splunk add oneshot` call (one event
+                # per line; index/sourcetype ride as call flags). On failure
+                # the lines are spooled (drained on a later run) - same
+                # spool-on-failure semantics as the HEC path.
+                local batch_dir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}"
+                mkdir -p "$batch_dir" 2>/dev/null || batch_dir="$(dirname "${LOG_FILE:-/tmp/br_seed}")"
+                batch_file="$(mktemp "$batch_dir/br_seed.XXXXXX" 2>/dev/null)" || batch_file=""
+                if [[ -z "$batch_file" ]]; then
+                    log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} skipped (could not create a temp file); moving on to the next index" "$idx"
                     break
                 fi
-            done
-            if [[ $aborted -eq 1 ]]; then
-                log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} aborted safely (see WARN above); moving on to the next index" "$idx"
-                break
+                : > "$batch_file"
+                for (( e=1; e<=TEST_EVENTS; e++ )); do
+                    printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}\n' \
+                        "$(date +%s)" "$seq_total" "$cycle" >> "$batch_file"
+                    seq_total=$((seq_total + 1))
+                done
+                if ! oneshot_ingest "$batch_file" "$idx" "bucket_roller:testdata"; then
+                    while IFS= read -r bl; do oneshot_spool_append "$bl" || true; done < "$batch_file"
+                    rm -f "$batch_file" 2>/dev/null || true
+                    log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} could not be delivered via oneshot; lines spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; moving on to the next index" "$idx"
+                    break
+                fi
+                rm -f "$batch_file" 2>/dev/null || true
+            else
+                for (( e=1; e<=TEST_EVENTS; e++ )); do
+                    local payload
+                    payload="$(printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}' \
+                        "$(date +%s)" "$seq_total" "$cycle")"
+                    seq_total=$((seq_total + 1))
+                    if ! hec_post_testdata "$payload" "$idx"; then
+                        aborted=1
+                        break
+                    fi
+                done
+                if [[ $aborted -eq 1 ]]; then
+                    log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} aborted safely (see WARN above); moving on to the next index" "$idx"
+                    break
+                fi
             fi
             roll_hot_buckets "$idx"   # existing helper: POST roll-hot-buckets + settle wait
             sleep 2                   # brief settle between cycles
@@ -1676,6 +1858,8 @@ main() {
     hec_extra tool_version "$SCRIPT_VERSION"
     hec_extra requested_via "$REQUESTED_VIA"
     if [[ -n "$JOB_ID" ]]; then hec_extra job_id "$JOB_ID"; fi
+    # v2.6.0: tag test-mode runs so dashboards can filter synthetic activity.
+    if [[ $TEST_MODE -eq 1 ]]; then hec_extra test_mode true; fi
     log INFO run_start "${SCRIPT_NAME} v${SCRIPT_VERSION} starting; run id: ${RUN_ID}; dry_run=${DRY_RUN}; as_root=${AS_ROOT}; user=${OPERATOR}; requested_via=${REQUESTED_VIA}${JOB_ID:+; job_id=${JOB_ID}}"
     HEC_EVENT_EXTRA=""
 
@@ -1814,6 +1998,8 @@ main() {
     # re-POSTed now that HEC is reachable again. Best effort; a failed drain
     # keeps the spool for the next run and WARNs with its path.
     hec_spool_drain
+    # v2.6.0: same drain semantics for the oneshot spool (default path).
+    oneshot_spool_drain
 
     print_monitor_cmd "$TOTAL_LEGACY" "$guid"
 

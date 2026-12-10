@@ -215,14 +215,74 @@ hec_cfg_escape() {
     printf '%s' "$s"
 }
 
+# v2.6.0: optional remote-forwarding auto-discovery (identical policy to the
+# CLI): if no token is configured, look for the app's optional HEC input
+# (bucket_roller_app) in splunk_httpinput's local conf (plaintext token in
+# the stanza; verified on Splunk 9.2). hec_url defaults to
+# https://localhost:8088 (standard HEC port; the collector on management port
+# 8089 answers 401 on 9.2.1 - verified). Skips disabled stanzas.
+discover_hec_from_httpinput() {
+    local conf="$SPLUNK_HOME/etc/apps/splunk_httpinput/local/inputs.conf"
+    [[ -z "$HEC_TOKEN" && -f "$conf" ]] || return 1
+    local stanza
+    stanza="$(awk '
+        /^\[http:\/\/bucket_roller_app\][[:space:]]*$/ { ins=1; next }
+        /^\[/ { ins=0 }
+        ins && /^[[:space:]]*disabled[[:space:]]*=/ { v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); gsub(/[[:space:]]/, "", v); if (v == "1" || v == "True" || v == "true") print "DISABLED"; next }
+        ins && /^[[:space:]]*token[[:space:]]*=/ { v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); gsub(/[[:space:]]/, "", v); print v; exit }
+    ' "$conf" 2>/dev/null)"
+    [[ "$stanza" == "DISABLED" ]] && return 1
+    [[ -n "$stanza" ]] || return 1
+    HEC_TOKEN="$stanza"
+    [[ -n "$HEC_URL" ]] || HEC_URL="https://localhost:8088"
+    worker_log INFO "auto-discovered the optional HEC input 'bucket_roller_app'; remote job-event forwarding enabled (hec_url=${HEC_URL})"
+    return 0
+}
+
+# oneshot_ingest FILE INDEX SOURCETYPE -> 0 when `splunk add oneshot` accepted
+# the file (v2.6.0 DEFAULT ingestion; splunk user, no auth needed).
+oneshot_ingest() {
+    local file="$1" idx="${2:-bucket_roller}" st="${3:-bucket_roller:cli}"
+    local splunk_bin="$SPLUNK_HOME/bin/splunk"
+    [[ -x "$splunk_bin" && -f "$file" ]] || return 1
+    "$splunk_bin" add oneshot "$file" -index "$idx" -sourcetype "$st" >/dev/null 2>&1
+}
+
 # send_hec RUN_ID LEVEL ACTION JOB_ID REQUESTED_VIA MESSAGE [INDEX]
-# Best-effort: 3 attempts, then give up quietly (worker log stays the truth).
-# The Authorization header goes through curl's --config (stdin), so the token
-# is NOT visible in the process argv (ps) to local users.
+# Best-effort job-event ingestion. v2.6.0: HEC (configured/discovered) keeps
+# priority as the OPTIONAL remote path - 3 attempts, then give up quietly
+# (worker log stays the truth). The DEFAULT is on-instance `splunk add
+# oneshot`: one call per event; on failure a WARN follows and the worker log
+# remains the source of truth (the worker is a short-lived drain; the CLI
+# owns the persistent spool). The HEC Authorization header goes through
+# curl's --config (stdin), so the token is NOT visible in the process argv.
 send_hec() {
     local run_id="$1" level="$2" action="$3" job_id="$4" via="$5" msg="$6" idx="${7:-}"
-    [[ -n "$HEC_URL" && -n "$HEC_TOKEN" ]] || return 0
-    command -v curl >/dev/null 2>&1 || return 0
+    if [[ -z "$HEC_URL" || -z "$HEC_TOKEN" ]]; then
+        # DEFAULT path: on-instance oneshot. One event per call; best effort.
+        local payload file tmpdir="$STATE_DIR/spool"
+        mkdir -p "$tmpdir" 2>/dev/null || tmpdir="/tmp"
+        payload="$(printf '{"time":%d,"host":"%s","index":"%s","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"%s","level":"%s","action":"%s","job_id":"%s","requested_via":"%s","index":"%s","bucket":"","guid":"","message":"%s"}}' \
+            "$(date +%s)" \
+            "$(json_escape "${HOSTNAME:-$(hostname 2>/dev/null || echo unknown)}")" \
+            "$(json_escape "$HEC_INDEX")" \
+            "$(json_escape "$run_id")" \
+            "$(json_escape "$level")" \
+            "$(json_escape "$action")" \
+            "$(json_escape "$job_id")" \
+            "$(json_escape "$via")" \
+            "$(json_escape "$idx")" \
+            "$(json_escape "$msg")")"
+        file="$(mktemp "$tmpdir/br_worker_event.XXXXXX" 2>/dev/null)" || return 0
+        printf '%s\n' "$payload" > "$file" 2>/dev/null || { rm -f "$file"; return 0; }
+        if oneshot_ingest "$file" "$HEC_INDEX" "bucket_roller:cli"; then
+            rm -f "$file" 2>/dev/null || true
+        else
+            rm -f "$file" 2>/dev/null || true
+            worker_log WARN "oneshot delivery failed for ${action} (job ${job_id}); worker log remains source of truth"
+        fi
+        return 0
+    fi
     local payload url attempt delay
     payload="$(printf '{"time":%d,"host":"%s","index":"%s","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"%s","level":"%s","action":"%s","job_id":"%s","requested_via":"%s","index":"%s","bucket":"","guid":"","message":"%s"}}' \
         "$(date +%s)" \
@@ -384,6 +444,9 @@ process_job() {
     [[ -n "$hec_url" ]] && HEC_URL="$hec_url"
     [[ -n "$hec_token" ]] && HEC_TOKEN="$hec_token"
     [[ -n "$hec_index" ]] && HEC_INDEX="$hec_index"
+    # v2.6.0: optional remote-forwarding auto-discovery (Setup-view-created
+    # HEC input). No-op when a token is already configured or none exists.
+    discover_hec_from_httpinput || true
 
     # Job-level Splunk base dir wins over the worker default (the UI/CLI can
     # choose the base dir per job; empty = use the worker's --splunk-home).
