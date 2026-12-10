@@ -2423,11 +2423,15 @@ test_jsfree_view_controls() {
     # true; the crash is the form-control machinery itself. NO view may ship
     # fieldset form controls until a non-crashing mechanism is proven live.
     for v in "$APP_DIR"/default/data/ui/views/*.xml; do
-        grep -q '<fieldset' "$v" \
+        python3 -c 'import re,sys; sys.stdout.write(re.sub(r"<!--.*?-->", "", open(sys.argv[1]).read(), flags=re.S))' "$v" \
+            | grep -q '<fieldset' \
             && { printf '  %s ships <fieldset> form controls (9.2.1 renderer crash)\n' "$v" >&2; return 1; }
     done
     grep -q 'brqueue' "$sm" || { printf '  start_migration no longer references the brqueue command\n' >&2; return 1; }
-    grep -q 'js/start_migration.js' "$sm" || { printf '  start_migration lost its progressive-enhancement script\n' >&2; return 1; }
+    grep -qF '%7C%20brqueue%20-index%20' "$sm" \
+        || { printf '  start_migration lost its per-index queue link (dry-run default)\n' >&2; return 1; }
+    grep -qF -- '-dry_run true' "$sm" \
+        || { printf '  start_migration queue link is not dry-run-default\n' >&2; return 1; }
     grep -q 'href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20create_indexes"' "$su" \
         || { printf '  setup create_indexes link missing\n' >&2; return 1; }
     grep -q 'href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20detect"' "$su" \

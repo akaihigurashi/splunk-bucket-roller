@@ -2,26 +2,27 @@
   <!--
     Bucket Roller - Start Migration (Calaguard app).
 
-    PRIVACY/SECURITY NOTE: this view only ever writes a job file through the
-    brqueue search command (app bin/ script, runs as the splunk
-    user). There is NO network listener / HTTP service involved; the
-    auto-spawned bucket-roller-worker (also splunk user - detached one-shot,
-    nothing is installed on the host) picks the job up from the local queue
-    directory.
+    WHY NO Simple-XML FORM CONTROLS (live repro 2026-12-10, Splunk 9.2.1):
+    <fieldset>/<input> form controls make the client dashboard renderer throw
+    "Already have instance with id: submit" (registerInstance/
+    _updateSubmitButton) mid-materialization; the view then stays on
+    "Loading..." forever. Verified with submitButton=true AND removed, one
+    fieldset and three: the form-control machinery itself is the trigger.
+    This view is therefore a PLAIN DASHBOARD: search-populated tables plus
+    per-row drilldown links into the Search app. Works with zero JS (the
+    sanitizer strips <script> anyway) and zero form machinery.
 
-    SAFETY UI: a fat warning modal must be clicked away ("I understand the
-    risks") before the Queue Migration CTA is enabled. The CTA is born
-    disabled in the markup; only the JS enables it after dismissal.
+    QUEUE PATH (link-field and drilldown-link both render as inert TEXT on
+    9.2.1 - live repro 2026-12-10 - so the action is a STATIC anchor, the
+    same proven pattern the setup view uses): an html-panel link opens the
+    Search app preloaded with "| brqueue -index "; the operator types one
+    index from the list above and presses Run. A REAL run is a deliberate
+    edit (-dry_run false). The auto-spawned bucket-roller-worker (splunk
+    user) drains the queue directory; watch it on the progress view. No
+    network listener involved anywhere.
 
-    The JS (appserver/static/js/start_migration.js) and dashboard XML CANNOT
-    be runtime-tested outside a live Splunk instance - validate on a live
-    Splunk Web instance (see docs/app.md). The bash layers (enqueue,
-    search command, worker, queue/state) ARE covered by tests/run-tests.sh.
-
-    Brand rules: ONE accent-red CTA per view ("Queue Migration"); the modal's
-    dismiss button stays aubergine (secondary); the ridge-contour pattern is
-    decoration only (hero band), never behind running text; warnings pair icon
-    + word, never color alone; calm, precise voice - no fear-mongering.
+    Brand rules: ONE accent-red CTA per view (none here - the drilldown links
+    are the action; warnings never rely on color alone); calm, precise voice.
   -->
   <row>
     <panel>
@@ -40,7 +41,7 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v2.6.1</span>
+            <span class="br-nav-version">v2.6.2</span>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
@@ -62,81 +63,61 @@
   <row>
     <panel>
       <html>
-        <!-- Persistent warning strip (always visible, even if JS fails):
-             icon + word, never color alone. -->
+        <!-- Persistent warning strip (always visible): icon + word, never color alone. -->
         <div class="br-status br-warn br-warning-strip">
           <span class="br-icon">(!)</span>
-          <span><strong>Potentially dangerous:</strong> this migration STOPS Splunk during
-          the rename phase and renames live index data with no built-in undo. Take a
-          backup or snapshot first. Run dry-run first. One instance at a time.</span>
+          <span><strong>Potentially dangerous:</strong> a REAL run (dry run off) STOPS
+          Splunk during the rename phase and renames live index data with no built-in
+          undo. Take a backup or snapshot first. Click the row links for DRY RUNS until
+          you have a backup. One instance at a time.</span>
         </div>
       </html>
     </panel>
   </row>
   <row>
     <panel>
+      <title>1 - Indexes on this instance (pick one for step 2)</title>
+      <table>
+        <search>
+          <query>| rest /services/data/indexes | eval idx=title | where NOT match(idx, "^_") | table idx | sort idx</query>
+          <earliest>0</earliest>
+          <latest></latest>
+        </search>
+        <option name="count">25</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>2 - Queue a job: open the search, name the index, press Run</title>
       <html>
-        <div id="br-start-migration" class="br-dashboard">
-          <div class="br-card" style="padding:16px;">
-            <p><strong>Splunk base dir</strong> (<code class="br-mono">$SPLUNK_HOME</code> on the target instance):</p>
-            <p><input type="text" id="br-splunk-home" class="br-select" value="/opt/splunk" style="min-width:320px;" /></p>
-            <p><strong>Indexes to migrate</strong> (multi-select; populated from
-            <code class="br-mono">| dbinspect</code>):</p>
-            <select id="br-index-select" class="br-select" multiple="multiple" size="6"></select>
-            <p class="br-hint">Populated from <code class="br-mono">| dbinspect</code> on this instance — select at least one index.</p>
-            <p style="margin-top:12px;">
-              <label><input type="checkbox" id="br-dry-run" checked="checked" /> dry run (preview only, changes nothing)</label>
-            </p>
-            <p style="margin-top:12px;">
-              <input type="checkbox" id="br-test-mode" class="br-test-toggle" />
-              <label for="br-test-mode">test mode — seed synthetic data into the selected index (online; Splunk is NOT stopped)</label>
-            </p>
-            <div class="br-test-fields">
-              <p>
-                <label>buckets <input type="number" id="br-test-buckets" class="br-number" value="3" min="1" max="50" /></label>
-                <label style="margin-left:16px;">events / cycle <input type="number" id="br-test-events" class="br-number" value="200" min="1" max="10000" /></label>
-              </p>
-              <p class="br-hint">Seeds synthetic events (sourcetype <code class="br-mono">bucket_roller:testdata</code>) into the SELECTED existing index and rolls hot buckets, so real legacy buckets appear. The tool NEVER creates indexes — selecting at least one index is mandatory in test mode. Test mode + dry run = plan only.</p>
-            </div>
-            <p style="margin-top:12px;">
-              <!-- THE one accent-red call-to-action per view (brand rule).
-                   Born disabled: the fat warning modal must be clicked away first. -->
-              <button type="button" id="br-queue-btn" class="br-cta" disabled="disabled">Queue Migration</button>
-            </p>
-            <div id="br-status" class="br-status"></div>
-            <div id="br-job-results"></div>
-          </div>
-          <p style="margin-top:12px;">Prefer plain SPL? Run directly in a search:</p>
-          <pre class="br-mono">| brqueue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true] [-roll_wait 15] [-splunk_home /opt/splunk]</pre>
-        </div>
-        <!-- Fat warning modal: blocking, must be clicked away before the CTA is
-             enabled. Hidden in the markup; the JS reveals it on load. It is
-             position:fixed, so DOM position is irrelevant — it lives inside THIS
-             panel (not a row of its own) so a hidden modal does not render an
-             empty panel card. -->
-        <div id="br-modal-overlay" class="br-modal-overlay" style="display:none;">
-          <div class="br-modal" role="alertdialog" aria-labelledby="br-modal-title" aria-describedby="br-modal-body">
-            <h2 id="br-modal-title"><span class="br-icon br-modal-icon">(!)</span> Potentially dangerous operation</h2>
-            <div id="br-modal-body">
-              <ul>
-                <li><strong>Splunk is stopped</strong> on the instance during the rename phase — indexing and searches are unavailable for that window.</li>
-                <li>Bucket directories are renamed with <code class="br-mono">mv</code> on <strong>live index data</strong>. There is <strong>no built-in undo</strong>.</li>
-                <li><strong>Take a backup or VM/snapshot first.</strong></li>
-                <li>Migrate <strong>one instance at a time</strong>.</li>
-                <li>Run <strong>dry-run first</strong> (default) to preview the plan — it changes nothing.</li>
-                <li>A failed run always ends with Splunk restarted; if even that fails, the log says how to start it manually.</li>
-              </ul>
-            </div>
-            <p class="br-modal-actions">
-              <button type="button" id="br-modal-dismiss" class="br-btn-secondary">I understand the risks — proceed</button>
-            </p>
-          </div>
-        </div>
-        <script src="/static/app/bucket_roller/js/start_migration.js"></script>
+        <p><a href="/app/search/search?q=%7C%20brqueue%20-index%20">Open the queue
+        search</a> - it preloads with <code class="br-mono">| brqueue -index </code>: type
+        one of the indexes above after <code class="br-mono">-index</code> and press
+        <strong>Run</strong> to enqueue ONE job. The preloaded form ends in
+        <code class="br-mono">-dry_run true</code> semantics until you edit it: for a REAL
+        run add <code class="br-mono">-dry_run false</code> deliberately (backup first, one
+        instance at a time). The auto-spawned worker drains the queue directory within
+        seconds; follow it on
+        <a href="/app/bucket_roller/migration_progress">progress</a> and
+        <a href="/app/bucket_roller/run_history">run history</a>.</p>
       </html>
     </panel>
   </row>
-
+  <row>
+    <panel>
+      <title>3 - Full options (plain SPL, no UI needed)</title>
+      <html>
+        <pre class="br-mono">| brqueue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true|false] [-roll_wait 15]
+          [-test_mode true] [-test_buckets 3] [-test_events 200] [-splunk_home /opt/splunk]</pre>
+        <p>Dry run = preview only. Test mode = rehearsal: seeds synthetic events into the
+        SELECTED existing index and rolls hot buckets so real legacy buckets exist; Splunk
+        is not stopped. Splunk base dir auto-detects when <code class="br-mono">-splunk_home</code>
+        is omitted. Jobs are files in the app queue directory; the worker moves them to
+        done/ (or failed/) and reports on the dashboards.</p>
+      </html>
+    </panel>
+  </row>
   <row>
     <panel>
       <html>

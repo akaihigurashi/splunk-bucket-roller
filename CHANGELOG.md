@@ -1,5 +1,32 @@
 # Changelog
 
+## v2.6.2
+
+Fix round for the user-reported "start-migration index list + progress UI
+broken" on Splunk 9.2.1 (akasplunk); every item live-verified:
+
+- **migration_progress raw tokens / stuck panels:** `expected_peers` was a
+  Simple-XML `<input type="text">` form control. Form controls never
+  materialize on 9.2.1 (same breakage class as the start_migration fieldset
+  renderer crash), so the token stayed UNSET - the raw `$expected_peers$`
+  leaked into panel titles and every `eval expected=$expected_peers$` query
+  hung on "Search is waiting for input...". Replaced with the honest
+  single-instance literal `1` throughout (indexer-cluster override documented
+  inline). No view ships a `$token$` or a form control now.
+- **migration_progress "Total buckets 0":** unscoped `| dbinspect` returns
+  ZERO buckets on this build (live-verified: `index=*` -> 618 buckets,
+  unscoped -> 0) even though buckets exist on disk. All 11 dbinspect queries
+  are now scoped `index=* | where NOT match(index, "^_")` - system indexes are
+  never migrated, so counting them would make the "complete" verdict
+  unreachable.
+- **start_migration index list never populated:** the interim version filled
+  the list from `start_migration.js`, but the 9.2.1 dashboard sanitizer strips
+  `<script>`, so it stayed empty ("Indexes to migrate field broken"). The view
+  is now a plain form-free dashboard whose list is a server-side
+  `| rest /services/data/indexes` table - populates with zero JS.
+- Token-safety audit across all six views: zero raw `$token$`, zero
+  "waiting for input" panels.
+
 ## v2.6.1
 
 Fix round after v2.6.0, every item live-verified on Splunk 9.2.1 (akasplunk):

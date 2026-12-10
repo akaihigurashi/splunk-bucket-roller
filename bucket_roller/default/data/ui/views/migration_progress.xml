@@ -24,9 +24,10 @@
       no index definitions; until it exists the scheduled snapshot errors,
       which is expected and harmless.
 
-    Verdict formula (transparent, shown in panel titles):
+    Verdict formula (transparent, shown in panel titles). expected_peers is a
+    literal 1 here (single-instance default; see the note above the first row):
       complete   = a bucket is migrated (GUID-suffixed path) AND present on
-                   >= $expected_peers$ servers (dc(splunk_server))
+                   >= 1 servers (dc(splunk_server))
       % complete = fully-replicated / total buckets * 100
 
     Brand notes: SimpleXML single-value rangeColors/rangeValues are NUMERIC
@@ -39,27 +40,41 @@
     has restarted Splunk and peers have replicated. <refresh> integers are
     seconds per the Simple XML Reference ("integers are handled as seconds").
   -->
-  <input type="text" token="expected_peers">
-    <label>Expected peer count — standalone: leave at 1 · indexer cluster: set to the number of cluster peers (e.g. 2)</label>
-    <default>1</default>
-  </input>
+  <!-- expected_peers is a LITERAL 1 throughout this view (the single-instance
+       honest default). It used to be a Simple-XML text INPUT form control, but
+       such controls never materialize on Splunk 9.2.1 (same breakage class as
+       start_migration's fieldset crash), so the token stayed UNSET: the raw
+       token text leaked into panel titles and every query referencing it hung
+       on "waiting for input". Hardcoding 1 removes that failure mode.
+       INDEXER-CLUSTER OVERRIDE: change the literal 1 in each title/query below
+       to your peer count - dc(splunk_server) counts a bucket's copies, so
+       "peers >= 1" is the standalone-complete test, "peers >= N" the cluster. -->
 
+  <!-- dbinspect QUIRK (live-verified Splunk 9.2.1 akasplunk 2026-12-10):
+       (1) UNSCOPED "| dbinspect" returns ZERO buckets on this build, so every
+       query is scoped "index=* | where NOT match(index, "^_")" (system indexes
+       are never migrated and must not dilute the verdict).
+       (2) dbinspect rows carry a _time and ARE filtered by the search range:
+       "<earliest>-15m" hid every bucket (all older) -> panels read "Total
+       buckets 0". All dbinspect panels use "<earliest>0</earliest>" (all time);
+       <refresh> still re-runs them so numbers track live state. The two trend
+       panels query the snapshot index (real time-series) and keep -7d. -->
   <!-- ================= Row 1: the verdict (single values) ================= -->
   <row>
     <panel>
-      <title>Status — complete = every bucket migrated AND present on ≥ $expected_peers$ server(s)</title>
+      <title>Status — complete = every bucket migrated AND present on ≥ 1 server(s)</title>
       <single>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
 | stats dc(splunk_server) as peers max(migrated) as migrated by bucketId
-| eval expected=$expected_peers$
+| eval expected=1
 | eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
 | stats count as total sum(complete) as replicated
 | eval status=case(total=0, "(✓) COMPLETE — nothing to migrate", replicated>=total, "(✓) COMPLETE", 1=1, "(…) IN PROGRESS")
 | fields status
 | head 1</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>120</refresh>
         </search>
@@ -70,16 +85,16 @@
       <title>% complete = fully-replicated ÷ total × 100</title>
       <single>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
 | stats dc(splunk_server) as peers max(migrated) as migrated by bucketId
-| eval expected=$expected_peers$
+| eval expected=1
 | eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
 | stats count as total sum(complete) as replicated
 | eval pct=if(total=0, 100, round(replicated*100/total, 1))
 | fields pct
 | head 1</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>120</refresh>
         </search>
@@ -96,11 +111,11 @@
       <title>Total buckets</title>
       <single>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | stats count as total_buckets
 | fields total_buckets
 | head 1</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>120</refresh>
         </search>
@@ -111,12 +126,12 @@
       <title>Migrated (GUID-suffixed)</title>
       <single>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
 | stats sum(migrated) as migrated
 | fields migrated
 | head 1</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>120</refresh>
         </search>
@@ -124,18 +139,18 @@
       </single>
     </panel>
     <panel>
-      <title>Fully replicated (on ≥ $expected_peers$ server(s))</title>
+      <title>Fully replicated (on ≥ 1 server(s))</title>
       <single>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
 | stats dc(splunk_server) as peers max(migrated) as migrated by bucketId
-| eval expected=$expected_peers$
+| eval expected=1
 | eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
 | stats sum(complete) as fully_replicated
 | fields fully_replicated
 | head 1</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>120</refresh>
         </search>
@@ -146,16 +161,16 @@
       <title>Pending (not yet complete)</title>
       <single>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
 | stats dc(splunk_server) as peers max(migrated) as migrated by bucketId
-| eval expected=$expected_peers$
+| eval expected=1
 | eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
 | stats count as total sum(complete) as replicated
 | eval pending=total-replicated
 | fields pending
 | head 1</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>120</refresh>
         </search>
@@ -166,17 +181,17 @@
       <title>Remaining volume pending (sum of sizeOnDiskMB, not-yet-complete buckets)</title>
       <single>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
 | stats dc(splunk_server) as peers max(migrated) as migrated max(sizeOnDiskMB) as size_mb by bucketId
-| eval expected=$expected_peers$
+| eval expected=1
 | eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
 | eval pending_mb=if(complete=1, 0, size_mb)
 | stats sum(pending_mb) as pending_mb
 | eval pending_human=case(pending_mb>=1024, tostring(round(pending_mb/1024, 1))+" GB", pending_mb>=1, tostring(round(pending_mb, 1))+" MB", 1=1, "0 MB")
 | fields pending_human
 | head 1</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>120</refresh>
         </search>
@@ -188,13 +203,13 @@
   <!-- ============ Row 2: the "what's stuck" troubleshooting list ============ -->
   <row>
     <panel>
-      <title>Buckets not yet replicated — peers &lt; $expected_peers$ or not migrated; sorted by size desc; SHOWING FIRST 1000 (truncated if more)</title>
+      <title>Buckets not yet replicated — peers &lt; 1 or not migrated; sorted by size desc; SHOWING FIRST 1000 (truncated if more)</title>
       <table>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
 | stats dc(splunk_server) as peers max(migrated) as migrated max(sizeOnDiskMB) as size_mb values(splunk_server) as servers first(index) as index first(path) as path by bucketId
-| eval expected=$expected_peers$
+| eval expected=1
 | eval status=case(migrated=0, "not migrated", peers>=expected, "replicated", 1=1, "partial ("+tostring(peers)+"/"+tostring(expected)+")")
 | search status!="replicated"
 | eval peers_display=tostring(peers)+"/"+tostring(expected)
@@ -202,7 +217,7 @@
 | head 1000
 | table index bucketId status peers_display servers size_mb path
 | rename size_mb as sizeOnDiskMB</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>60</refresh>
         </search>
@@ -218,14 +233,14 @@
       <title>Replication summary by index (buckets vs expected peer count)</title>
       <table>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
 | stats dc(splunk_server) as peers max(migrated) as migrated first(index) as index by bucketId
-| eval replicated=if(peers>=$expected_peers$, 1, 0)
+| eval replicated=if(peers>=1, 1, 0)
 | stats count as total_buckets sum(migrated) as migrated sum(replicated) as replicated by index
 | eval pct_migrated=round(migrated*100/total_buckets, 1), pct_replicated=round(replicated*100/total_buckets, 1)
 | sort index</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>60</refresh>
         </search>
@@ -236,13 +251,13 @@
       <title>Replication summary chart</title>
       <chart>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
 | stats dc(splunk_server) as peers max(migrated) as migrated first(index) as index by bucketId
-| eval replicated=if(peers>=$expected_peers$, 1, 0)
+| eval replicated=if(peers>=1, 1, 0)
 | stats count as total_buckets sum(migrated) as migrated sum(replicated) as replicated by index
 | sort index</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>60</refresh>
         </search>
@@ -264,7 +279,7 @@
       <chart>
         <search>
           <query>index=bucket_roller_snapshot sourcetype=bucket_roller:snapshot
-| eval replicated=if(peers>=$expected_peers$, migrated, 0)
+| eval replicated=if(peers>=1, migrated, 0)
 | eval pending=buckets-replicated
 | bin _time span=10m
 | stats sum(buckets) as buckets sum(replicated) as replicated sum(pending) as pending by _time
@@ -285,7 +300,7 @@
       <chart>
         <search>
           <query>index=bucket_roller_snapshot sourcetype=bucket_roller:snapshot
-| eval replicated=if(peers>=$expected_peers$, migrated, 0)
+| eval replicated=if(peers>=1, migrated, 0)
 | eval pending=buckets-replicated
 | bin _time span=10m
 | stats sum(buckets) as buckets sum(replicated) as replicated sum(pending) as pending sum(size_mb) as size_mb_total by _time
@@ -309,12 +324,12 @@
       <title>Rename phase — % of buckets GUID-suffixed per index (informational: the rename completes in seconds)</title>
       <chart>
         <search>
-          <query>| dbinspect
+          <query>| dbinspect index=* | where NOT match(index, "^_")
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
 | stats sum(migrated) as migrated, count as total by index
 | eval pct=round(migrated*100/total, 1)
 | sort -pct</query>
-          <earliest>-15m</earliest>
+          <earliest>0</earliest>
           <latest>now</latest>
           <refresh>60</refresh>
         </search>
@@ -344,7 +359,7 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v2.6.1</span>
+            <span class="br-nav-version">v2.6.2</span>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
