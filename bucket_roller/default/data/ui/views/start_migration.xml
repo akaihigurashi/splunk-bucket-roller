@@ -27,7 +27,7 @@
     <panel>
       <html>
         <div class="br-header">
-          <img class="br-logo" src="/static-app/bucket_roller/img/calaguard-logo-horizontal.svg" alt="calaguard" />
+          <img class="br-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal.svg" alt="calaguard" />
           <span class="br-tagline">Informationssicherheit aus Graubünden. · Information security from the Swiss Alps.</span>
         </div>
       </html>
@@ -83,7 +83,7 @@
           <p style="margin-top:12px;">Prefer plain SPL? Run directly in a search:</p>
           <pre class="br-mono">| bucket_roller_queue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true] [-roll_wait 15] [-splunk_home /opt/splunk]</pre>
         </div>
-        <script src="/static-app/bucket_roller/js/start_migration.js"></script>
+        <script src="/static/app/bucket_roller/js/start_migration.js"></script>
       </html>
     </panel>
   </row>
