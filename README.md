@@ -105,14 +105,12 @@ Non-root runs never chown anything. The recursive **stray-dir** sweep stays
 
 ## Install & setup
 
-**Primary interface: the Splunk app.** Start and monitor migrations from
-**Bucket Roller → Start Migration**; the CLI ships in `bin/` and is the
-engine the worker invokes. Direct CLI invocation is the **fallback/legacy**
-path (headless instances, troubleshooting).
+**Deployment is adding an app — nothing else.** The app folder IS the whole
+product: CLI, queue and worker ship inside it. No `/opt` tool dir, no
+systemd unit, no cron, no apt-style OS integration.
 
-The pieces, in the order a stranger needs them:
-
-1. **Deploy the app folder to the search head** (primary interface):
+1. **Copy the app folder to `$SPLUNK_HOME/etc/apps/`** (on each standalone
+   instance you want to migrate):
 
    ```bash
    sudo cp -r bucket_roller "$SPLUNK_HOME/etc/apps/"
@@ -130,43 +128,29 @@ The pieces, in the order a stranger needs them:
    via REST `POST /data/indexes/<name>` per your cluster process. Exact
    stanzas + citations: [docs/app.md](docs/app.md).
 
-3. **HEC token (manual, for HEC logging):** Splunk Web → Settings → Data →
-   HTTP Event Collector → New, scoped to `bucket_roller`; put the token in
-   the tool's config file `<tool dir>/conf/bucket-roller.conf`
-   (`hec_url`/`hec_token`) or pass `--hec-url`/`--hec-token`.
+3. **HEC token:** Splunk Web → Settings → Data → HTTP Event Collector → New,
+   scoped to `bucket_roller`; put the token in the app's config file
+   `$SPLUNK_HOME/etc/apps/bucket_roller/conf/bucket-roller.conf` (copy it
+   from `conf/bucket-roller.conf.example`; keep mode 600 — it holds the
+   token) as `hec_url`/`hec_token`, or pass `--hec-url`/`--hec-token`.
 
-4. **Install the tool on each standalone instance** — ONE self-contained
-   folder (default `/opt/splunk-bucket-roller`, override `BUCKET_ROLLER_HOME`;
-   all three scripts derive it from their own location):
+That is the whole install. The worker is **auto-spawned**: every time a job
+is queued (Start Migration view, the `bucket_roller_queue` search command, or
+a manual enqueue), `bucket_roller-enqueue` launches a detached one-shot
+worker that drains the queue and exits — nothing stays resident. Runtime
+files are created under the app folder on first run: `conf/` (config) ·
+`log/` (`bucket_roller.log`, `worker.log`, `bucket_roller.hec-spool/`) ·
+`state/` (`queue/`, `inprogress/`, `done/`, `failed/`, lock file,
+`<job_id>.state.json`). Everything runs as the splunk user ⇒ **zero sudo**;
+runs under sudo auto-chown their touched artifacts back to splunk (see
+Privileges).
 
-   ```bash
-   sudo install -d -o splunk -g splunk /opt/splunk-bucket-roller \
-       /opt/splunk-bucket-roller/bin /opt/splunk-bucket-roller/conf \
-       /opt/splunk-bucket-roller/log /opt/splunk-bucket-roller/state
-   sudo install -m 0755 bin/bucket-roller bin/bucket-roller-enqueue bin/bucket-roller-worker \
-       /opt/splunk-bucket-roller/bin/
-   sudo install -m 0644 conf/bucket-roller.conf.example /opt/splunk-bucket-roller/conf/bucket-roller.conf
-   sudo chown -R splunk:splunk /opt/splunk-bucket-roller
-   ```
-
-   Layout: `bin/` (scripts) · `conf/` (bucket-roller.conf — the default
-   config read path) · `log/` (`bucket_roller.log`, `worker.log`,
-   `bucket_roller.hec-spool/`) · `state/` (`queue/`, `inprogress/`, `done/`,
-   `failed/`, lock file, `<job_id>.state.json`). Splunk-owned ⇒ the standard
-   run needs **zero sudo**; runs under sudo auto-chown their touched artifacts
-   back to splunk (see Privileges).
-
-5. **Start the worker on each instance — REQUIRED for app-triggered
-   migrations.** Jobs queued from the UI are file-queue jobs; **without the
-   worker they never run.** Install it as a systemd unit (`User=splunk`) or
-   the cron fallback — see `packaging/`.
-
-6. **CLI:** ships in `bin/`; the worker uses it as its engine. Direct
-   invocation is the fallback/legacy path:
-
-   ```bash
-   su - splunk -c '/opt/splunk-bucket-roller/bin/bucket-roller --dry-run'
-   ```
+**Self-contained caveat (read once):** runtime files (`conf/`, `log/`,
+`state/`) live INSIDE `$SPLUNK_HOME/etc/apps/bucket_roller/`. Replacing or
+reinstalling the app folder wipes them, and bundle / search-head-cluster
+deployment may propagate or clobber them. Treat the app folder as
+immutable-after-deploy, or back up `conf/` + `state/` before any app
+replacement.
 
 ## Usage
 
@@ -175,13 +159,15 @@ multi-select, dry-run by default, fat warning modal, one-click queue). Watch
 progress in Migration Progress / Run History / Audit Trail. Details:
 [docs/app.md](docs/app.md).
 
-**CLI (fallback/legacy):**
+**CLI (fallback/legacy)** — ships in the app's `bin/`; the auto-spawned
+worker uses it as its engine:
 
 ```bash
-su - splunk -c '/opt/splunk-bucket-roller/bin/bucket-roller --dry-run'   # preview, changes nothing
-su - splunk -c '/opt/splunk-bucket-roller/bin/bucket-roller'             # interactive index selection
-su - splunk -c '/opt/splunk-bucket-roller/bin/bucket-roller -m'          # multi-select mode
-su - splunk -c '/opt/splunk-bucket-roller/bin/bucket-roller --index main --yes'  # non-interactive
+BR="$SPLUNK_HOME/etc/apps/bucket_roller/bin"
+su - splunk -c "$BR/bucket-roller --dry-run"              # preview, changes nothing
+su - splunk -c "$BR/bucket-roller"                        # interactive index selection
+su - splunk -c "$BR/bucket-roller -m"                     # multi-select mode
+su - splunk -c "$BR/bucket-roller --index main --yes"     # non-interactive
 ```
 
 (Or run directly if you are already the `splunk` user. Edge cases only:
@@ -233,10 +219,10 @@ bucket-roller --test-mode -i mytestindex --test-buckets 5 --test-events 500
 | `--splunk-home PATH` | `BUCKET_ROLLER_SPLUNK_HOME` | `splunk_home` | `/opt/splunk` | Splunk installation path |
 | `--splunk-user USER` | `BUCKET_ROLLER_SPLUNK_USER` | `splunk_user` | `splunk` | OS user owning Splunk |
 | `--splunk-group GRP` | `BUCKET_ROLLER_SPLUNK_GROUP` | `splunk_group` | `splunk` | OS group owning Splunk |
-| `--log-file PATH` | `BUCKET_ROLLER_LOG_FILE` | `log_file` | `<tool dir>/log/bucket_roller.log` | Log file |
-| `--lock-file PATH` | `BUCKET_ROLLER_LOCK_FILE` | `lock_file` | `<tool dir>/state/bucket-roller.lock` | Concurrency lock |
-| `--config FILE` | — | — | `<tool dir>/conf/bucket-roller.conf` (optional) | Config file (safe `key=value` parse, never eval'd) |
-| *(tool dir)* | `BUCKET_ROLLER_HOME` | — | `/opt/splunk-bucket-roller` | Tool install root; all scripts derive it from their own location (`bin/..`) — everything tool-written lives under it (`conf/ log/ state/`) |
+| `--log-file PATH` | `BUCKET_ROLLER_LOG_FILE` | `log_file` | `<app dir>/log/bucket_roller.log` | Log file |
+| `--lock-file PATH` | `BUCKET_ROLLER_LOCK_FILE` | `lock_file` | `<app dir>/state/bucket-roller.lock` | Concurrency lock |
+| `--config FILE` | — | — | `<app dir>/conf/bucket-roller.conf` (optional) | Config file (safe `key=value` parse, never eval'd) |
+| *(app dir)* | `BUCKET_ROLLER_HOME` | — | the app folder (`$SPLUNK_HOME/etc/apps/bucket_roller`) | App root; all scripts derive it from their own location (`bin/..`) — everything tool-written lives under it (`conf/ log/ state/`) |
 | `--hec-url URL` | `BUCKET_ROLLER_HEC_URL` | `hec_url` | — | HEC endpoint (enables JSON event logging) |
 | `--hec-token TOKEN` | `BUCKET_ROLLER_HEC_TOKEN` | `hec_token` | — | HEC token |
 | `--hec-index NAME` | `BUCKET_ROLLER_HEC_INDEX` | `hec_index` | `bucket_roller` | Index for HEC events |
@@ -251,7 +237,7 @@ bucket-roller --test-mode -i mytestindex --test-buckets 5 --test-events 500
 | `--test-events M` | `BUCKET_ROLLER_TEST_EVENTS` | `test_events` | `200` | Synthetic events per cycle (`sourcetype=bucket_roller:testdata`) |
 | `-m, --multi` | `BUCKET_ROLLER_MULTI` | `multi` | off | Multi-select mode |
 | `--no-color` | — (`NO_COLOR` honored) | — | off | Disable colored console output |
-| `--print-tool-dir` | — | — | — | Print the resolved tool dir and exit (support/debug) |
+| `--print-app-dir` | — | — | — | Print the resolved app dir (APP_ROOT) and exit (`--print-tool-dir` alias kept; support/debug) |
 | `-h, --help` | — | — | — | Full usage |
 | `-V, --version` | — | — | — | Version |
 
@@ -290,7 +276,7 @@ or HEC never fails or delays the migration.
 
 Two complementary trails, by design:
 
-1. **Local file log** (`--log-file`, default `<tool dir>/log/bucket_roller.log`) —
+1. **Local file log** (`--log-file`, default `<app dir>/log/bucket_roller.log`) —
    always written, never lost. Source of truth.
 2. **HEC events** (`index=bucket_roller`, sourcetype `bucket_roller:cli`) —
    the searchable trail in Splunk, surfaced by the app's Overview / Run
@@ -352,12 +338,12 @@ Migration Progress (`dbinspect`-based, replication-complete verdict),
 The **Start Migration** view and the `bucket_roller_queue` search command let
 the app queue migrations without any sudo: they run as the splunk user and
 write a job file into a local state/queue directory
-(`--state-dir`, default `<tool dir>/state`; subdirs `queue/ inprogress/
-done/ failed/`). An operator-installed worker — `bin/bucket-roller-worker`,
-also running as the **splunk** user (systemd unit `User=splunk` or cron
-fallback, see `packaging/`) — drains the queue, invokes the CLI
-non-interactively, and writes per-job state files + HEC events
-(`job_start` / `job_step` / `job_end`, carrying `job_id` + `requested_via`).
+(`--state-dir`, default `<app dir>/state`; subdirs `queue/ inprogress/
+done/ failed/`). The enqueue then **auto-spawns the worker** —
+`bin/bucket-roller-worker`, detached one-shot, also running as the **splunk**
+user: it drains the queue, invokes the CLI non-interactively, writes per-job
+state files + HEC events (`job_start` / `job_step` / `job_end`, carrying
+`job_id` + `requested_via`), and exits. No systemd/cron, nothing resident.
 
 Queue manually from any shell (same single enqueue implementation):
 
@@ -392,16 +378,17 @@ The tool prints two things at the end:
 
 ## Troubleshooting
 
-- **Upgrading from < v2.4.0** — everything tool-written now lives under ONE
-  tool dir (`/opt/splunk-bucket-roller` by default: `conf/ log/ state/`). The
-  old locations are **not moved or deleted**; the first run prints a one-line
-  hint for each that still exists: the old log (`/var/log/bucket_roller.log`),
-  the old state/queue root (`/var/lib/bucket-roller`), and the old config
-  (`/etc/bucket-roller.conf` — config is now read from
-  `<tool dir>/conf/bucket-roller.conf`, so move it there or pass `--config`).
+- **Upgrading from < v2.5.0** — the app folder is now the whole product
+  (no `/opt/splunk-bucket-roller` tool dir, no systemd/cron: the worker is
+  auto-spawned). Old locations are **not moved or deleted**; the first run
+  prints a one-line hint for each that still exists: the old tool dir
+  (`/opt/splunk-bucket-roller` — move your `conf/bucket-roller.conf` into
+  `<app dir>/conf/`, then remove it yourself), the old log
+  (`/var/log/bucket_roller.log`), the old state/queue root
+  (`/var/lib/bucket-roller`) and the old config (`/etc/bucket-roller.conf`).
 - **"another bucket-roller run holds the lock"** — a run is in progress (or a
   stale lock). Check `ps`; the lock is released on exit. The default is
-  `<tool dir>/state/bucket-roller.lock`; override with `--lock-file` if needed.
+  `<app dir>/state/bucket-roller.lock`; override with `--lock-file` if needed.
 - **capability check fails ("cannot rename inside ...")** — the effective user
   lacks write+exec on the index `db/`/`colddb/` dirs. Run as the `splunk`
   user, or inspect: `ls -ld $SPLUNK_HOME/var/lib/splunk/<index>/db`.
@@ -416,17 +403,20 @@ The tool prints two things at the end:
 - **HEC events missing** — check `--hec-url`/`--hec-token`, that the token is
   enabled and scoped to `--hec-index`, and port 8088 (not 8089). The local log
   file still has everything.
-- **Queue job never processed** — check the worker is running as splunk
-  (`systemctl status bucket-roller-worker`), that `<tool dir>/state/queue`
-  is owned by splunk, and `worker.log` in `<tool dir>/log/`. Failed jobs land
-  in `failed/` with a `<job_id>.state.json` next to them.
+- **Queue job never processed** — check `<app dir>/log/worker.log` (the
+  auto-spawned one-shot worker logs there; a failed spawn leaves the job in
+  `queue/`), that `<app dir>/state/queue` is owned by splunk, and re-drain
+  manually: `$SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller-worker
+  --once`. Failed jobs land in `failed/` with a `<job_id>.state.json` next
+  to them.
 
 ## Development
 
 ```bash
 tests/run-tests.sh   # plain bash harness (fixtures built in-test)
-shellcheck bin/bucket-roller bin/bucket-roller-enqueue bin/bucket-roller-worker \
-    bucket_roller/bin/bucket_roller_queue tests/run-tests.sh
+shellcheck bucket_roller/bin/bucket-roller bucket_roller/bin/bucket-roller-enqueue \
+    bucket_roller/bin/bucket-roller-worker bucket_roller/bin/bucket_roller_queue \
+    tests/run-tests.sh
 ```
 
 ## License

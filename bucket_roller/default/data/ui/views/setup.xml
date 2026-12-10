@@ -39,23 +39,21 @@
   </row>
   <row>
     <panel>
-      <title>3. Install the tool + worker on each instance</title>
+      <title>3. That's it — the worker auto-spawns</title>
       <html>
-        <p>Install the ONE self-contained tool folder on each standalone
-        indexer / instance you want to migrate (default
-        <code>/opt/splunk-bucket-roller</code>, splunk-owned — see the
-        repository README for the exact install commands; layout:
-        <code>bin/ conf/ log/ state/</code>). Then start the worker
-        (systemd <code>User=splunk</code> or cron fallback — see
-        <code>packaging/</code>): it is <strong>required for app-triggered
-        migrations</strong> — jobs queued from the Start Migration view never
-        run without it.</p>
-        <p>The app starts migrations; the CLI is the engine and the
-        fallback/legacy interface. Run
-        <code>bucket-roller --help</code> for the full flag list, or configure
-        defaults in <code>&lt;tool dir&gt;/conf/bucket-roller.conf</code> (see
-        <code>conf/bucket-roller.conf.example</code> in the repository):</p>
-        <pre>/opt/splunk-bucket-roller/bin/bucket-roller --hec-url https://splunk.example.com:8088 \
+        <p>The app folder is the whole product: no <code>/opt</code> tool dir,
+        no systemd unit, no cron. Runtime files (<code>conf/</code>,
+        <code>log/</code>, <code>state/</code>) are created under
+        <code>$SPLUNK_HOME/etc/apps/bucket_roller/</code> on first run. When a
+        job is queued (Start Migration view, <code>| bucket_roller_queue</code>,
+        or a manual enqueue), a detached ONE-SHOT worker is auto-spawned — it
+        drains the queue and exits; nothing stays resident.</p>
+        <p>Optional: configure defaults in
+        <code>&lt;app&gt;/conf/bucket-roller.conf</code> (copy from
+        <code>conf/bucket-roller.conf.example</code>; keep mode 600 — it holds
+        the HEC token). The CLI is the engine and the fallback/legacy
+        interface:</p>
+        <pre>$SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller --hec-url https://splunk.example.com:8088 \
   --hec-token &lt;token-from-step-2&gt; --hec-index bucket_roller --dry-run</pre>
       </html>
     </panel>

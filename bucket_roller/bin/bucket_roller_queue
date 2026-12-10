@@ -7,9 +7,9 @@
 # enqueue implementation (validation, job schema, queue writing).
 #
 # It NEVER runs root and never touches Splunk internals - it only writes a
-# job file into the state/queue directory that the operator-installed
-# bucket-roller-worker (also running as the splunk user) picks up. No network
-# listeners are involved.
+# job file into the state/queue directory; the enqueue it delegates to
+# auto-spawns the bucket-roller-worker as a detached one-shot drain (splunk
+# user, nothing stays resident). No network listeners are involved.
 #
 # SPL usage:
 #   | bucket_roller_queue -index main -index web [-dry_run true] [-roll_wait 15]
@@ -25,20 +25,16 @@
 
 set -Eeuo pipefail
 
-# Locate the enqueue script:
-#   1. $BUCKET_ROLLER_ENQUEUE_BIN (explicit override)
-#   2. sibling copy inside this app's bin/ (if the operator put one there)
-#   3. /opt/splunk-bucket-roller/bin/bucket-roller-enqueue (packaged layout)
-#   4. <repo-layout> ../../bin relative to this script (dev checkout:
-#      bucket_roller/bin/../../bin == repo bin/)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# v2.5.0: the app folder is the whole product - enqueue is a SIBLING in this
+# app's bin/. No /opt lookup, no repo-layout fallback (both gone with the
+# self-contained layout); BUCKET_ROLLER_ENQUEUE_BIN remains as the escape
+# hatch.
 find_enqueue() {
     local c
     for c in \
         "${BUCKET_ROLLER_ENQUEUE_BIN:-}" \
-        "$SCRIPT_DIR/bucket-roller-enqueue" \
-        "/opt/splunk-bucket-roller/bin/bucket-roller-enqueue" \
-        "$SCRIPT_DIR/../../bin/bucket-roller-enqueue"; do
+        "$SCRIPT_DIR/bucket-roller-enqueue"; do
         [[ -n "$c" && -x "$c" ]] && { printf '%s\n' "$c"; return 0; }
     done
     return 1
@@ -46,7 +42,7 @@ find_enqueue() {
 
 enqueue="$(find_enqueue)" || {
     printf 'bucket_roller_queue\tenqueue_not_found\n'
-    printf 'ERROR: bucket-roller-enqueue not found; set BUCKET_ROLLER_ENQUEUE_BIN or install /opt/splunk-bucket-roller\n' >&2
+    printf 'ERROR: bucket-roller-enqueue not found next to this command; set BUCKET_ROLLER_ENQUEUE_BIN\n' >&2
     exit 1
 }
 

@@ -10,9 +10,10 @@ the CLI is its engine (the worker invokes it per job) and the fallback/legacy
 interface for headless instances or troubleshooting.
 
 **Privilege model:** the app and its search command run as the **splunk user —
-no sudo in the standard case**. The job-queue worker
-(`bin/bucket-roller-worker`, installed via `packaging/`) also runs as the
-splunk user. Root is only ever needed for the CLI's optional `--as-root`
+no sudo in the standard case**. The job-queue worker (`bin/bucket-roller-worker`)
+is **auto-spawned** by the enqueue as a detached one-shot drain (setsid +
+nohup) — also splunk user, nothing stays resident, no systemd/cron install.
+Root is only ever needed for the CLI's optional `--as-root`
 edge-case path (see repository README). Since v2.4.0, running the CLI or the
 worker under sudo (euid 0) additionally triggers an **auto-chown net**: every
 artifact the run creates or renames (log file, HEC spool, renamed bucket dirs,
@@ -39,23 +40,29 @@ worker state files) ends up `splunk:splunk`-owned — best effort, never fatal.
 3. Navigation: Home → the views below
    (`default/data/ui/nav/default.xml`).
 
-4. **Queue bridge (REQUIRED for app-triggered migrations):** install the
-   worker on each instance you want to migrate from the UI — it runs as the
-   **splunk** user, no root. Jobs queued from the view are file-queue jobs;
-   without the worker they never run:
+4. **Queue bridge: automatic.** Queuing a job from the view (or via the CSC,
+   or a manual enqueue) writes the job file into `<app dir>/state/queue/` and
+   **auto-spawns the worker**: `bucket_roller/bin/bucket-roller-enqueue`
+   launches `bucket-roller-worker --once` detached (setsid + nohup, output to
+   `<app dir>/log/worker.log`); it drains the queue and exits — nothing stays
+   resident, no systemd/cron, no OS integration. The app folder must be
+   splunk-writable for `log/` + `state/` (the standard etc/apps ownership
+   already is). Security posture: file-based only on localhost — no network
+   listener, no HTTP service, no tunnel/port-forward; the worker re-validates
+   every job file (index allowlist) before running it.
 
-   ```bash
-   # systemd (User=splunk), or the cron fallback - see packaging/
-   sudo systemctl enable --now bucket-roller-worker.service
-   # the tool dir (state/ + log/) must be splunk-writable (the app writes job files):
-   sudo install -d -o splunk -g splunk /opt/splunk-bucket-roller \
-       /opt/splunk-bucket-roller/{bin,conf,log,state}
-   ```
-
-   The worker is a separate process from splunkd, so it **survives the
-   `splunk stop` phase** of a migration. Security posture: file-based only on
-   localhost — no network listener, no HTTP service, no tunnel/port-forward;
-   the worker re-validates every job file (index allowlist) before running it.
+   **Survival across `splunk stop` (caveat):** setsid gives the worker its own
+   session/process group, so signals aimed at splunkd's group miss it, and
+   `splunk stop` only shuts down splunkd (Splunk admin manual). But under
+   systemd boot-start, Splunkd.service uses `KillMode=mixed`: once splunkd
+   exits, systemd SIGKILLs all remaining processes in the unit's cgroup — and
+   a CSC-spawned worker inherits splunkd's cgroup (setsid does not move
+   cgroups). If a migration outlives `TimeoutStopSec` (~360 s default), the
+   worker can die with splunkd. **Recovery:** the CLI's EXIT trap restarts
+   Splunk, the job file persists in `state/inprogress/`, and the state JSON
+   records progress — re-drain manually:
+   `$SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller-worker --once`.
+   This is a LIVE-VALIDATION item on your instance (see below).
 
 ## Index + HEC token setup (manual, cluster-level)
 
@@ -96,7 +103,7 @@ normally listens on **8088**, management on 8089). Token management via REST
 is documented at
 <https://docs.splunk.com/Documentation/Splunk/9.3.0/Data/HTTPEventCollectortokenmanagement>.
 Then configure the CLI/worker with `hec_url` / `hec_token` in
-`<tool dir>/conf/bucket-roller.conf` (or the `BUCKET_ROLLER_HEC_URL` /
+`<app dir>/conf/bucket-roller.conf` (or the `BUCKET_ROLLER_HEC_URL` /
 `BUCKET_ROLLER_HEC_TOKEN` env vars, or `--hec-url` / `--hec-token` flags).
 
 ## Views
@@ -217,7 +224,14 @@ fallback/legacy interface; the app starts migrations.
 > on your target version. The **bash layers ARE tested** (`tests/run-tests.sh`):
 > enqueue job JSON + allowlist, the search command's argv parsing (delegates
 > to the single `bin/bucket-roller-enqueue`), the worker end-to-end dry-run,
-> and queue/state transitions.
+> and queue/state transitions. LIVE-VALIDATION items for the v2.5.0
+> auto-spawn worker: (1) the CSC-triggered spawn actually runs on your
+> Splunkd version (setsid/nohup availability under the splunkd service
+> environment); (2) worker survival across the `splunk stop` phase on a
+> systemd-managed instance (KillMode=mixed cgroup cleanup — see the queue
+> bridge section; recovery = manual `bucket-roller-worker --once` re-drain);
+> (3) a job enqueued DURING a long migration is drained by the spawned
+> worker's bounded lock-wait rather than orphaned.
 
 ## Custom search command: `bucket_roller_queue`
 
@@ -228,6 +242,13 @@ fallback/legacy interface; the app starts migrations.
   `run_in_preview=false` — queueing is a side effect and must not run during
   preview; `outputheaders = job_id, status`) and documented for the Search
   Assistant in `default/searchbnf.conf`.
+- **bin/ safety (v2.5.0):** the app's `bin/` also carries the CLI, enqueue
+  and worker executables. They are INERT as search commands: registration is
+  stanza-driven — only stanzas in `commands.conf` become commands, and this
+  app declares exactly ONE (`[bucket_roller_queue]`, explicit `filename`).
+  Verified against the commands.conf spec ("Each stanza represents a search
+  command"; `filename` is looked for in the app's `bin/`):
+  <https://docs.splunk.com/Documentation/Splunk/latest/Admin/Commandsconf>.
 - Stanza/attribute shapes verified against the references:
   - commands.conf: <https://docs.splunk.com/Documentation/Splunk/8.2.12/Admin/Commandsconf>
     and <https://help.splunk.com/en/splunk-enterprise/administer/admin-manual/10.6/configuration-file-reference/10.6.0-configuration-file-reference/commands.conf>
@@ -245,7 +266,7 @@ fallback/legacy interface; the app starts migrations.
   dir 0700/0750 splunk-owned (job files are written 0600).
 - It never runs root and never touches Splunk internals: it only writes a job
   file into the state/queue directory (`--state-dir` / `BUCKET_ROLLER_STATE_DIR`,
-  default `<tool dir>/state`; subdirs `queue/ inprogress/ done/ failed/`).
+  default `<app dir>/state`; subdirs `queue/ inprogress/ done/ failed/`).
 
 ## appserver/static
 

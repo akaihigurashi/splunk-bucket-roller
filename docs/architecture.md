@@ -2,15 +2,16 @@
 
 ## Privilege model
 
-Standard case: **everything runs as the `splunk` user, no sudo** — the tool
-is installed as ONE splunk-owned folder (`/opt/splunk-bucket-roller` by
-default, `bin/ conf/ log/ state/`), so nothing needs elevation. Root is only
-used via the CLI's optional `--as-root` edge-case path (root-managed systemd
-unit, aggressive `Restart=always`, stray root-owned bucket files — see README
-"Privileges" for the exact check commands). Since v2.4.0, IF the CLI or the
-worker runs under sudo (euid 0), an auto-chown net makes every artifact the
-run creates or renames splunk-owned again (best effort; details under
-Security posture).
+Standard case: **everything runs as the `splunk` user, no sudo** — the app
+folder IS the product (deploy = copy it to `$SPLUNK_HOME/etc/apps/`; runtime
+`conf/ log/ state/` live inside it), so nothing needs elevation and there is
+no OS integration (no systemd unit, no cron, no package install). Root is
+only used via the CLI's optional `--as-root` edge-case path (root-managed
+Splunk service unit, aggressive `Restart=always`, stray root-owned bucket
+files — see README "Privileges" for the exact check commands). Since v2.4.0,
+IF the CLI or the worker runs under sudo (euid 0), an auto-chown net makes
+every artifact the run creates or renames splunk-owned again (best effort;
+details under Security posture).
 
 **App-first:** the Splunk app (Start Migration view → CSC → enqueue → file
 queue → worker → CLI) is the primary interface; the CLI is the engine and
@@ -18,8 +19,9 @@ the fallback/legacy path for headless instances or troubleshooting.
 
 - app (`bucket_roller/`) + `bucket_roller_queue` search command + `bin/bucket-roller-enqueue`:
   unprivileged (splunk), write job files only.
-- `bin/bucket-roller-worker`: unprivileged (splunk; systemd `User=splunk` or
-  cron fallback), drains the queue, invokes the CLI.
+- `bin/bucket-roller-worker`: unprivileged (splunk), **auto-spawned** by the
+  enqueue as a detached one-shot drain (setsid + nohup), invokes the CLI,
+  exits when the queue is quiet. Nothing stays resident; no systemd/cron.
 - `bin/bucket-roller` (CLI): splunk user by default; `check_capabilities`
   verifies rename permissions + Splunkd ownership instead of a blanket root
   check; `--as-root` is the optional root path (systemctl stop/start, runtime
@@ -77,16 +79,17 @@ the fallback/legacy path for headless instances or troubleshooting.
  splunk user (unprivileged)                    splunk user (unprivileged worker)
  +------------------------------+              +---------------------------------+
  | Start Migration view (SWF)   |              | bucket-roller-worker            |
- |   | bucket_roller_queue ...  |   queue/     |   --daemon / --once             |
- | bucket_roller_queue (CSC)    |--job JSON-->|   1. re-validate job file        |
- | bucket-roller-enqueue        |              |   2. flock -> queue->inprogress |
- |   (ONE enqueue implementation)|             |   3. invoke CLI (--yes, options)|
- +------------------------------+              |   4. done/|failed/ + state file |
-                                               |      + HEC job_start/job_step/  |
- state dir (--state-dir,                        |        job_end (job_id +        |
- default <tool dir>/state):                      |        requested_via)           |
-   queue/ inprogress/ done/ failed/             +---------------------------------+
-   <job_id>.state.json  (worker.log lives in <tool dir>/log/)
+ |   | bucket_roller_queue ...  |   queue/     |   AUTO-SPAWNED one-shot --once  |
+ | bucket_roller_queue (CSC)    |--job JSON-->|   (setsid+nohup by enqueue;      |
+ | bucket-roller-enqueue        |--spawn----->|    drains, then exits)           |
+ |   (ONE enqueue implementation)|             |   1. re-validate job file        |
+ +------------------------------+              |   2. flock -> queue->inprogress |
+                                               |   3. invoke CLI (--yes, options)|
+ state dir (--state-dir,                        |   4. done/|failed/ + state file |
+ default <app dir>/state):                      |      + HEC job_start/job_step/  |
+   queue/ inprogress/ done/ failed/             |        job_end (job_id +        |
+   <job_id>.state.json  (worker.log lives in    |        requested_via)           |
+   <app dir>/log/)                              +---------------------------------+
 ```
 
 - Job schema: `{job_id, created_at, created_by, requested_via: "app"|"cli",
@@ -110,7 +113,22 @@ the fallback/legacy path for headless instances or troubleshooting.
   restores it via its own EXIT trap.
 - The worker takes the **same flock** as the CLI, but only for the
   queue->inprogress move (the CLI takes the lock itself for the migration).
-- The worker is a separate process from splunkd: it **survives `splunk stop`**.
+- The worker is **auto-spawned** by the enqueue (detached: setsid = own
+  session/process group + nohup, output to `<app dir>/log/worker.log`) and is
+  ONE-SHOT: bounded lock-held retries (`--lock-wait-max` rounds), a quiet-
+  period recheck (`--quiet-secs`, two empty rounds => exit), then it exits.
+  Nothing stays resident; no systemd/cron.
+- **Survival across `splunk stop`** (analysis): setsid means anything
+  signalled at splunkd's process group misses the worker, and `splunk stop`
+  only shuts down splunkd (Splunk admin manual). CAVEAT (inference + live-
+  validation item, docs/app.md): under systemd boot-start, Splunkd.service
+  uses `KillMode=mixed` — once splunkd exits, systemd SIGKILLs ALL remaining
+  processes in the unit's CGROUP, and a CSC-spawned worker INHERITS splunkd's
+  cgroup (setsid does not move cgroups). If migration + drain outlive
+  `TimeoutStopSec` (~360 s unit default), the worker CAN die with splunkd.
+  Recovery: the CLI EXIT trap restarts Splunk, the job file persists in
+  `inprogress/`, the state JSON records progress — re-drain manually with
+  `.../bucket_roller/bin/bucket-roller-worker --once`.
 - **No network listener / HTTP service / tunnel / port-forward** anywhere —
   everything is file-based on localhost.
 
@@ -209,8 +227,8 @@ vanish in that window — nor on any delivery failure:
    NDJSON (one JSON object per line), append-only, dir mode 0700 / file mode
    0600 (perms re-tightened on every append; root runs also chown dir/file to
    splunk). `<log-dir>` is the log file's directory — since v2.4.0 the log
-   default is `<tool dir>/log/bucket_roller.log` (ONE self-contained tool
-   folder), so the spool lives at `<tool dir>/log/bucket_roller.hec-spool/`.
+   default is `<app dir>/log/bucket_roller.log` (ONE self-contained tool
+   folder), so the spool lives at `<app dir>/log/bucket_roller.hec-spool/`.
    The payload never contains the HEC token (the token rides in curl's
    `--config` on stdin, never in the payload). Above 10 MB the CLI WARNs once
    per run. Location: `--hec-spool-dir` / `BUCKET_ROLLER_HEC_SPOOL_DIR`;
@@ -234,7 +252,8 @@ path; drain partially failing → spool kept (self-heals next run), WARN.
 | Spool undrainable (HEC unconfigured / still failing) | Spool file kept for the next run, WARN with its path; events also remain in the file log. A >10 MB spool WARNs once per run. |
 | Partial drain failure | A drain failing part-way keeps the WHOLE spool, so already-accepted events are re-POSTed on the next run (audit duplication). Tolerable by design: spooled events are append-only observations, the local log stays the source of truth. Spool perms (dir 0700 / file 0600) are re-tightened on every append, not just at creation. |
 | `curl` not installed | HEC silently skipped (transport is optional); console + file logging unaffected. |
-| Lock held by another run | Fail fast before confirmation, clear message, exit 1. |
+| Lock held by another run | CLI: fail fast before confirmation, clear message, exit 1. Worker (`--once`): bounded retry rounds so a job enqueued mid-migration is still drained; if the cap is reached the jobs stay in `queue/` (never lost — a later enqueue or a manual `--once` run drains them). |
+| Worker spawn fails / worker killed mid-migration | The job file is already safely in `queue/`/`inprogress/`; the enqueue never fails over a spawn. If the worker dies (e.g. systemd cgroup cleanup after `splunk stop` — see bridge section), the CLI EXIT trap restarts Splunk and a manual re-drain (`bucket-roller-worker --once`) completes the job. |
 | Capability check fails (no rename perms, or `--as-root` without actual root) | ERROR event + guidance (run as splunk user / use `sudo --as-root`), exit 1 — before any side effects. |
 | GUID missing from instance.cfg | ERROR event + exit 1. The EXIT safety net restarts Splunk (it is stopped before the GUID is read, v1 order preserved), so no renames have occurred yet and the instance comes back up automatically. |
 | Command fails mid-run | ERR trap logs ERROR with line + command; EXIT trap **restarts Splunk if a stop happened without a start**, releases the lock, and logs the final summary; exit status propagated. The worker additionally verifies Splunk is up on failed non-dry-run jobs and starts it if not. |
@@ -249,7 +268,7 @@ service automatically (manual fallback:
 
 ## Concurrency
 
-`flock` (non-blocking) on `--lock-file` (default `<tool dir>/state/bucket-roller.lock` — a SINGLE location since v2.4.0; the old `/run/lock` +
+`flock` (non-blocking) on `--lock-file` (default `<app dir>/state/bucket-roller.lock` — a SINGLE location since v2.4.0; the old `/run/lock` +
 `/var/lock` fallback pair is gone, and a held lock always fails fast rather
 than silently switching files, so mutual exclusion is never dropped). The fd is held for the whole CLI run and released in
 the EXIT trap. The worker uses the **same lock file** but holds it only for

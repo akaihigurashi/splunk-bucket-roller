@@ -18,7 +18,7 @@ the files in bucket_roller/appserver/static/fonts/LICENSE.txt).
 
 Code
 ----
-All code in this repository (bin/, bucket_roller/bin/, tests/, packaging/) is
+All code in this repository (bucket_roller/bin/, tests/) is
 licensed under the Apache License, Version 2.0 — see LICENSE.
 
 Copyright 2026 Calaguard.

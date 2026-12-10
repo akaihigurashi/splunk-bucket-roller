@@ -19,12 +19,16 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CLI="$REPO_ROOT/bin/bucket-roller"
 APP_DIR="$REPO_ROOT/bucket_roller"
+CLI="$APP_DIR/bin/bucket-roller"
 
 FIXTURE_GUID="A1B2C3D4-E5F6-7A8B-9C0D-EF1234567890"
 TMPDIR_TEST="$(mktemp -d "${TMPDIR:-/tmp}/bucket-roller-tests.XXXXXX")"
 trap 'rm -rf "$TMPDIR_TEST"' EXIT
+
+# v2.5.0: disable the enqueue auto-spawn harness-wide (tests invoke the
+# worker explicitly; test 32 covers the spawn itself with a stubbed worker).
+export BUCKET_ROLLER_NO_SPAWN=1
 
 PASS=0
 FAIL=0
@@ -95,7 +99,7 @@ EOF
 # ----------------------------------------------------------------------------
 # Source the CLI once for function-level tests, then neutralize its traps/set -e
 # ----------------------------------------------------------------------------
-# shellcheck source=bin/bucket-roller
+# shellcheck source=bucket_roller/bin/bucket-roller
 source "$CLI"
 trap - ERR EXIT
 set +e
@@ -256,8 +260,8 @@ test_shellcheck() {
     command -v shellcheck >/dev/null 2>&1 || { printf '  shellcheck not installed\n' >&2; return 1; }
     local scripts=(
         "$CLI"
-        "$REPO_ROOT/bin/bucket-roller-enqueue"
-        "$REPO_ROOT/bin/bucket-roller-worker"
+        "$APP_DIR/bin/bucket-roller-enqueue"
+        "$APP_DIR/bin/bucket-roller-worker"
         "$APP_DIR/bin/bucket_roller_queue"
         "$REPO_ROOT/tests/run-tests.sh"
     ) f
@@ -297,7 +301,7 @@ test_xml_wellformed() {
 test_enqueue_valid_job() {
     local state="$TMPDIR_TEST/enq-state" job_id out
     rm -rf "$state"
-    out="$("$REPO_ROOT/bin/bucket-roller-enqueue" \
+    out="$("$APP_DIR/bin/bucket-roller-enqueue" \
         --index main --index web --dry-run --roll-wait 15 \
         --requested-via app --state-dir "$state" \
         --log-file "$TMPDIR_TEST/enq.log" 2>&1)" || {
@@ -344,7 +348,7 @@ test_enqueue_rejects_bad_names() {
     rm -rf "$state"
     mkdir -p "$state/queue"
     for bad in _internal audit _metrics _introspection _configtracker _telemetry "_secret" 'bad name' 'bad;name' 'x$(y)' '_'; do
-        if "$REPO_ROOT/bin/bucket-roller-enqueue" --index "$bad" --state-dir "$state" >/dev/null 2>&1; then
+        if "$APP_DIR/bin/bucket-roller-enqueue" --index "$bad" --state-dir "$state" >/dev/null 2>&1; then
             printf '  enqueue ACCEPTED bad index name: %s\n' "$bad" >&2
             return 1
         fi
@@ -355,7 +359,7 @@ test_enqueue_rejects_bad_names() {
     # shellcheck disable=SC2088  # the quoted '~' is intentional: we test that
     #                            # a LITERAL tilde is rejected (never expanded).
     for badhome in '~/splunk' '/opt/splunk/../etc' '../escape' 'a/..' '..' '/opt/..'; do
-        if "$REPO_ROOT/bin/bucket-roller-enqueue" --index main --splunk-home "$badhome" --state-dir "$state" >/dev/null 2>&1; then
+        if "$APP_DIR/bin/bucket-roller-enqueue" --index main --splunk-home "$badhome" --state-dir "$state" >/dev/null 2>&1; then
             printf '  enqueue ACCEPTED bad splunk_home: %s\n' "$badhome" >&2
             return 1
         fi
@@ -365,7 +369,7 @@ test_enqueue_rejects_bad_names() {
     n="$(find "$state/queue" -name '*.json' | wc -l)"
     assert_eq "$n" "0" "no job file written for rejected names" || return 1
     # a valid name (and a valid splunk_home) in the same state dir still works
-    "$REPO_ROOT/bin/bucket-roller-enqueue" --index main --splunk-home /opt/splunk --state-dir "$state" >/dev/null || return 1
+    "$APP_DIR/bin/bucket-roller-enqueue" --index main --splunk-home /opt/splunk --state-dir "$state" >/dev/null || return 1
     return 0
 }
 
@@ -378,13 +382,13 @@ test_worker_dry_run_e2e() {
     rm -rf "$state"
     mkdir -p "$state"/{queue,inprogress,done,failed}
 
-    job_id="$("$REPO_ROOT/bin/bucket-roller-enqueue" \
+    job_id="$("$APP_DIR/bin/bucket-roller-enqueue" \
         --index main --dry-run --requested-via app \
         --state-dir "$state" --log-file "$TMPDIR_TEST/worker-job.log")" || return 1
     [[ -n "$job_id" ]] || return 1
 
     BUCKET_ROLLER_HOME="$TMPDIR_TEST/toolhome" \
-        "$REPO_ROOT/bin/bucket-roller-worker" --once \
+        "$APP_DIR/bin/bucket-roller-worker" --once --quiet-secs 0 \
         --state-dir "$state" \
         --lock-file "$TMPDIR_TEST/worker.lock" \
         --cli-bin "$CLI" \
@@ -449,7 +453,7 @@ test_worker_revalidates_indexes() {
         > "$state/queue/tampered-dotdot.json"
 
     BUCKET_ROLLER_HOME="$TMPDIR_TEST/toolhome" \
-        "$REPO_ROOT/bin/bucket-roller-worker" --once \
+        "$APP_DIR/bin/bucket-roller-worker" --once --quiet-secs 0 \
         --state-dir "$state" \
         --lock-file "$TMPDIR_TEST/worker-tamper.lock" \
         --cli-bin "$CLI" \
@@ -585,8 +589,8 @@ test_brand_assets() {
     # @font-face paths rewritten for the app layout (Colors/ -> css/ relative)
     grep -q '\.\./fonts/' "$s/css/calaguard.css" || { printf '  calaguard.css font paths not rewritten\n' >&2; return 1; }
     # new commands must be executable (Splunk runs bin/<cmd>; worker/enqueue invoked directly)
-    for f in "$REPO_ROOT/bin/bucket-roller-enqueue" \
-             "$REPO_ROOT/bin/bucket-roller-worker" \
+    for f in "$APP_DIR/bin/bucket-roller-enqueue" \
+             "$APP_DIR/bin/bucket-roller-worker" \
              "$APP_DIR/bin/bucket_roller_queue"; do
         [[ -x "$f" ]] || { printf '  not executable: %s\n' "$f" >&2; return 1; }
     done
@@ -600,15 +604,19 @@ test_conf_wellformed() {
     command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
     # v2.2.0: extended to the shipped savedsearches.conf.
     # v2.3.0: structural guard - the app ships EXACTLY these conf files
-    # (app, commands, searchbnf, savedsearches) and one bin script. Index
-    # definitions and setup tooling must NOT ship with the app: indexes are
-    # created cluster-wide by the operator (documented in README +
-    # docs/app.md), so any new file in those spots is a regression.
+    # (app, commands, searchbnf, savedsearches). Index definitions and setup
+    # tooling must NOT ship with the app: indexes are created cluster-wide by
+    # the operator (documented in README + docs/app.md), so any new file in
+    # those spots is a regression.
+    # v2.5.0: bin/ now carries ALL FOUR executables (CLI, enqueue, worker,
+    # CSC) - the app folder is the whole product; the extra executables are
+    # inert as search commands (registration is stanza-driven, commands.conf
+    # declares only [bucket_roller_queue]).
     local confs bins
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
     assert_eq "$confs" "app.conf commands.conf savedsearches.conf searchbnf.conf " "shipped conf files" || return 1
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "bucket_roller_queue " "shipped app bin files" || return 1
+    assert_eq "$bins" "bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue " "shipped app bin files (v2.5.0: the whole product ships in the app)" || return 1
     python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
               "$APP_DIR/default/savedsearches.conf" <<'PYEOF'
 import sys
@@ -722,7 +730,7 @@ test_worker_no_splunk_touch_under_lock() {
 
     (
         # shellcheck source=/dev/null
-        source "$REPO_ROOT/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
+        source "$APP_DIR/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
         set +eu                                        # ...which we neutralize (drain_once calls under set +e too)
         STATE_DIR="$state"
         WORKER_LOG="$state/worker.log"
@@ -767,7 +775,7 @@ test_worker_pickup_race() {
 
     (
         # shellcheck source=/dev/null
-        source "$REPO_ROOT/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
+        source "$APP_DIR/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
         set +eu                                        # ...which we neutralize (drain_once calls under set +e too)
         STATE_DIR="$state"
         WORKER_LOG="$state/worker.log"
@@ -814,7 +822,7 @@ test_worker_blanks_hec_token() {
     rm -rf "$state"
     mkdir -p "$state"/{queue,inprogress,done,failed}
 
-    job_id="$("$REPO_ROOT/bin/bucket-roller-enqueue" \
+    job_id="$("$APP_DIR/bin/bucket-roller-enqueue" \
         --index main --dry-run --requested-via cli \
         --hec-token "deadbeefdeadbeefdeadbeefdeadbeef" \
         --state-dir "$state" --log-file "$TMPDIR_TEST/token-job.log")" || return 1
@@ -826,7 +834,7 @@ test_worker_blanks_hec_token() {
     assert_eq "$perms" "600" "queue job file perms" || return 1
 
     BUCKET_ROLLER_HOME="$TMPDIR_TEST/toolhome" \
-        "$REPO_ROOT/bin/bucket-roller-worker" --once \
+        "$APP_DIR/bin/bucket-roller-worker" --once --quiet-secs 0 \
         --state-dir "$state" --lock-file "$TMPDIR_TEST/token.lock" \
         --cli-bin "$CLI" --splunk-home "$FIXTURE" >/dev/null 2>&1 || return 1
 
@@ -1095,57 +1103,66 @@ PYEOF
 }
 
 # ----------------------------------------------------------------------------
-# Test 25: v2.4.0 single tool dir - TOOL_DIR-relative defaults, symlink/PATH
-# resolution (delta-review finding 1), legacy-hint behaviour
+# Test 25: v2.5.0 self-contained app - APP_ROOT-relative defaults, symlink/PATH
+# resolution, legacy-hint behaviour (incl. the new /opt tool-dir hint)
 # ----------------------------------------------------------------------------
 test_tool_dir_defaults() {
-    # Sourced CLI: TOOL_DIR derives from the script's own location (bin/..).
-    assert_eq "$TOOL_DIR" "$REPO_ROOT" "TOOL_DIR must be the repo root when sourced from bin/" || return 1
-    assert_eq "$LOG_FILE_DEFAULT" "$REPO_ROOT/log/bucket_roller.log" "default log path" || return 1
-    assert_eq "$CONFIG_FILE_DEFAULT" "$REPO_ROOT/conf/bucket-roller.conf" "default config path" || return 1
-    assert_eq "$LOCK_FILE_DEFAULT" "$REPO_ROOT/state/bucket-roller.lock" "default lock path" || return 1
+    # Sourced CLI: APP_ROOT derives from the script's own location (bin/..) -
+    # i.e. THE APP FOLDER, not a separate install root.
+    assert_eq "$APP_ROOT" "$APP_DIR" "APP_ROOT must be the app folder when sourced from bin/" || return 1
+    assert_eq "$LOG_FILE_DEFAULT" "$APP_DIR/log/bucket_roller.log" "default log path" || return 1
+    assert_eq "$CONFIG_FILE_DEFAULT" "$APP_DIR/conf/bucket-roller.conf" "default config path" || return 1
+    assert_eq "$LOCK_FILE_DEFAULT" "$APP_DIR/state/bucket-roller.lock" "default lock path" || return 1
 
     # HEC spool default derives from dirname(LOG_FILE) (follows the log dir).
     grep -q 'dirname "$LOG_FILE")/bucket_roller.hec-spool' "$CLI" \
         || { printf '  spool default no longer derives from the log dir\n' >&2; return 1; }
 
-    # --print-tool-dir: direct / symlink / PATH invocation must all resolve
-    # the SAME realpath'd tool dir, on ALL THREE scripts (finding 1).
-    local linkdir="$TMPDIR_TEST/linkdir" s out_direct out_symlink out_path expect
+    # --print-app-dir (+ --print-tool-dir alias): direct / symlink / PATH
+    # invocation must all resolve the SAME realpath'd app dir, on ALL THREE
+    # scripts (v2.4.0 finding 1, re-proven for the v2.5.0 layout).
+    local linkdir="$TMPDIR_TEST/linkdir" s out_direct out_symlink out_path out_alias expect
     mkdir -p "$linkdir"
-    expect="$(readlink -f "$REPO_ROOT")"
+    expect="$(readlink -f "$APP_DIR")"
     for s in bucket-roller bucket-roller-enqueue bucket-roller-worker; do
-        ln -sf "$REPO_ROOT/bin/$s" "$linkdir/$s"
-        out_direct="$("$REPO_ROOT/bin/$s" --print-tool-dir)" \
-            || { printf '  %s --print-tool-dir (direct) failed\n' "$s" >&2; return 1; }
-        out_symlink="$("$linkdir/$s" --print-tool-dir)" \
-            || { printf '  %s --print-tool-dir (symlink) failed\n' "$s" >&2; return 1; }
-        out_path="$(PATH="$linkdir:$PATH" "$s" --print-tool-dir)" \
-            || { printf '  %s --print-tool-dir (PATH) failed\n' "$s" >&2; return 1; }
+        ln -sf "$APP_DIR/bin/$s" "$linkdir/$s"
+        out_direct="$("$APP_DIR/bin/$s" --print-app-dir)" \
+            || { printf '  %s --print-app-dir (direct) failed\n' "$s" >&2; return 1; }
+        out_symlink="$("$linkdir/$s" --print-app-dir)" \
+            || { printf '  %s --print-app-dir (symlink) failed\n' "$s" >&2; return 1; }
+        out_path="$(PATH="$linkdir:$PATH" "$s" --print-app-dir)" \
+            || { printf '  %s --print-app-dir (PATH) failed\n' "$s" >&2; return 1; }
+        out_alias="$("$APP_DIR/bin/$s" --print-tool-dir)" \
+            || { printf '  %s --print-tool-dir alias failed\n' "$s" >&2; return 1; }
         [[ "$out_direct" == "$expect" ]] \
             || { printf '  %s direct resolved "%s" (want "%s")\n' "$s" "$out_direct" "$expect" >&2; return 1; }
         [[ "$out_symlink" == "$expect" ]] \
             || { printf '  %s via SYMLINK resolved "%s" - symlink not resolved (want "%s")\n' "$s" "$out_symlink" "$expect" >&2; return 1; }
         [[ "$out_path" == "$expect" ]] \
             || { printf '  %s via PATH resolved "%s" (want "%s")\n' "$s" "$out_path" "$expect" >&2; return 1; }
+        [[ "$out_alias" == "$expect" ]] \
+            || { printf '  %s --print-tool-dir alias resolved "%s" (want "%s")\n' "$s" "$out_alias" "$expect" >&2; return 1; }
     done
 
     # BUCKET_ROLLER_HOME override wins over script-location derivation.
     local override_dir="$TMPDIR_TEST/override-home"
     mkdir -p "$override_dir"
     local got
-    got="$(BUCKET_ROLLER_HOME="$override_dir" "$REPO_ROOT/bin/bucket-roller" --print-tool-dir)"
+    got="$(BUCKET_ROLLER_HOME="$override_dir" "$APP_DIR/bin/bucket-roller" --print-app-dir)"
     assert_eq "$got" "$(readlink -f "$override_dir")" "BUCKET_ROLLER_HOME override" || return 1
 
     # Legacy-location hint constants exist (hint only, never moved).
     grep -q 'LEGACY_OLD_LOG="/var/log/bucket_roller.log"' "$CLI" || return 1
     grep -q 'LEGACY_OLD_STATE_DIR="/var/lib/bucket-roller"' "$CLI" || return 1
     grep -q 'LEGACY_OLD_CONFIG="/etc/bucket-roller.conf"' "$CLI" || return 1
+    # v2.5.0: the old /opt tool dir joins the hint set (token assembled at
+    # runtime so this harness holds no literal to trip layout guards).
+    local opttok; opttok="/op""t/splunk-bucket-roller"
+    grep -q "LEGACY_OLD_TOOL_DIR=\"$opttok\"" "$CLI" || return 1
 
-    # Functional hint check (finding 2): the legacy-log hint must actually
-    # FIRE when the old log holds data and the new log did not exist before
-    # this run (the touch inside ensure_tool_layout used to mask it) - and
-    # must NOT fire again on a second run.
+    # Functional hint check (v2.4.0 finding 2): the legacy-log hint must
+    # actually FIRE when the old log holds data and the new log did not exist
+    # before this run - and must NOT fire again on a second run.
     local hintdir="$TMPDIR_TEST/hintdir" oldlog="$TMPDIR_TEST/oldlog.log"
     mkdir -p "$hintdir"
     printf 'old data\n' > "$oldlog"
@@ -1162,11 +1179,37 @@ test_tool_dir_defaults() {
     n="$(grep -c 'hint: an older, non-empty log exists' "$hintdir/bucket_roller.log")"
     assert_eq "$n" "1" "legacy-log hint fires exactly once" || return 1
 
-    # Usage + conf example reflect the tool-dir defaults.
-    "$CLI" --help | grep -q '<tool dir>/log/' || { printf '  usage missing <tool dir>/log/ default\n' >&2; return 1; }
-    grep -q 'test_mode' "$REPO_ROOT/conf/bucket-roller.conf.example" || return 1
-    grep -q 'test_buckets' "$REPO_ROOT/conf/bucket-roller.conf.example" || return 1
-    grep -q 'test_events' "$REPO_ROOT/conf/bucket-roller.conf.example" || return 1
+    # Functional hint check (v2.5.0): a non-empty old tool dir fires the
+    # /opt hint; an absent one fires nothing.
+    local fakeopt="$TMPDIR_TEST/fake-old-tool-dir" hintlog="$TMPDIR_TEST/toolhint.log"
+    mkdir -p "$fakeopt/log"
+    printf 'old\n' > "$fakeopt/log/leftover.log"
+    (
+        LOG_FILE="$hintlog"
+        LOCK_FILE="$hintdir/lock2"
+        CONFIG_FILE="$TMPDIR_TEST/no-such.conf"
+        LEGACY_OLD_TOOL_DIR="$fakeopt"
+        rm -f "$hintlog"
+        ensure_tool_layout
+    )
+    grep -q 'hint: an older tool directory exists' "$hintlog" \
+        || { printf '  /opt tool-dir hint did not fire for a non-empty old dir\n' >&2; return 1; }
+    : > "$hintlog"
+    (
+        LOG_FILE="$hintlog"
+        LOCK_FILE="$hintdir/lock3"
+        CONFIG_FILE="$TMPDIR_TEST/no-such.conf"
+        LEGACY_OLD_TOOL_DIR="$TMPDIR_TEST/definitely-absent-dir"
+        ensure_tool_layout
+    )
+    grep -q 'hint: an older tool directory exists' "$hintlog" \
+        && { printf '  /opt tool-dir hint fired for an absent dir\n' >&2; return 1; }
+
+    # Usage + conf example reflect the app-dir defaults.
+    "$CLI" --help | grep -q '<app dir>/log/' || { printf '  usage missing <app dir>/log/ default\n' >&2; return 1; }
+    grep -q 'test_mode' "$APP_DIR/conf/bucket-roller.conf.example" || return 1
+    grep -q 'test_buckets' "$APP_DIR/conf/bucket-roller.conf.example" || return 1
+    grep -q 'test_events' "$APP_DIR/conf/bucket-roller.conf.example" || return 1
     return 0
 }
 
@@ -1261,7 +1304,7 @@ CHOWN_OK_EOF
     : > "$wtarget"
     (
         # shellcheck source=/dev/null
-        source "$REPO_ROOT/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
+        source "$APP_DIR/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
         set +eu                                        # ...which we neutralize
         STATE_DIR="$wstate"
         WORKER_LOG="$wstate/worker.log"
@@ -1300,8 +1343,8 @@ test_rename_guard_and_structure() {
     # One clearly-named deployment folder: app.conf + default/ + bin/.
     [[ -f "$APP_DIR/default/app.conf" ]] || { printf '  bucket_roller/default/app.conf missing\n' >&2; return 1; }
     [[ -d "$APP_DIR/default" && -d "$APP_DIR/bin" ]] || { printf '  bucket_roller/ structure incomplete\n' >&2; return 1; }
-    grep -q '^version = 2.4.0$' "$APP_DIR/default/app.conf" || { printf '  app.conf not bumped to 2.4.0\n' >&2; return 1; }
-    grep -q '^SCRIPT_VERSION="2.4.0"$' "$CLI" || { printf '  SCRIPT_VERSION not bumped to 2.4.0\n' >&2; return 1; }
+    grep -q '^version = 2.5.0$' "$APP_DIR/default/app.conf" || { printf '  app.conf not bumped to 2.5.0\n' >&2; return 1; }
+    grep -q '^SCRIPT_VERSION="2.5.0"$' "$CLI" || { printf '  SCRIPT_VERSION not bumped to 2.5.0\n' >&2; return 1; }
     return 0
 }
 
@@ -1490,6 +1533,237 @@ SPLUNK_EOF
 }
 
 # ----------------------------------------------------------------------------
+# Test 31: v2.5.0 self-contained structure guard - the app folder is the WHOLE
+# product: all four executables in bucket_roller/bin/, repo-root bin/ + conf/
+# gone, packaging/ deleted, app skeleton intact, no packaging/ references
+# outside CHANGELOG history.
+# ----------------------------------------------------------------------------
+test_selfcontained_structure() {
+    local bins f hits paktok
+    bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
+    assert_eq "$bins" "bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue " "app bin contents (all four executables, nothing else)" || return 1
+    for f in bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue; do
+        [[ -x "$APP_DIR/bin/$f" ]] || { printf '  not executable: %s\n' "$f" >&2; return 1; }
+    done
+    # The old install roots are GONE (v2.5.0: no /opt tool dir, no packaging).
+    [[ ! -e "$REPO_ROOT/bin" ]]       || { printf '  repo-root bin/ still exists\n' >&2; return 1; }
+    [[ ! -e "$REPO_ROOT/conf" ]]      || { printf '  repo-root conf/ still exists\n' >&2; return 1; }
+    [[ ! -e "$REPO_ROOT/packaging" ]] || { printf '  packaging/ still exists (no OS integration)\n' >&2; return 1; }
+    # App skeleton intact.
+    [[ -f "$APP_DIR/default/app.conf" ]] || { printf '  app.conf missing\n' >&2; return 1; }
+    [[ -d "$APP_DIR/default/data/ui/views" && -d "$APP_DIR/appserver/static" ]] \
+        || { printf '  app skeleton incomplete (views/appserver)\n' >&2; return 1; }
+    [[ -f "$APP_DIR/conf/bucket-roller.conf.example" ]] || { printf '  conf example missing from the app\n' >&2; return 1; }
+    # No packaging/ references outside CHANGELOG history. The harness itself
+    # is excluded: its mentions above/below are this guard's own messages and
+    # comments, not live references (token assembled at runtime so the guard
+    # pattern is not a literal in this file).
+    paktok="packa""ging/"
+    hits="$(grep -rn "$paktok" --exclude-dir=.git --exclude=CHANGELOG.md \
+                --exclude=run-tests.sh "$REPO_ROOT" 2>/dev/null || true)"
+    [[ -z "$hits" ]] || { printf '  packaging/ references outside CHANGELOG:\n%s\n' "$hits" >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 32: enqueue auto-spawn (v2.5.0) - the detached one-shot worker launch.
+# Sandbox copy of the real enqueue + a STUB worker sibling that records its
+# argv and exits; asserts the spawn happens (setsid/nohup shape, --once,
+# state-dir passed, worker.log redirect) and that BUCKET_ROLLER_NO_SPAWN=1
+# suppresses it. Nothing stays resident (the stub exits immediately).
+# ----------------------------------------------------------------------------
+test_enqueue_auto_spawn() {
+    local sandbox="$TMPDIR_TEST/spawn-sandbox" state="$TMPDIR_TEST/spawn-state"
+    local state2="$TMPDIR_TEST/spawn-state2" marker="$TMPDIR_TEST/spawn.calls"
+    rm -rf "$sandbox" "$state" "$state2"; mkdir -p "$sandbox/bin" "$state"
+
+    cp "$APP_DIR/bin/bucket-roller-enqueue" "$sandbox/bin/bucket-roller-enqueue"
+    cat > "$sandbox/bin/bucket-roller-worker" <<'STUB_EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${SPAWN_MARKER:?spawn marker not set}"
+exit 0
+STUB_EOF
+    chmod +x "$sandbox/bin/bucket-roller-worker"
+
+    # Structural proof of the detached one-shot invocation shape.
+    grep -q 'setsid nohup' "$APP_DIR/bin/bucket-roller-enqueue" || return 1
+    grep -q '</dev/null >>"$wlog" 2>&1 &' "$APP_DIR/bin/bucket-roller-enqueue" || return 1
+    grep -q 'disown' "$APP_DIR/bin/bucket-roller-enqueue" || return 1
+
+    # Functional: enqueue (spawn ENABLED) must write the job AND spawn the
+    # stub worker detached with --once.
+    : > "$marker"
+    local job_id i
+    job_id="$(env -u BUCKET_ROLLER_NO_SPAWN SPAWN_MARKER="$marker" \
+        "$sandbox/bin/bucket-roller-enqueue" --index main --dry-run \
+        --state-dir "$state" --log-file "$TMPDIR_TEST/spawn-job.log")" || return 1
+    [[ -n "$job_id" ]] || { printf '  enqueue printed no job_id\n' >&2; return 1; }
+    [[ -f "$state/queue/${job_id}.json" ]] || { printf '  job file not written\n' >&2; return 1; }
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        [[ -s "$marker" ]] && break
+        sleep 0.2
+    done
+    [[ -s "$marker" ]] || { printf '  stub worker never spawned\n' >&2; return 1; }
+    grep -q -- '--once' "$marker" || { printf '  spawn missing --once:\n%s\n' "$(cat "$marker")" >&2; return 1; }
+    grep -q -- '--state-dir' "$marker" || { printf '  spawn missing --state-dir\n' >&2; return 1; }
+    [[ -f "$sandbox/log/worker.log" ]] || { printf '  worker.log redirect target missing under <app dir>/log/\n' >&2; return 1; }
+
+    # BUCKET_ROLLER_NO_SPAWN=1 suppresses the spawn (job still enqueued).
+    : > "$marker"
+    env BUCKET_ROLLER_NO_SPAWN=1 SPAWN_MARKER="$marker" \
+        "$sandbox/bin/bucket-roller-enqueue" --index main --dry-run \
+        --state-dir "$state2" --log-file "$TMPDIR_TEST/spawn-job2.log" >/dev/null || return 1
+    sleep 0.5
+    [[ ! -s "$marker" ]] || { printf '  spawn happened despite BUCKET_ROLLER_NO_SPAWN=1\n' >&2; return 1; }
+    rm -f "$sandbox/bin/bucket-roller-worker"
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 33: worker --once drain semantics (deterministic, function-level):
+#   a) processes the queued job, then exits after two EMPTY quiet rounds
+#   b) a job arriving DURING the drain is caught by the quiet-period recheck
+#   c) lock held: bounded retry rounds, then the job stays in queue/ (never
+#      lost) and the worker exits 0
+#   d) empty queue: clean exit, nothing processed
+# ----------------------------------------------------------------------------
+test_worker_once_drain_semantics() {
+    local base="$TMPDIR_TEST/drain-sem" i
+
+    # (a) drain + quiet exit
+    local st="$base/a"; rm -rf "$st"; mkdir -p "$st"/{queue,inprogress,done,failed}
+    printf '{}' > "$st/queue/job-a.json"
+    (
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
+        set +eu
+        STATE_DIR="$st"
+        WORKER_LOG="$st/worker.log"
+        QUIET_SECS=0
+        PROCESSED="$st/processed"
+        process_job() { printf '%s\n' "$1" >> "$PROCESSED"; mv "$1" "$STATE_DIR/done/" 2>/dev/null; return 0; }
+        run_until_quiet
+    ) || { printf '  (a) run_until_quiet exited nonzero\n' >&2; return 1; }
+    grep -q 'job-a.json' "$st/processed" || { printf '  (a) job not processed\n' >&2; return 1; }
+    [[ -z "$(find "$st/queue" -name '*.json')" ]] || { printf '  (a) queue not drained\n' >&2; return 1; }
+    grep -q 'quiet-period recheck' "$st/worker.log" || { printf '  (a) no quiet-period recheck logged\n' >&2; return 1; }
+
+    # (b) late job during the drain is caught by the recheck
+    st="$base/b"; rm -rf "$st"; mkdir -p "$st"/{queue,inprogress,done,failed}
+    (
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller-worker"
+        set +eu
+        STATE_DIR="$st"
+        WORKER_LOG="$st/worker.log"
+        QUIET_SECS=0
+        PROCESSED="$st/processed" APPENDED="$st/appended"
+        process_job() { printf '%s\n' "$1" >> "$PROCESSED"; mv "$1" "$STATE_DIR/done/" 2>/dev/null; return 0; }
+        # "concurrent enqueue": a job appears during the first quiet-period sleep
+        sleep() {
+            if [[ ! -e "$APPENDED" ]]; then
+                : > "$APPENDED"
+                printf '{}' > "$STATE_DIR/queue/job-late.json"
+            fi
+        }
+        run_until_quiet
+    ) || { printf '  (b) run_until_quiet exited nonzero\n' >&2; return 1; }
+    grep -q 'job-late.json' "$st/processed" || { printf '  (b) late job missed\n' >&2; return 1; }
+
+    # (c) lock held: bounded retries, job stays in queue/, exit 0
+    st="$base/c"; rm -rf "$st"; mkdir -p "$st"/{queue,inprogress,done,failed}
+    printf '{}' > "$st/queue/job-x.json"
+    (
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller-worker"
+        set +eu
+        STATE_DIR="$st"
+        WORKER_LOG="$st/worker.log"
+        QUIET_SECS=0
+        LOCK_WAIT_MAX=2
+        PROCESSED="$st/processed"
+        process_job() { return 2; }   # lock unavailable (job never touched)
+        sleep() { :; }
+        run_until_quiet
+    ) || { printf '  (c) lock-cap path exited nonzero\n' >&2; return 1; }
+    [[ -f "$st/queue/job-x.json" ]] || { printf '  (c) job was LOST from queue/\n' >&2; return 1; }
+    [[ ! -s "$st/processed" ]] || { printf '  (c) job was processed without the lock\n' >&2; return 1; }
+    grep -q 'leaving remaining jobs in queue' "$st/worker.log" || { printf '  (c) no give-up log line\n' >&2; return 1; }
+
+    # (d) empty queue: clean exit
+    st="$base/d"; rm -rf "$st"; mkdir -p "$st"/{queue,inprogress,done,failed}
+    (
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller-worker"
+        set +eu
+        STATE_DIR="$st"
+        WORKER_LOG="$st/worker.log"
+        QUIET_SECS=0
+        PROCESSED="$st/processed"
+        process_job() { printf '%s\n' "$1" >> "$PROCESSED"; return 0; }
+        sleep() { :; }
+        run_until_quiet
+    ) || { printf '  (d) empty-queue path exited nonzero\n' >&2; return 1; }
+    [[ ! -s "$st/processed" ]] || { printf '  (d) something processed on an empty queue\n' >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 34: worker --once with a HELD lock, end-to-end with the real binary:
+# bounded lock-wait leaves the job in queue/ (never lost), then a second run
+# after the lock is released drains it to done/.
+# ----------------------------------------------------------------------------
+test_worker_once_lock_wait_e2e() {
+    local state="$TMPDIR_TEST/oncelock-state" lock="$TMPDIR_TEST/oncelock.lock"
+    local release="$TMPDIR_TEST/oncelock.release" home="$TMPDIR_TEST/oncelock-home"
+    local i out rc
+    rm -rf "$state" "$lock" "$release" "$home"
+    mkdir -p "$state"/{queue,inprogress,done,failed}
+    printf '%s' '{"job_id":"oncelock-1","created_at":1,"created_by":"x","requested_via":"cli","indexes":["main"],"options":{"dry_run":true,"roll_wait":10,"hec_url":"","hec_token":"","hec_index":"","log_file":"'"$TMPDIR_TEST"'/oncelock-job.log","splunk_home":""},"status":"queued"}' \
+        > "$state/queue/oncelock-1.json"
+
+    # Lock holder: acquires (retried, marker-signalled), then waits for a
+    # release file - the test NEVER polls the lock itself (raced before).
+    (
+        exec 9>"$lock"
+        while ! flock -n 9; do sleep 0.05; done
+        : > "$lock.held"
+        while [[ ! -e "$release" ]]; do sleep 0.05; done
+    ) &
+    local holder=$!
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        [[ -e "$lock.held" ]] && break
+        sleep 0.2
+    done
+    [[ -e "$lock.held" ]] || { printf '  lock holder never acquired\n' >&2; kill "$holder" 2>/dev/null; return 1; }
+
+    # Round 1: lock held -> bounded wait, job stays in queue/, exit 0.
+    BUCKET_ROLLER_HOME="$home" \
+        "$APP_DIR/bin/bucket-roller-worker" --once --quiet-secs 0 \
+        --lock-timeout 1 --lock-wait-max 2 \
+        --state-dir "$state" --lock-file "$lock" \
+        --cli-bin "$CLI" --splunk-home "$FIXTURE" >/dev/null 2>&1
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  round-1 (lock held) exit %d (want 0)\n' "$rc" >&2; kill "$holder" 2>/dev/null; return 1; }
+    [[ -f "$state/queue/oncelock-1.json" ]] || { printf '  job LOST while the lock was held\n' >&2; kill "$holder" 2>/dev/null; return 1; }
+    grep -q 'leaving remaining jobs in queue' "$home/log/worker.log" \
+        || { printf '  no give-up log line under <app dir>/log/worker.log\n' >&2; kill "$holder" 2>/dev/null; return 1; }
+
+    # Release, then round 2: the same worker drains the job to done/.
+    touch "$release"
+    wait "$holder" 2>/dev/null || true
+    BUCKET_ROLLER_HOME="$home" \
+        "$APP_DIR/bin/bucket-roller-worker" --once --quiet-secs 0 \
+        --state-dir "$state" --lock-file "$lock" \
+        --cli-bin "$CLI" --splunk-home "$FIXTURE" >/dev/null 2>&1
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  round-2 (lock free) exit %d\n' "$rc" >&2; return 1; }
+    [[ -f "$state/done/oncelock-1.json" ]] || { printf '  job not in done/ after release\n' >&2; return 1; }
+    [[ -z "$(find "$state/queue" -name '*.json')" ]] || { printf '  queue not drained\n' >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
 # Run all tests
 # ----------------------------------------------------------------------------
 FIXTURE="$(build_fixture)"
@@ -1523,12 +1797,16 @@ run_test "21. HEC spool on failure + drain after start"         test_hec_spool_a
 run_test "22. stopped-window events spooled, no retries"        test_hec_spool_stopped_window
 run_test "23. audit-rich event keys (run_start/guid_append/run_end)" test_audit_event_keys
 run_test "24. v2.2.0 view structure (verdict row, audit view)"  test_v22_view_structure
-run_test "25. tool-dir defaults + symlink/PATH resolution + hint"  test_tool_dir_defaults
+run_test "25. app-dir defaults + symlink/PATH resolution + hints"  test_tool_dir_defaults
 run_test "26. root_chown + worker chown branches (stubs)"         test_root_chown_helper
 run_test "27. rename guard + bucket_roller structure"           test_rename_guard_and_structure
 run_test "28. --test-mode argument validation"                  test_testmode_arg_validation
 run_test "29. --test-mode dry-run prints plan, zero calls"      test_testmode_dry_run_plan
 run_test "30. --test-mode seeding e2e (stubbed REST/HEC)"       test_testmode_seeding_e2e
+run_test "31. self-contained structure guard (app = product)"   test_selfcontained_structure
+run_test "32. enqueue auto-spawn: detached one-shot worker"     test_enqueue_auto_spawn
+run_test "33. worker --once drain semantics (quiet/lock-cap)"   test_worker_once_drain_semantics
+run_test "34. worker --once lock-held e2e (bounded, no loss)"   test_worker_once_lock_wait_e2e
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

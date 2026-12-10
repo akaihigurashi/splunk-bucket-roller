@@ -1,5 +1,54 @@
 # Changelog
 
+## v2.5.0
+
+### Self-contained app — the app folder IS the product
+
+- **Deployment is ONE copy**: `sudo cp -r bucket_roller "$SPLUNK_HOME/etc/apps/"`
+  and nothing else. The `/opt/splunk-bucket-roller` tool dir is **removed**;
+  all three scripts derive `APP_ROOT` from their own location
+  (`bucket_roller/bin/..`, `readlink -f` resolved; override
+  `BUCKET_ROLLER_HOME`) and write runtime files under the app folder:
+  `conf/` (`bucket-roller.conf` — created by the operator, mode 600 when it
+  holds a HEC token; ships `conf/bucket-roller.conf.example`), `log/`
+  (`bucket_roller.log`, `worker.log`, `bucket_roller.hec-spool/`), `state/`
+  (`queue/ inprogress/ done/ failed/`, lock file, `<job_id>.state.json`) —
+  created on first run. The repo-root `bin/` and `conf/` are gone (the
+  scripts and example config moved into the app), and **`packaging/` is
+  deleted**: no systemd unit, no cron, no apt-style install — zero OS
+  integration.
+- **Worker auto-spawn replaces systemd/cron**: `bucket-roller-enqueue`
+  (called by the CSC after writing the job file — manual enqueues included)
+  launches the worker DETACHED and ONE-SHOT: `setsid` + `nohup`, stdio →
+  `<app dir>/log/worker.log`, then the worker drains the queue and exits —
+  nothing stays resident. New worker flags: `--quiet-secs N` (quiet-period
+  recheck between empty rounds; two empty rounds ⇒ exit) and
+  `--lock-wait-max N` (bounded lock-held retry rounds — a job enqueued
+  during a long migration is drained by the spawned worker instead of being
+  orphaned; if the cap is reached the jobs stay in `queue/`, never lost).
+  `--daemon` remains for operators who *want* a resident drainer, but
+  nothing installs it. Env: `BUCKET_ROLLER_QUIET_SECS`,
+  `BUCKET_ROLLER_LOCK_WAIT_MAX`; disable the auto-spawn with
+  `BUCKET_ROLLER_NO_SPAWN=1`.
+- **Flag rename**: `--print-tool-dir` → `--print-app-dir` (the old name is
+  kept as an alias on all three scripts).
+- **Legacy `/opt` hint**: the first run now also hints (once) if a non-empty
+  `/opt/splunk-bucket-roller` still exists — nothing is moved or deleted.
+- **Upgrade note (from v2.4.x)**: copy the new app folder over the old one;
+  move your `conf/bucket-roller.conf` into
+  `$SPLUNK_HOME/etc/apps/bucket_roller/conf/`; stop/remove any old worker
+  unit/cron; optionally delete `/opt/splunk-bucket-roller` (the run hints,
+  never deletes). **Self-contained caveat**: runtime files
+  (`conf/ log/ state/`) live INSIDE `$SPLUNK_HOME/etc/apps/bucket_roller/` —
+  replacing/reinstalling the app folder wipes them, and bundle / SHC
+  deployment may propagate or clobber them. Treat the app folder as
+  immutable-after-deploy or back up `conf/` + `state/` first.
+- **bin/ safety**: the extra executables in the app's `bin/` (CLI, enqueue,
+  worker) are inert as search commands — registration is stanza-driven; this
+  app declares exactly ONE command (`[bucket_roller_queue]`). Verified
+  against the commands.conf spec:
+  <https://docs.splunk.com/Documentation/Splunk/latest/Admin/Commandsconf>.
+
 ## v2.4.0
 
 ### Single self-contained tool dir

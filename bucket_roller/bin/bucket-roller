@@ -18,25 +18,25 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="2.4.0"
+SCRIPT_VERSION="2.5.0"
 
-# TOOL_DIR (v2.4.0): ONE self-contained tool folder. Everything the tool
-# writes lives under it - layout:
-#   bin/    the scripts (this file, enqueue, worker)
+# APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT. Everything the tool
+# writes lives under the app folder - layout:
+#   bin/    the scripts (this file, enqueue, worker, the CSC)
 #   conf/   bucket-roller.conf (config default read path)
-#   log/    bucket_roller.log + bucket_roller.hec-spool/
+#   log/    bucket_roller.log, worker.log + bucket_roller.hec-spool/
 #   state/  queue/, inprogress/, done/, failed/, lock file, <job_id>.state.json
-# Derived from this script's own location (scripts live in <TOOL_DIR>/bin/,
+# Deployment is ONE copy: the app folder to $SPLUNK_HOME/etc/apps/. APP_ROOT
+# derives from this script's own location (scripts live in <APP_ROOT>/bin/,
 # symlinks and PATH invocations resolved via readlink -f); override with
-# BUCKET_ROLLER_HOME. Documented default install root:
-# /opt/splunk-bucket-roller. The worker and enqueue resolve TOOL_DIR
-# identically (same snippet).
+# BUCKET_ROLLER_HOME. The worker and enqueue resolve APP_ROOT identically
+# (same snippet).
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
-TOOL_DIR="${BUCKET_ROLLER_HOME:-}"
-if [[ -n "$TOOL_DIR" ]]; then
-    TOOL_DIR="$(cd "$TOOL_DIR" 2>/dev/null && pwd -P)" || TOOL_DIR="$BUCKET_ROLLER_HOME"
+APP_ROOT="${BUCKET_ROLLER_HOME:-}"
+if [[ -n "$APP_ROOT" ]]; then
+    APP_ROOT="$(cd "$APP_ROOT" 2>/dev/null && pwd -P)" || APP_ROOT="$BUCKET_ROLLER_HOME"
 else
-    TOOL_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || TOOL_DIR="/opt/splunk-bucket-roller"
+    APP_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || APP_ROOT="$(dirname "$SCRIPT_PATH")/.."
 fi
 
 # UUID shape used by Splunk for clustered bucket names.
@@ -53,16 +53,17 @@ ALWAYS_EXCLUDE_DEFAULT=(_internaldb audit _metrics _introspection _configtracker
 SPLUNK_HOME_DEFAULT="/opt/splunk"
 SPLUNK_USER_DEFAULT="splunk"
 SPLUNK_GROUP_DEFAULT="splunk"
-# v2.4.0: all tool-written files live under TOOL_DIR (see above). The HEC
+# v2.4.0: all tool-written files live under APP_ROOT (see above). The HEC
 # spool default derives from dirname(LOG_FILE) and follows automatically.
 # --log-file / BUCKET_ROLLER_LOG_FILE / cfg log_file overrides work exactly
 # as before. Legacy locations are HINTED on first run, never moved.
-LOG_FILE_DEFAULT="$TOOL_DIR/log/bucket_roller.log"
-CONFIG_FILE_DEFAULT="$TOOL_DIR/conf/bucket-roller.conf"
-LOCK_FILE_DEFAULT="$TOOL_DIR/state/bucket-roller.lock"
+LOG_FILE_DEFAULT="$APP_ROOT/log/bucket_roller.log"
+CONFIG_FILE_DEFAULT="$APP_ROOT/conf/bucket-roller.conf"
+LOCK_FILE_DEFAULT="$APP_ROOT/state/bucket-roller.lock"
 LEGACY_OLD_LOG="/var/log/bucket_roller.log"          # pre-v2.4.0 log default; hint only
 LEGACY_OLD_STATE_DIR="/var/lib/bucket-roller"        # pre-v2.4.0 state root; hint only
 LEGACY_OLD_CONFIG="/etc/bucket-roller.conf"          # pre-v2.4.0 config path; hint only
+LEGACY_OLD_TOOL_DIR="/opt/splunk-bucket-roller"      # pre-v2.5.0 tool dir; hint only
 
 # Resolved at runtime by resolve_options():
 SPLUNK_HOME="$SPLUNK_HOME_DEFAULT"
@@ -771,7 +772,7 @@ root_chown() {
     fi
 }
 
-# ensure_tool_layout - v2.4.0: make sure the TOOL_DIR log/ and state/ dirs
+# ensure_tool_layout - v2.4.0: make sure the APP_ROOT log/ and state/ dirs
 # exist and the log file is present (root runs: splunk-owned), then print a
 # ONE-LINE hint for each legacy pre-v2.4.0 location that still holds data
 # (old log, old state dir, old /etc config) - never moved, never deleted;
@@ -798,6 +799,9 @@ ensure_tool_layout() {
     fi
     if [[ "$CONFIG_FILE" == "$CONFIG_FILE_DEFAULT" && -f "$LEGACY_OLD_CONFIG" ]]; then
         log INFO log_file "hint: a config file exists at ${LEGACY_OLD_CONFIG} (pre-v2.4.0 default) - it was NOT moved; config is now read from ${CONFIG_FILE} (move it there, or pass --config)"
+    fi
+    if [[ -n "$(find "$LEGACY_OLD_TOOL_DIR" -maxdepth 0 -type d ! -empty 2>/dev/null)" ]]; then
+        log INFO log_file "hint: an older tool directory exists at ${LEGACY_OLD_TOOL_DIR} (pre-v2.5.0) - it was NOT moved or deleted; since v2.5.0 the app folder ${APP_ROOT} is the whole product (move your conf/bucket-roller.conf into ${APP_ROOT}/conf/ if you used one, then remove the old dir yourself)"
     fi
     return 0
 }
@@ -876,7 +880,7 @@ start_splunk() {
 # Locking (fail fast if another run holds the lock)
 # ----------------------------------------------------------------------------
 acquire_lock() {
-    # v2.4.0: ONE lock location - <tool dir>/state/bucket-roller.lock (the old
+    # v2.4.0: ONE lock location - <app dir>/state/bucket-roller.lock (the old
     # /run/lock + /var/lock fallback pair is gone; state/ is the tool's own,
     # install-created directory).
     local lock_dir
@@ -1231,12 +1235,12 @@ Options:
       --splunk-home PATH   Splunk installation path (default: /opt/splunk).
       --splunk-user USER   OS user owning Splunk (default: splunk).
       --splunk-group GRP   OS group owning Splunk (default: splunk).
-      --log-file PATH      Log file path (default: <tool dir>/log/
-                           bucket_roller.log; the tool dir is this script's
-                           install root, env BUCKET_ROLLER_HOME).
-      --lock-file PATH     Lock file path (default: <tool dir>/state/
+      --log-file PATH      Log file path (default: <app dir>/log/
+                           bucket_roller.log; the app dir is the app folder
+                           this script ships in, env BUCKET_ROLLER_HOME).
+      --lock-file PATH     Lock file path (default: <app dir>/state/
                            bucket-roller.lock).
-      --config FILE        Config file (default: <tool dir>/conf/
+      --config FILE        Config file (default: <app dir>/conf/
                            bucket-roller.conf, optional).
                            Safe key=value parsing; never eval'd.
       --hec-url URL        Splunk HEC endpoint (enables JSON event logging).
@@ -1270,15 +1274,17 @@ Options:
       --test-events M      Synthetic events per cycle in test mode
                             (default: 200; sourcetype bucket_roller:testdata).
       -m, --multi              Multi-select mode in the interactive index loop.
-      --print-tool-dir    Print the resolved tool dir (TOOL_DIR) and exit.
+      --print-app-dir     Print the resolved app dir (APP_ROOT) and exit.
+                           (--print-tool-dir is kept as an alias.)
       --no-color           Disable colored console output (also honors \$NO_COLOR).
   -h, --help               Show this help.
   -V, --version            Show version.
 
 Precedence: flag > env var (BUCKET_ROLLER_*) > config file > default.
-Tool dir (v2.4.0): ALL tool-written files live under ONE self-contained
-folder derived from this script's location (bin/ conf/ log/ state/); override
-with BUCKET_ROLLER_HOME. Documented default install: /opt/splunk-bucket-roller.
+App dir (v2.5.0): the app folder IS the product - ALL tool-written files
+live under it (conf/ log/ state/), derived from this script's location
+(bin/..); override with BUCKET_ROLLER_HOME. Deploy = copy the app folder to
+$SPLUNK_HOME/etc/apps/.
 Env vars: BUCKET_ROLLER_HOME, BUCKET_ROLLER_SPLUNK_HOME, _SPLUNK_USER, _SPLUNK_GROUP, _LOG_FILE,
   _LOCK_FILE, _DRY_RUN, _YES, _MULTI, _INDEX (comma/space separated),
   _EXCLUDE (comma/space separated), _ROLL_WAIT, _HEC_URL, _HEC_TOKEN,
@@ -1352,7 +1358,7 @@ parse_args() {
             --splunk-service)  [[ $# -ge 2 ]] || { echo "ERROR: --splunk-service requires a value" >&2; exit 2; }; FLAG_SPLUNK_SERVICE="$2"; shift ;;
             --splunk-service=*) FLAG_SPLUNK_SERVICE="${1#*=}" ;;
             -m|--multi)        FLAG_MULTI=1 ;;
-            --print-tool-dir)  printf '%s\n' "$TOOL_DIR"; exit 0 ;;
+            --print-app-dir|--print-tool-dir) printf '%s\n' "$APP_ROOT"; exit 0 ;;
             --no-color)        NO_COLOR=1; apply_color_mode ;;
             -h|--help)         usage; exit 0 ;;
             -V|--version)      printf '%s %s - Splunk bucket migration utility\n%s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" "© 2026 Calaguard · Apache-2.0 · Informationssicherheit aus Graubünden."; exit 0 ;;

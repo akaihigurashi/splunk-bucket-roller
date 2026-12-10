@@ -7,15 +7,33 @@
 # bin/bucket-roller-enqueue and this worker are all unprivileged; root is only
 # ever used via the CLI's optional --as-root edge-case path.
 #
-# It is installed once by the operator (systemd unit with User=splunk, or the
-# splunk user's crontab - see packaging/) and runs OUTSIDE splunkd, so it
-# SURVIVES the `splunk stop` phase of a migration (it is not part of the
-# Splunk service).
+# v2.5.0: NO OS INTEGRATION - this worker is AUTO-SPAWNED by
+# bin/bucket-roller-enqueue (called by the app's bucket_roller_queue search
+# command after it writes the job file; manual enqueues work too). The spawn
+# is detached (setsid + nohup, output to <app dir>/log/worker.log) and
+# ONE-SHOT: it drains the queue, then exits - nothing stays resident. No
+# systemd unit, no cron, no apt-style install: deployment is copying the app
+# folder to $SPLUNK_HOME/etc/apps/.
+#
+# SURVIVAL across `splunk stop`: setsid puts the worker in its OWN session /
+# process group, so anything signalled at splunkd's group misses it, and
+# `splunk stop` only shuts down splunkd (Splunk admin manual: "Stop Splunk
+# Enterprise ... run splunk stop"). CAVEAT (labelled inference + live-
+# validation item, see docs/app.md): under systemd boot-start, Splunkd.service
+# uses KillMode=mixed - once the main process exits, systemd SIGKILLs ALL
+# remaining processes in the unit's CGROUP, and a CSC-spawned worker INHERITS
+# splunkd's cgroup (setsid does not move cgroups). If migration + drain
+# outlive TimeoutStopSec (unit default ~360s), the worker CAN die with
+# splunkd. Recovery: the CLI's EXIT trap restarts Splunk, the job file
+# persists in inprogress/ and the state JSON records progress - re-drain
+# manually: $SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller-worker --once
 #
 # Modes:
-#   --daemon [--interval SECS]   loop forever (default interval 5s)
-#   --once                       drain all currently-pending jobs, then exit
-#                                (for cron / systemd Type=oneshot)
+#   --once (default)  drain the queue until quiet, then exit (the
+#                     auto-spawn mode; lock-held retries are bounded - see
+#                     run_until_quiet)
+#   --daemon [--interval SECS]  legacy loop-forever mode (run it yourself if
+#                     you want a resident drainer; nothing installs it)
 #
 # Per job:
 #   1. Re-validate the job file (index allowlist etc.) - NEVER trust the queue
@@ -31,8 +49,8 @@
 #      verifies Splunk is up and starts it if not (belt and braces).
 #
 # Options:
-#   --state-dir DIR     state/queue root (default <tool dir>/state; env
-#                       BUCKET_ROLLER_STATE_DIR; tool dir = BUCKET_ROLLER_HOME)
+#   --state-dir DIR     state/queue root (default <app dir>/state; env
+#                       BUCKET_ROLLER_STATE_DIR; app dir = BUCKET_ROLLER_HOME)
 #   --lock-file PATH    lock file (same default logic as the CLI)
 #   --cli-bin PATH      bucket-roller CLI (default: sibling of this script)
 #   --splunk-home PATH  passed through to the CLI (default /opt/splunk; a job's
@@ -41,32 +59,37 @@
 #   --lock-timeout SECS max wait for the lock per job (default 60)
 #   --hec-url URL / --hec-token TOKEN / --hec-index NAME
 #                       worker-side HEC fallback (job options win if set)
-#   --once | --daemon   mode (default --once)
-#   --print-tool-dir    print the resolved tool dir (TOOL_DIR) and exit
+#   --once | --daemon   mode (default --once; auto-spawn mode)
+#   --quiet-secs N     --once: quiet-period recheck interval (default 5s)
+#   --lock-wait-max N  --once: bounded lock-held retry rounds (default 12;
+#                      each round waits up to --lock-timeout on the flock)
+#   --print-app-dir     print the resolved app dir (APP_ROOT) and exit
+#                       (--print-tool-dir kept as an alias)
 #   -h, --help
 #
-# Env: BUCKET_ROLLER_HOME (tool dir), BUCKET_ROLLER_STATE_DIR,
+# Env: BUCKET_ROLLER_HOME (app dir), BUCKET_ROLLER_STATE_DIR,
 #      BUCKET_ROLLER_CLI_BIN, BUCKET_ROLLER_SPLUNK_HOME,
 #      BUCKET_ROLLER_LOCK_FILE, BUCKET_ROLLER_HEC_URL, BUCKET_ROLLER_HEC_TOKEN,
-#      BUCKET_ROLLER_HEC_INDEX, BUCKET_ROLLER_SPLUNK_USER, BUCKET_ROLLER_SPLUNK_GROUP.
+#      BUCKET_ROLLER_HEC_INDEX, BUCKET_ROLLER_SPLUNK_USER, BUCKET_ROLLER_SPLUNK_GROUP,
+#      BUCKET_ROLLER_QUIET_SECS, BUCKET_ROLLER_LOCK_WAIT_MAX.
 # Running as root (euid 0): the state artifacts this worker creates or moves
 # are chowned to splunk:splunk (best effort). Non-root: never chowns anything.
 
 set -Eeuo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
-# TOOL_DIR (v2.4.0): ONE self-contained tool folder (bin/ conf/ log/ state/),
+# APP_ROOT (v2.4.0): ONE self-contained tool folder (bin/ conf/ log/ state/),
 # derived from this script's location; override with BUCKET_ROLLER_HOME.
 # Resolved identically by the CLI and enqueue (same snippet).
-TOOL_DIR="${BUCKET_ROLLER_HOME:-}"
-if [[ -n "$TOOL_DIR" ]]; then
-    TOOL_DIR="$(cd "$TOOL_DIR" 2>/dev/null && pwd -P)" || TOOL_DIR="$BUCKET_ROLLER_HOME"
+APP_ROOT="${BUCKET_ROLLER_HOME:-}"
+if [[ -n "$APP_ROOT" ]]; then
+    APP_ROOT="$(cd "$APP_ROOT" 2>/dev/null && pwd -P)" || APP_ROOT="$BUCKET_ROLLER_HOME"
 else
-    TOOL_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || TOOL_DIR="/opt/splunk-bucket-roller"
+    APP_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || APP_ROOT="$(dirname "$SCRIPT_PATH")/.."
 fi
 
-STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$TOOL_DIR/state}"
-LOCK_FILE="${BUCKET_ROLLER_LOCK_FILE:-$TOOL_DIR/state/bucket-roller.lock}"
+STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$APP_ROOT/state}"
+LOCK_FILE="${BUCKET_ROLLER_LOCK_FILE:-$APP_ROOT/state/bucket-roller.lock}"
 CLI_BIN="${BUCKET_ROLLER_CLI_BIN:-$(dirname "$SCRIPT_PATH")/bucket-roller}"
 SPLUNK_HOME="${BUCKET_ROLLER_SPLUNK_HOME:-/opt/splunk}"
 SPLUNK_USER="splunk"
@@ -94,7 +117,7 @@ splunk_home_has_dotdot() {
     return 1
 }
 
-WORKER_LOG="$TOOL_DIR/log/worker.log"   # log/ is tool-dir-local (v2.4.0)
+WORKER_LOG="$APP_ROOT/log/worker.log"   # log/ is tool-dir-local (v2.4.0)
 LOCK_HELD=0
 LOCK_FD=""
 JOB_ID_CUR=""
@@ -287,7 +310,7 @@ write_state() {
 # Locking (same file as the CLI; held ONLY for the queue->inprogress move)
 # ----------------------------------------------------------------------------
 # acquire_pickup_lock -> 0 if held, 1 on timeout/unavailable.
-# Uses flock -w on the same lock file the CLI uses (<tool dir>/state/, single
+# Uses flock -w on the same lock file the CLI uses (<app dir>/state/, single
 # location since v2.4.0), so worker pickup and a manual CLI run serialize.
 acquire_pickup_lock() {
     local lock_dir
@@ -408,9 +431,9 @@ process_job() {
     local inprogress_file="$STATE_DIR/inprogress/${job_id}.json"
     mkdir -p "$STATE_DIR/inprogress" 2>/dev/null || true
     worker_root_chown "$STATE_DIR/inprogress"
-    # Re-check the job file UNDER the lock: a concurrent worker (cron overlap,
-    # daemon+cron mix) may have taken it between our queue scan and the lock.
-    # Never continue with a stale job file.
+    # Re-check the job file UNDER the lock: a concurrent worker (legacy
+    # --daemon overlap, two auto-spawns racing) may have taken it between our
+    # queue scan and the lock. Never continue with a stale job file.
     if [[ ! -f "$job_file" ]]; then
         release_pickup_lock
         worker_log INFO "job ${job_id}: vanished from queue (concurrent worker picked it up); skipping"
@@ -553,8 +576,21 @@ next_job() {
     return 1
 }
 
+# v2.5.0 drain bookkeeping (set by drain_once, consumed by run_until_quiet):
+DRAINED_COUNT=0
+LOCK_BLOCKED=0
+# Quiet-period recheck: after the last job, sleep QUIET_SECS and re-scan so
+# a job enqueued DURING the drain is still caught by this instance.
+QUIET_SECS="${BUCKET_ROLLER_QUIET_SECS:-5}"
+# Lock-held bounded retry: each round waits up to LOCK_TIMEOUT on the flock;
+# after LOCK_WAIT_MAX rounds we give up and leave the jobs in queue/ (a later
+# enqueue or a manual --once run drains them). Nothing stays resident.
+LOCK_WAIT_MAX="${BUCKET_ROLLER_LOCK_WAIT_MAX:-12}"
+
 drain_once() {
     local job job_rc n=0
+    DRAINED_COUNT=0
+    LOCK_BLOCKED=0
     while job="$(next_job)"; do
         JOB_VIA_CUR="$(json_field "$job" requested_via)"
         set +e
@@ -564,14 +600,51 @@ drain_once() {
         case "$job_rc" in
             0) : ;;
             1) worker_log WARN "job processing failed (see state file)" ;;
-            2) worker_log WARN "lock unavailable; remaining jobs stay in queue for the next cycle"
-               return 0 ;;
+            2) worker_log WARN "lock unavailable; stopping this drain round (run_until_quiet decides whether to retry)"
+               LOCK_BLOCKED=1
+               break ;;
             3) worker_log INFO "job skipped (taken by a concurrent worker); continuing drain" ;;
         esac
         n=$((n + 1))
     done
-    [[ "$n" -gt 0 ]] && worker_log INFO "drain complete: ${n} job(s) processed"
+    DRAINED_COUNT=$n
+    [[ "$n" -gt 0 ]] && worker_log INFO "drain round complete: ${n} job(s) processed"
     return 0
+}
+
+# run_until_quiet - the --once mode (v2.5.0 auto-spawn): drain until the
+# queue is QUIET, then exit.
+#   - lock held (a CLI migration is running): bounded retry rounds so a job
+#     enqueued mid-migration is drained by THIS instance instead of being
+#     orphaned; if the cap is reached the jobs stay in queue/ (never lost -
+#     the next enqueue or a manual --once run picks them up).
+#   - two consecutive empty rounds (QUIET_SECS apart) => truly quiet => exit.
+run_until_quiet() {
+    local quiet_rounds=0 lock_attempts=0
+    while :; do
+        drain_once
+        if [[ $LOCK_BLOCKED -eq 1 ]]; then
+            lock_attempts=$((lock_attempts + 1))
+            if [[ $lock_attempts -ge "$LOCK_WAIT_MAX" ]]; then
+                worker_log INFO "lock still held after ${lock_attempts} round(s); leaving remaining jobs in queue/ (a later enqueue or a manual --once run drains them)"
+                return 0
+            fi
+            worker_log INFO "lock held (migration in progress?); retry round ${lock_attempts}/${LOCK_WAIT_MAX} in 5s"
+            sleep 5
+            continue
+        fi
+        lock_attempts=0
+        if [[ $DRAINED_COUNT -eq 0 ]]; then
+            quiet_rounds=$((quiet_rounds + 1))
+            if [[ $quiet_rounds -ge 2 ]]; then
+                return 0
+            fi
+            worker_log INFO "queue empty; quiet-period recheck in ${QUIET_SECS}s"
+            sleep "$QUIET_SECS"
+            continue
+        fi
+        quiet_rounds=0
+    done
 }
 
 main() {
@@ -597,14 +670,18 @@ main() {
             --hec-index=*)     HEC_INDEX="${1#*=}" ;;
             --once)            MODE="once" ;;
             --daemon)          MODE="daemon" ;;
-            --print-tool-dir)  printf '%s\n' "$TOOL_DIR"; exit 0 ;;
-            -h|--help)         sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+            --quiet-secs)      [[ $# -ge 2 ]] || { echo "ERROR: --quiet-secs requires a value" >&2; exit 2; }; QUIET_SECS="$2"; shift ;;
+            --quiet-secs=*)    QUIET_SECS="${1#*=}" ;;
+            --lock-wait-max)   [[ $# -ge 2 ]] || { echo "ERROR: --lock-wait-max requires a value" >&2; exit 2; }; LOCK_WAIT_MAX="$2"; shift ;;
+            --lock-wait-max=*) LOCK_WAIT_MAX="${1#*=}" ;;
+            --print-app-dir|--print-tool-dir) printf '%s\n' "$APP_ROOT"; exit 0 ;;
+            -h|--help)         sed -n '2,77p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
             *)                 echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
         esac
         shift
     done
 
-    WORKER_LOG="$TOOL_DIR/log/worker.log"
+    WORKER_LOG="$APP_ROOT/log/worker.log"
 
     # No root requirement: the standard deployment runs this as the `splunk`
     # user (splunk owns its instance; renames preserve ownership). Root is only
@@ -614,6 +691,8 @@ main() {
 
     [[ -x "$CLI_BIN" ]] || { echo "ERROR: CLI not found or not executable: $CLI_BIN (use --cli-bin)" >&2; exit 1; }
     [[ "$INTERVAL" =~ ^[0-9]+$ ]] || { echo "ERROR: --interval must be a non-negative integer" >&2; exit 2; }
+    [[ "$QUIET_SECS" =~ ^[0-9]+$ ]] || { echo "ERROR: --quiet-secs must be a non-negative integer" >&2; exit 2; }
+    [[ "$LOCK_WAIT_MAX" =~ ^[0-9]+$ ]] || { echo "ERROR: --lock-wait-max must be a non-negative integer" >&2; exit 2; }
     ensure_state_dirs
 
     worker_log INFO "worker starting (mode=${MODE}, state_dir=${STATE_DIR}, cli=${CLI_BIN})"
@@ -623,7 +702,7 @@ main() {
             sleep "$INTERVAL"
         done
     else
-        drain_once
+        run_until_quiet
     fi
 }
 

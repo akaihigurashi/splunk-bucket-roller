@@ -11,6 +11,12 @@
 # untrusted: index names are validated against an allowlist policy, values are
 # JSON-escaped, nothing is eval'd.
 #
+# v2.5.0 AUTO-SPAWN: after writing the job file this script launches a
+# detached ONE-SHOT worker (setsid + nohup; output to <app dir>/log/worker.log)
+# which drains the queue and exits - no systemd/cron, nothing stays resident.
+# A failed spawn never fails the enqueue (the job stays safely in queue/);
+# disable with BUCKET_ROLLER_NO_SPAWN=1.
+#
 # Usage:
 #   bucket-roller-enqueue --index NAME [--index NAME ...] [options]
 # Options:
@@ -23,10 +29,11 @@
 #   --log-file PATH     log file for the migration run (optional)
 #   --splunk-home PATH  Splunk base dir for the job (optional; e.g.
 #                       /opt/splunk - defaults to the worker/CLI default)
-#   --state-dir DIR     state/queue root (default: <tool dir>/state; env
-#                       BUCKET_ROLLER_STATE_DIR; tool dir = BUCKET_ROLLER_HOME)
+#   --state-dir DIR     state/queue root (default: <app dir>/state; env
+#                       BUCKET_ROLLER_STATE_DIR; app dir = BUCKET_ROLLER_HOME)
 #   --requested-via V   provenance tag: "app" (Splunk UI) or "cli" (default)
-#   --print-tool-dir    print the resolved tool dir (TOOL_DIR) and exit
+#   --print-app-dir     print the resolved app dir (APP_ROOT) and exit
+#                       (--print-tool-dir kept as an alias)
 #   -h, --help          show help
 #
 # Prints the job_id on success; exits nonzero with a clear message on any
@@ -34,19 +41,19 @@
 
 set -Eeuo pipefail
 
-# TOOL_DIR (v2.4.0): ONE self-contained tool folder (bin/ conf/ log/ state/),
+# APP_ROOT (v2.4.0): ONE self-contained tool folder (bin/ conf/ log/ state/),
 # derived from this script's location (symlinks and PATH invocations resolved
 # via readlink -f); override with BUCKET_ROLLER_HOME.
 # Resolved identically by the CLI and worker (same snippet).
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
-TOOL_DIR="${BUCKET_ROLLER_HOME:-}"
-if [[ -n "$TOOL_DIR" ]]; then
-    TOOL_DIR="$(cd "$TOOL_DIR" 2>/dev/null && pwd -P)" || TOOL_DIR="$BUCKET_ROLLER_HOME"
+APP_ROOT="${BUCKET_ROLLER_HOME:-}"
+if [[ -n "$APP_ROOT" ]]; then
+    APP_ROOT="$(cd "$APP_ROOT" 2>/dev/null && pwd -P)" || APP_ROOT="$BUCKET_ROLLER_HOME"
 else
-    TOOL_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || TOOL_DIR="/opt/splunk-bucket-roller"
+    APP_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || APP_ROOT="$(dirname "$SCRIPT_PATH")/.."
 fi
 
-STATE_DIR_DEFAULT="$TOOL_DIR/state"
+STATE_DIR_DEFAULT="$APP_ROOT/state"
 STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$STATE_DIR_DEFAULT}"
 
 # Index allowlist policy (same system set the CLI always excludes, plus the
@@ -83,7 +90,7 @@ splunk_home_has_dotdot() {
 # worker's pre-filing token blanking (sed) safe.
 HEC_TOKEN_RE='^[A-Za-z0-9_.:\-]+$'
 
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # json_escape STRING -> JSON-safe string body (no surrounding quotes).
 # Same escaping rules as bin/bucket-roller (kept self-contained on purpose:
@@ -117,6 +124,30 @@ new_job_id() {
     printf '%s-%s-%04x%04x\n' "$(date +%s)" "$$" "$RANDOM" "$RANDOM"
 }
 
+# spawn_worker_once - launch bucket-roller-worker (sibling of this script) as
+# a DETACHED ONE-SHOT drain: setsid (new session/process group) + nohup, stdio
+# redirected to <app dir>/log/worker.log. The worker drains the queue and
+# exits; nothing stays resident. Never fails the caller.
+spawn_worker_once() {
+    case "${BUCKET_ROLLER_NO_SPAWN:-}" in
+        ""|0|false|no) ;;
+        *) return 0 ;;
+    esac
+    local worker wlog
+    worker="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)/bucket-roller-worker"
+    [[ -x "$worker" ]] || return 0
+    wlog="$APP_ROOT/log/worker.log"
+    mkdir -p "$(dirname "$wlog")" 2>/dev/null || true
+    local -a args=(--once --state-dir "$STATE_DIR" --lock-file "$STATE_DIR/bucket-roller.lock")
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup "$worker" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
+    else
+        nohup "$worker" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
+    fi
+    disown 2>/dev/null || true
+    return 0
+}
+
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -139,7 +170,7 @@ parse_args() {
             --state-dir=*) STATE_DIR="${1#*=}" ;;
             --requested-via) [[ $# -ge 2 ]] || { echo "ERROR: --requested-via requires a value" >&2; exit 2; }; JOB_REQUESTED_VIA="$2"; shift ;;
             --requested-via=*) JOB_REQUESTED_VIA="${1#*=}" ;;
-            --print-tool-dir) printf '%s\n' "$TOOL_DIR"; exit 0 ;;
+            --print-app-dir|--print-tool-dir) printf '%s\n' "$APP_ROOT"; exit 0 ;;
             -h|--help)    usage; exit 0 ;;
             *)            echo "ERROR: unknown option '$1' (try --help)" >&2; exit 2 ;;
         esac
@@ -223,6 +254,13 @@ main() {
     # (it blanks the token before filing into done//failed/). Keep them 0600;
     # the queue/ directory itself should be 0700/0750 splunk-owned.
     chmod 0600 "$job_file" 2>/dev/null || true
+
+    # v2.5.0: auto-spawn a ONE-SHOT worker (detached). Replaces systemd/cron -
+    # the app folder is the whole product and nothing stays resident. Best
+    # effort: a failed spawn never fails the enqueue (the job file is already
+    # safely in queue/; a later enqueue or a manual --once run drains it).
+    # Disable with BUCKET_ROLLER_NO_SPAWN=1/true.
+    spawn_worker_once
 
     printf '%s\n' "$job_id"
 }
