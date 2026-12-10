@@ -276,6 +276,26 @@ body.dashboard-dashboardpage,
   margin: var(--space-2) 0 0;
 }
 
+/* ---- v2.6.0 test-mode controls (start_migration) --------------------------
+   Pure-CSS reveal fallback: Splunk 9.2 strips <script> from Simple XML html
+   panels (verified live), so the checkbox toggles the numeric fields via the
+   sibling selector; start_migration.js adds the index-mandatory CTA gating on
+   builds where scripts do run. */
+.br-test-toggle { accent-color: var(--brand); margin-right: var(--space-2); }
+.br-test-fields { display: none; margin-top: var(--space-3); }
+#br-test-mode:checked ~ .br-test-fields { display: block; }
+.br-number {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink);
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2);
+  width: 90px;
+}
+.br-number:focus { outline: 2px solid var(--brand-tint); border-color: var(--brand); }
+
 /* ---- status lines: icon + word, never colour alone ----------------------- */
 .br-status { display: flex; align-items: center; gap: var(--space-2); font-size: 14px; }
 .br-status .br-icon { font-weight: 700; font-family: var(--font-mono); }

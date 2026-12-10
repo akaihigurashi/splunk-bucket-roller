@@ -78,6 +78,17 @@
               <label><input type="checkbox" id="br-dry-run" checked="checked" /> dry run (preview only, changes nothing)</label>
             </p>
             <p style="margin-top:12px;">
+              <input type="checkbox" id="br-test-mode" class="br-test-toggle" />
+              <label for="br-test-mode">test mode — seed synthetic data into the selected index (online; Splunk is NOT stopped)</label>
+            </p>
+            <div class="br-test-fields">
+              <p>
+                <label>buckets <input type="number" id="br-test-buckets" class="br-number" value="3" min="1" max="50" /></label>
+                <label style="margin-left:16px;">events / cycle <input type="number" id="br-test-events" class="br-number" value="200" min="1" max="10000" /></label>
+              </p>
+              <p class="br-hint">Seeds synthetic events (sourcetype <code class="br-mono">bucket_roller:testdata</code>) into the SELECTED existing index and rolls hot buckets, so real legacy buckets appear. The tool NEVER creates indexes — selecting at least one index is mandatory in test mode. Test mode + dry run = plan only.</p>
+            </div>
+            <p style="margin-top:12px;">
               <!-- THE one accent-red call-to-action per view (brand rule).
                    Born disabled: the fat warning modal must be clicked away first. -->
               <button type="button" id="br-queue-btn" class="br-cta" disabled="disabled">Queue Migration</button>

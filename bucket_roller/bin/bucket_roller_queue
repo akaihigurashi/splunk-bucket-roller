@@ -51,6 +51,9 @@ declare -a IDX_ARGS=()
 DRY_RUN=""
 ROLL_WAIT=""
 SPLUNK_HOME_OPT=""
+TEST_MODE_OPT=""     # v2.6.0: -test_mode true|false
+TEST_BUCKETS=""      # v2.6.0: -test_buckets N (default 3 when test mode on)
+TEST_EVENTS=""       # v2.6.0: -test_events N (default 200 when test mode on)
 HEC_URL="${BUCKET_ROLLER_HEC_URL:-}"
 # NOTE: no -hec_token option on purpose. A token typed into a search would
 # land in Splunk search history; tokens come from the worker's env/config only.
@@ -67,6 +70,12 @@ while [[ $# -gt 0 ]]; do
         -roll_wait=*) ROLL_WAIT="${1#*=}" ;;
         -splunk_home)  [[ $# -ge 2 ]] || { echo "ERROR: -splunk_home requires a value" >&2; exit 1; }; SPLUNK_HOME_OPT="$2"; shift ;;
         -splunk_home=*) SPLUNK_HOME_OPT="${1#*=}" ;;
+        -test_mode)    [[ $# -ge 2 ]] || { echo "ERROR: -test_mode requires a value" >&2; exit 2; }; TEST_MODE_OPT="$2"; shift ;;
+        -test_mode=*)  TEST_MODE_OPT="${1#*=}" ;;
+        -test_buckets)  [[ $# -ge 2 ]] || { echo "ERROR: -test_buckets requires a value" >&2; exit 2; }; TEST_BUCKETS="$2"; shift ;;
+        -test_buckets=*) TEST_BUCKETS="${1#*=}" ;;
+        -test_events)   [[ $# -ge 2 ]] || { echo "ERROR: -test_events requires a value" >&2; exit 2; }; TEST_EVENTS="$2"; shift ;;
+        -test_events=*)  TEST_EVENTS="${1#*=}" ;;
         -hec_url)    [[ $# -ge 2 ]] || { echo "ERROR: -hec_url requires a value" >&2; exit 1; }; HEC_URL="$2"; shift ;;
         -hec_url=*)  HEC_URL="${1#*=}" ;;
         -hec_index)  [[ $# -ge 2 ]] || { echo "ERROR: -hec_index requires a value" >&2; exit 1; }; HEC_INDEX="$2"; shift ;;
@@ -80,9 +89,41 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+# --- v2.6.0 test-mode validation (mirrors the CLI policy; exit 2 style) ---
+TEST_MODE_ON=0
+if [[ -n "$TEST_MODE_OPT" ]]; then
+    if [[ "$TEST_MODE_OPT" =~ ^([1yY]|true|TRUE|yes|on)$ ]]; then TEST_MODE_ON=1
+    elif [[ "$TEST_MODE_OPT" =~ ^(0|nN|no|off|false|FALSE)$ ]]; then TEST_MODE_ON=0
+    else
+        printf 'bucket_roller_queue\tbad_test_mode\n'
+        printf 'ERROR: -test_mode must be true or false, got %s\n' "$TEST_MODE_OPT" >&2
+        exit 2
+    fi
+fi
+if [[ $TEST_MODE_ON -eq 1 ]]; then
+    if [[ ${#IDX_ARGS[@]} -eq 0 ]]; then
+        printf 'bucket_roller_queue\ttest_mode_requires_index\n'
+        printf 'ERROR: -test_mode true requires at least one -index (the tool never creates indexes and never picks a default)\n' >&2
+        exit 2
+    fi
+    [[ -n "$TEST_BUCKETS" ]] || TEST_BUCKETS=3
+    [[ -n "$TEST_EVENTS" ]] || TEST_EVENTS=200
+    if ! { [[ "$TEST_BUCKETS" =~ ^[1-9][0-9]*$ ]] && [[ "$TEST_BUCKETS" -le 50 ]]; }; then
+        printf 'bucket_roller_queue\tbad_test_buckets\n'
+        printf 'ERROR: -test_buckets must be an integer 1..50, got %s\n' "$TEST_BUCKETS" >&2
+        exit 2
+    fi
+    if ! { [[ "$TEST_EVENTS" =~ ^[1-9][0-9]*$ ]] && [[ "$TEST_EVENTS" -le 10000 ]]; }; then
+        printf 'bucket_roller_queue\tbad_test_events\n'
+        printf 'ERROR: -test_events must be an integer 1..10000, got %s\n' "$TEST_EVENTS" >&2
+        exit 2
+    fi
+fi
+
 # --- build the enqueue invocation (argv array; no eval) ---
 args=("${IDX_ARGS[@]+"${IDX_ARGS[@]}"}" --requested-via app)
 [[ "$DRY_RUN" == "true" || "$DRY_RUN" == "1" ]] && args+=(--dry-run)
+[[ $TEST_MODE_ON -eq 1 ]] && args+=(--test-mode --test-buckets "$TEST_BUCKETS" --test-events "$TEST_EVENTS")
 [[ -n "$ROLL_WAIT" ]] && args+=(--roll-wait "$ROLL_WAIT")
 [[ -n "$SPLUNK_HOME_OPT" ]] && args+=(--splunk-home "$SPLUNK_HOME_OPT")
 [[ -n "$HEC_URL" ]] && args+=(--hec-url "$HEC_URL")

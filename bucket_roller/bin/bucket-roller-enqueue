@@ -22,6 +22,9 @@
 # Options:
 #   --index NAME        index to migrate (repeatable; validated)
 #   --dry-run           job runs in dry-run mode
+#   --test-mode         job SEEDS synthetic test data (no migration; needs >=1 --index)
+#   --test-buckets N    warm-bucket cycles in test mode (int 1..50, default 3)
+#   --test-events M     synthetic events per cycle in test mode (int 1..10000, default 200)
 #   --roll-wait N       max seconds to wait for hot buckets to roll (int >= 0)
 #   --hec-url URL       HEC endpoint for job events (optional)
 #   --hec-token TOKEN   HEC token (optional)
@@ -64,6 +67,9 @@ INDEX_NAME_RE='^[A-Za-z0-9_.\-]+$'
 declare -a JOB_INDEXES=()
 JOB_DRY_RUN=0
 JOB_ROLL_WAIT=10
+JOB_TEST_MODE=0      # v2.6.0: seed synthetic test data instead of migrating
+JOB_TEST_BUCKETS=3   # warm-bucket cycles (CLI default)
+JOB_TEST_EVENTS=200  # synthetic events per cycle (CLI default)
 JOB_HEC_URL=""
 JOB_HEC_TOKEN=""
 JOB_HEC_INDEX="bucket_roller"
@@ -156,6 +162,17 @@ parse_args() {
             --index)      [[ $# -ge 2 ]] || { echo "ERROR: --index requires a value" >&2; exit 2; }; JOB_INDEXES+=("$2"); shift ;;
             --index=*)    JOB_INDEXES+=("${1#*=}") ;;
             --dry-run)    JOB_DRY_RUN=1 ;;
+            --test-mode)    JOB_TEST_MODE=1 ;;
+            --test-mode=*)  v="${1#*=}"
+                            case "$v" in
+                                1|[yY]|true|TRUE|yes|on)  JOB_TEST_MODE=1 ;;
+                                0|[nN]|no|off|false|FALSE) JOB_TEST_MODE=0 ;;
+                                *) echo "ERROR: --test-mode must be true or false, got '$v'" >&2; exit 2 ;;
+                            esac ;;
+            --test-buckets)  [[ $# -ge 2 ]] || { echo "ERROR: --test-buckets requires a value" >&2; exit 2; }; JOB_TEST_BUCKETS="$2"; shift ;;
+            --test-buckets=*) JOB_TEST_BUCKETS="${1#*=}" ;;
+            --test-events)   [[ $# -ge 2 ]] || { echo "ERROR: --test-events requires a value" >&2; exit 2; }; JOB_TEST_EVENTS="$2"; shift ;;
+            --test-events=*)  JOB_TEST_EVENTS="${1#*=}" ;;
             --roll-wait)  [[ $# -ge 2 ]] || { echo "ERROR: --roll-wait requires a value" >&2; exit 2; }; JOB_ROLL_WAIT="$2"; shift ;;
             --roll-wait=*) JOB_ROLL_WAIT="${1#*=}" ;;
             --hec-url)    [[ $# -ge 2 ]] || { echo "ERROR: --hec-url requires a value" >&2; exit 2; }; JOB_HEC_URL="$2"; shift ;;
@@ -187,7 +204,7 @@ build_job_json() {
         [[ -n "$idx_json" ]] && idx_json+=", "
         idx_json+="\"$(json_escape "$i")\""
     done
-    printf '{"job_id":"%s","created_at":%d,"created_by":"%s","requested_via":"%s","indexes":[%s],"options":{"dry_run":%s,"roll_wait":%d,"hec_url":"%s","hec_token":"%s","hec_index":"%s","log_file":"%s","splunk_home":"%s"},"status":"queued"}' \
+    printf '{"job_id":"%s","created_at":%d,"created_by":"%s","requested_via":"%s","indexes":[%s],"options":{"dry_run":%s,"roll_wait":%d,"test_mode":%s,"test_buckets":%d,"test_events":%d,"hec_url":"%s","hec_token":"%s","hec_index":"%s","log_file":"%s","splunk_home":"%s"},"status":"queued"}' \
         "$(json_escape "$job_id")" \
         "$(date +%s)" \
         "$(json_escape "${USER:-unknown}")" \
@@ -195,6 +212,9 @@ build_job_json() {
         "$idx_json" \
         "$([[ $JOB_DRY_RUN -eq 1 ]] && echo true || echo false)" \
         "$JOB_ROLL_WAIT" \
+        "$([[ $JOB_TEST_MODE -eq 1 ]] && echo true || echo false)" \
+        "$JOB_TEST_BUCKETS" \
+        "$JOB_TEST_EVENTS" \
         "$(json_escape "$JOB_HEC_URL")" \
         "$(json_escape "$JOB_HEC_TOKEN")" \
         "$(json_escape "$JOB_HEC_INDEX")" \
@@ -207,6 +227,15 @@ main() {
 
     # Validate options.
     [[ "$JOB_ROLL_WAIT" =~ ^[0-9]+$ ]] || { echo "ERROR: --roll-wait must be a non-negative integer, got '$JOB_ROLL_WAIT'" >&2; exit 2; }
+    # v2.6.0 test-mode knobs (same policy as the CLI / bucket_roller_queue).
+    if [[ $JOB_TEST_MODE -eq 1 ]]; then
+        if ! { [[ "$JOB_TEST_BUCKETS" =~ ^[1-9][0-9]*$ ]] && [[ "$JOB_TEST_BUCKETS" -le 50 ]]; }; then
+            echo "ERROR: --test-buckets must be an integer 1..50, got '$JOB_TEST_BUCKETS'" >&2; exit 2
+        fi
+        if ! { [[ "$JOB_TEST_EVENTS" =~ ^[1-9][0-9]*$ ]] && [[ "$JOB_TEST_EVENTS" -le 10000 ]]; }; then
+            echo "ERROR: --test-events must be an integer 1..10000, got '$JOB_TEST_EVENTS'" >&2; exit 2
+        fi
+    fi
     [[ "$JOB_REQUESTED_VIA" == "app" || "$JOB_REQUESTED_VIA" == "cli" ]] || { echo "ERROR: --requested-via must be 'app' or 'cli'" >&2; exit 2; }
     if [[ -n "$JOB_SPLUNK_HOME" ]]; then
         [[ "$JOB_SPLUNK_HOME" =~ $SPLUNK_HOME_PATH_RE ]] || {
