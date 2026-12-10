@@ -13,15 +13,26 @@
   </row>
   <row>
     <panel>
-      <title>2. Create the logging index and HEC token</title>
+      <title>2. Create the indexes (cluster-wide) and the HEC token</title>
       <html>
-        <p>On the Splunk instance that will receive the events, run the bundled setup
-        script as the splunk user with admin credentials:</p>
-        <pre>sudo -u splunk $SPLUNK_HOME/etc/apps/bucket_roller/bin/setup_hec.sh \
-  --uri https://localhost:8089 --credentials admin:CHANGE_ME</pre>
-        <p>It creates the <code>bucket_roller</code> index (if missing) and an HEC token
-        named <code>bucket_roller</code> scoped to that index (if missing), and prints
-        the token. The script is idempotent and needs only bash + curl.</p>
+        <p>This app ships <strong>no index definitions</strong> — create them at
+        cluster level, per your cluster process:</p>
+        <ul>
+          <li><code>bucket_roller</code> — the audit/HEC logging index (required
+              for the dashboards).</li>
+          <li><code>bucket_roller_snapshot</code> — replication-trend snapshots
+              (only if you use the trend feature; until it exists the scheduled
+              search <code>bucket_roller_replication_snapshot</code> errors
+              harmlessly).</li>
+        </ul>
+        <p>Create them in Splunk Web (Settings → Indexes → New Index — on an
+        indexer cluster, via the search head/cluster manager so the definition
+        reaches all peers), or via REST <code>POST /data/indexes/&lt;name&gt;</code>
+        per your deployment process. Retention is your policy — the tool ships
+        no retention guess.</p>
+        <p>Then create an HEC token: Splunk Web → Settings → Data → HTTP Event
+        Collector → New, scoped to the <code>bucket_roller</code> index, and
+        note the token value.</p>
       </html>
     </panel>
   </row>
@@ -37,7 +48,7 @@
         defaults in <code>/etc/bucket-roller.conf</code> (see
         <code>conf/bucket-roller.conf.example</code> in the repository):</p>
         <pre>sudo bucket-roller --hec-url https://splunk.example.com:8088 \
-  --hec-token &lt;token-from-setup_hec&gt; --hec-index bucket_roller --dry-run</pre>
+  --hec-token &lt;token-from-step-2&gt; --hec-index bucket_roller --dry-run</pre>
       </html>
     </panel>
   </row>

@@ -151,8 +151,9 @@ Notes:
   are documented HEC event metadata; `index` routes the event into the named
   index **if it is within the token's allowed indexes** (see
   <https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector>).
-  `splunk-app/bin/setup_hec.sh` scopes the token to the logging index, so the
-  default works without extra configuration.
+  Scope the HEC token to the logging index when creating it (Splunk Web →
+  Settings → Data → HTTP Event Collector), and the default works without extra
+  configuration.
 - `event` is a JSON object; the dashboards extract its keys with `| spath`
   (search-time), so no index-time props/transforms are required.
 - All string values are JSON-escaped by `json_escape` (backslash, quote, tab,

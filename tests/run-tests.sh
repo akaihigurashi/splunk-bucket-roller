@@ -256,7 +256,6 @@ test_shellcheck() {
         "$REPO_ROOT/bin/bucket-roller-enqueue"
         "$REPO_ROOT/bin/bucket-roller-worker"
         "$APP_DIR/bin/bucket_roller_queue"
-        "$APP_DIR/bin/setup_hec.sh"
         "$REPO_ROOT/tests/run-tests.sh"
     ) f
     for f in "${scripts[@]}"; do
@@ -594,10 +593,19 @@ test_brand_assets() {
 # ----------------------------------------------------------------------------
 test_conf_wellformed() {
     command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
-    # v2.2.0: extended to the new shipped conf files (savedsearches + indexes)
-    # and to their required stanzas/keys.
+    # v2.2.0: extended to the shipped savedsearches.conf.
+    # v2.3.0: structural guard - the app ships EXACTLY these conf files
+    # (app, commands, searchbnf, savedsearches) and one bin script. Index
+    # definitions and setup tooling must NOT ship with the app: indexes are
+    # created cluster-wide by the operator (documented in README +
+    # docs/splunk-app.md), so any new file in those spots is a regression.
+    local confs bins
+    confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
+    assert_eq "$confs" "app.conf commands.conf savedsearches.conf searchbnf.conf " "shipped conf files" || return 1
+    bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
+    assert_eq "$bins" "bucket_roller_queue " "shipped app bin files" || return 1
     python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
-              "$APP_DIR/default/savedsearches.conf" "$APP_DIR/default/indexes.conf" <<'PYEOF'
+              "$APP_DIR/default/savedsearches.conf" <<'PYEOF'
 import sys
 
 def parse(path):
@@ -635,12 +643,6 @@ for key in ('enableSched', 'cron_schedule', 'dispatch.earliest_time', 'dispatch.
         raise SystemExit('savedsearch stanza missing ' + key)
 if '| collect' not in snap['search'] or 'index=bucket_roller_snapshot' not in snap['search']:
     raise SystemExit('snapshot search must collect into index=bucket_roller_snapshot')
-
-# indexes.conf: the snapshot target index must be defined (collect requires a
-# pre-existing index).
-ix = parse(sys.argv[4])
-if 'bucket_roller_snapshot' not in ix:
-    raise SystemExit('missing [bucket_roller_snapshot] stanza in indexes.conf')
 print('ok')
 PYEOF
     # nav must list the new Audit Trail view (v2.2.0)
@@ -1089,7 +1091,7 @@ run_test "12. worker re-validates job indexes (allowlist)"     test_worker_reval
 run_test "13. chown skipped in splunk mode (stray dirs WARN)"  test_chown_skipped_in_splunk_mode
 run_test "14. EXIT trap restarts Splunk after failed run"      test_exit_trap_restarts_splunk
 run_test "15. brand assets present + executable bits"          test_brand_assets
-run_test "16. commands.conf/searchbnf.conf well-formed"        test_conf_wellformed
+run_test "16. conf well-formed + shipped-file guard"            test_conf_wellformed
 run_test "17. lock contention: CLI fails fast, changes nothing" test_lock_contention
 run_test "18a. overlapping worker: no Splunk touch under lock"  test_worker_no_splunk_touch_under_lock
 run_test "18b. worker pickup race: vanished job skips (rc 3)"   test_worker_pickup_race

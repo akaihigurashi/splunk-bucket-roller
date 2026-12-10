@@ -1,5 +1,30 @@
 # Changelog
 
+## v2.3.0
+
+### Packaging & docs — public-repo rework
+
+- **Dropped the setup script** (`splunk-app/bin/setup_hec.sh`) and its
+  references everywhere (docs, views, test gate lists). Index/token creation
+  is now documented as a **manual, cluster-aware** procedure: indexes are
+  created cluster-wide by the operator (Splunk Web → Settings → Indexes, or
+  REST `POST /data/indexes/<name>` per their cluster process), and the HEC
+  token is created in Splunk Web (Settings → Data → HTTP Event Collector),
+  scoped to `bucket_roller`. Exact index stanzas + citations live in
+  docs/splunk-app.md; the app's Setup view mirrors the steps.
+- **Dropped the bundled `splunk-app/default/indexes.conf`**: index
+  definitions must not be implied by app deployment — the customer creates
+  them in the cluster. `savedsearches.conf` stays shipped (enabled); its
+  prerequisite (`bucket_roller_snapshot` index) is documented, not bundled.
+  Until that index exists, the scheduled snapshot errors harmlessly.
+- **README reworked for a public audience**: cluster-aware install/setup
+  flow (CLI per instance → app deploy → indexes cluster-wide → HEC token →
+  worker per instance), setup-script instructions removed, all claims
+  re-verified against the code.
+- **Versioning:** `splunk-app/default/app.conf` bumped to **2.3.0**. The CLI
+  `SCRIPT_VERSION` intentionally stays at **2.2.0** — this release changes no
+  CLI behavior (docs/packaging only); the split is deliberate, not an oversight.
+
 ## v2.2.0
 
 ### Features — replication-complete visibility (`migration_progress.xml`)

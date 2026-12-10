@@ -2,14 +2,14 @@
 
 The `splunk-app/` directory installs as a Splunk app and provides the
 dashboards (including the **Start Migration** queue bridge), the
-`bucket_roller_queue` custom search command, setup helpers, and Calaguard
-branding for the `bucket-roller` CLI's HEC logging.
+`bucket_roller_queue` custom search command, and Calaguard branding for the
+`bucket-roller` CLI's HEC logging.
 
-**Privilege model:** the app, its search command, and `bin/setup_hec.sh` all
-run as the **splunk user — no sudo in the standard case**. The job-queue
-worker (`bin/bucket-roller-worker`, installed via `packaging/`) also runs as
-the splunk user. Root is only ever the CLI's optional `--as-root` edge-case
-path (see repository README).
+**Privilege model:** the app and its search command run as the **splunk user —
+no sudo in the standard case**. The job-queue worker
+(`bin/bucket-roller-worker`, installed via `packaging/`) also runs as the
+splunk user. Root is only ever the CLI's optional `--as-root` edge-case path
+(see repository README).
 
 ## Install
 
@@ -46,42 +46,47 @@ path (see repository README).
    localhost — no network listener, no HTTP service, no tunnel/port-forward;
    the worker re-validates every job file (index allowlist) before running it.
 
-## `bin/setup_hec.sh` — index + HEC token setup
+## Index + HEC token setup (manual, cluster-level)
 
-Idempotent, bash + curl only (no python/jq). Run it as the splunk user with
-admin credentials on the instance that will receive events:
+The app ships **no index definitions and no setup script** — index creation
+is an operator/cluster decision. Create these indexes **cluster-wide** (so
+every peer knows them), per your cluster's config process:
 
-```bash
-sudo -u splunk "$SPLUNK_HOME/etc/apps/bucket_roller/bin/setup_hec.sh" \
-  --uri https://localhost:8089 \
-  --credentials admin:CHANGE_ME \
-  [-k]            # skip TLS verification (self-signed certs)
+| Index | Purpose | When |
+|---|---|---|
+| `bucket_roller` | CLI/worker audit-log events (HEC target; the dashboards read it) | required for the app views + HEC logging |
+| `bucket_roller_snapshot` | replication-trend snapshots written by the scheduled search `bucket_roller_replication_snapshot` | only if you use the trend feature; until it exists that schedule errors harmlessly |
+
+Creation options:
+
+- **Splunk Web:** Settings → Indexes → New Index (on an indexer cluster, via
+  the search head / cluster manager so the definition reaches all peers).
+- **REST:** `POST /data/indexes/<name>` on the cluster master / deployment
+  server per your process — the endpoint is documented under introspection
+  endpoints:
+  <https://docs.splunk.com/Documentation/Splunk/9.2.1/RESTREF/RESTintrospect>.
+
+Example index definitions (reference only — adjust to your environment; the
+tool ships **no retention guess**, retention is operator policy):
+
+```
+[bucket_roller]
+homePath = $SPLUNK_DB/bucket_roller/db
+coldPath = $SPLUNK_DB/bucket_roller/colddb
+
+[bucket_roller_snapshot]
+homePath = $SPLUNK_DB/bucket_roller_snapshot/db
+coldPath = $SPLUNK_DB/bucket_roller_snapshot/colddb
 ```
 
-What it does:
-
-1. **Index** — checks `GET /data/indexes` for `bucket_roller`; if missing,
-   creates it with `POST /data/indexes/bucket_roller` (data/indexes POST is
-   documented under introspection endpoints:
-   <https://docs.splunk.com/Documentation/Splunk/9.2.1/RESTREF/RESTintrospect>).
-2. **HEC token** — checks `GET /services/data/inputs/http` for a token named
-   `bucket_roller`; if missing, creates it with
-   `POST /services/data/inputs/http -d name=... -d index=... -d indexes=...`
-   (creation via cURL is documented:
-   <https://docs.splunk.com/Documentation/Splunk/9.3.0/Data/HTTPEventCollectortokenmanagement>;
-   the response contains the generated token value). It then prints the token
-   and the exact `--hec-url/--hec-token/--hec-index` flags to use (HEC
-   normally listens on **8088**, management on 8089).
-
-   Caveats (labeled as inference in the script header): whether an *existing*
-   token's value is readable back via REST varies by version (fallback: check
-   `$SPLUNK_HOME/etc/apps/splunk_httpinput/local/inputs.conf`); the exact
-   index-scoping parameter names on the token-creation endpoint should be
-   verified in Splunk Web (Settings → Data → HTTP Event Collector).
-
-Options/env: `-u/--uri` (`BUCKET_ROLLER_MGMT_URI`), `-c/--credentials`
-(`BUCKET_ROLLER_ADMIN_CREDENTIALS`), `-i/--index`, `-n/--token-name`,
-`-k/--insecure`, `-h/--help`. Credentials are prompted (hidden) if not given.
+**HEC token (manual):** Splunk Web → Settings → Data → HTTP Event Collector
+→ **New**, scoped to the `bucket_roller` index; note the token value (HEC
+normally listens on **8088**, management on 8089). Token management via REST
+is documented at
+<https://docs.splunk.com/Documentation/Splunk/9.3.0/Data/HTTPEventCollectortokenmanagement>.
+Then configure the CLI/worker with `hec_url` / `hec_token` in
+`/etc/bucket-roller.conf` (or the `BUCKET_ROLLER_HEC_URL` /
+`BUCKET_ROLLER_HEC_TOKEN` env vars, or `--hec-url` / `--hec-token` flags).
 
 ## Views
 
@@ -137,7 +142,9 @@ trend → (demoted) rename-% + history.
   over time) reading a scheduled snapshot:
   `default/savedsearches.conf` runs `| dbinspect … | stats … by index, peers
   | collect index=bucket_roller_snapshot sourcetype=bucket_roller:snapshot`
-  every 10 minutes; the target index ships in `default/indexes.conf`.
+  every 10 minutes; the target index `bucket_roller_snapshot` is **not**
+  shipped with the app — create it cluster-wide (see "Index + HEC token setup"
+  above). Until it exists the scheduled search errors, harmlessly.
   Mechanism verified against official docs:
   - `collect` requires a **pre-existing** index (it is not auto-created);
     a non-`stash` sourcetype counts against license usage —
@@ -146,10 +153,6 @@ trend → (demoted) rename-% + history.
   - scheduled-search stanza shape (`enableSched`, `cron_schedule`,
     `dispatch.earliest_time`, `dispatch.latest_time`) —
     <https://docs.splunk.com/Documentation/Splunk/latest/Admin/Savedsearchesconf>
-  - an index definition takes effect on a splunkd **restart** —
-    <https://docs.splunk.com/Documentation/Splunk/9.4.2/Admin/Indexesconf>
-    (until the first restart after app install the scheduled search may
-    error; expected and harmless — every migration run restarts Splunk).
   The snapshot stores per-(index, peers) counts + volume; the chart-time SPL
   applies the view's `$expected_peers$` token (a saved search cannot see
   view tokens).
@@ -176,9 +179,11 @@ trend → (demoted) rename-% + history.
 
 ### Setup (`setup.xml`)
 
-Static instructions: install the app, run `setup_hec.sh`, install the CLI on
-each instance, configure `/etc/bucket-roller.conf`, plus the safety reminders
-(stop Splunk, backup first, one instance at a time, dry-run first).
+Static instructions: install the app, create the indexes cluster-wide + the
+HEC token manually (Settings → Indexes / Settings → Data → HTTP Event
+Collector), install the CLI on each instance, configure
+`/etc/bucket-roller.conf`, plus the safety reminders (stop Splunk, backup
+first, one instance at a time, dry-run first).
 
 ### Start Migration (`start_migration.xml`) — queue bridge UI
 

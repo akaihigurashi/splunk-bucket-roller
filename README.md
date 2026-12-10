@@ -93,18 +93,43 @@ another user → `sudo bucket-roller --as-root ...` (see `--help`).
   else works without it.
 - `uuidgen` — optional (fallback run-id generator if missing).
 
-## Install
+## Install & setup
 
-```bash
-sudo install -d -o root -g root -m 0755 /opt/splunk-bucket-roller/bin
-sudo install -m 0755 bin/bucket-roller bin/bucket-roller-enqueue bin/bucket-roller-worker \
-    /opt/splunk-bucket-roller/bin/
-# optional config:
-sudo install -m 0644 conf/bucket-roller.conf.example /etc/bucket-roller.conf
-```
+The pieces, in the order a stranger needs them:
 
-The worker (only needed for the Splunk-app queue bridge, below) runs as the
-`splunk` user — see `packaging/` (systemd unit `User=splunk` or cron fallback).
+1. **CLI on each standalone instance** you want to migrate (the only strictly
+   required piece):
+
+   ```bash
+   sudo install -d -o root -g root -m 0755 /opt/splunk-bucket-roller/bin
+   sudo install -m 0755 bin/bucket-roller bin/bucket-roller-enqueue bin/bucket-roller-worker \
+       /opt/splunk-bucket-roller/bin/
+   # optional config:
+   sudo install -m 0644 conf/bucket-roller.conf.example /etc/bucket-roller.conf
+   ```
+
+2. **Splunk app (optional, for the dashboards + queue bridge):** copy
+   `splunk-app/` to `$SPLUNK_HOME/etc/apps/bucket_roller` on the search head
+   and restart Splunk. The app ships **no index definitions** — see step 3.
+
+3. **Create the indexes cluster-wide** (operator task; the app implies
+   nothing): `bucket_roller` (audit-log/HEC target — required for the views)
+   and, only if you use the replication-trend feature,
+   `bucket_roller_snapshot`. Create them in Splunk Web (Settings → Indexes —
+   via the search head/cluster manager so the definition reaches all peers) or
+   via REST `POST /data/indexes/<name>` per your cluster process. Exact
+   stanzas + citations: [docs/splunk-app.md](docs/splunk-app.md).
+
+4. **HEC token (manual, for HEC logging):** Splunk Web → Settings → Data →
+   HTTP Event Collector → New, scoped to `bucket_roller`; put the token in
+   `/etc/bucket-roller.conf` (`hec_url`/`hec_token`) or pass
+   `--hec-url`/`--hec-token`.
+
+5. **Worker per instance (optional, queue bridge only):** install
+   `bin/bucket-roller-worker` running as the `splunk` user — see `packaging/`
+   (systemd unit `User=splunk` or cron fallback).
+
+The worker runs as the `splunk` user — no sudo anywhere in the standard flow.
 
 ## Usage
 
@@ -207,15 +232,21 @@ the file log — that is the documented fallback, not a loss.
 
 **Retention:** the tool ships **no retention guess** for the Splunk-side
 trail. How long `index=bucket_roller` (and the trend-snapshot index
-`bucket_roller_snapshot`) keep events is an operator decision — set it via
-your index's retention policy (e.g. `frozenTimePeriodInSecs` in an
-`indexes.conf` override) to match your audit requirements. The local spool
+`bucket_roller_snapshot`) keep events is an operator decision — set the
+retention of those indexes per your policy (e.g. `frozenTimePeriodInSecs` in
+your index configuration) to match your audit requirements. The local spool
 file is drained-and-truncated, not a retention store; prune it only after
 confirming delivery.
 
-Set up the index + token on your Splunk instance with the bundled app's
-`splunk-app/bin/setup_hec.sh` (see [docs/splunk-app.md](docs/splunk-app.md)),
-then:
+Prerequisites (manual, one-time — no setup script): create the
+`bucket_roller` index **cluster-wide** (Splunk Web → Settings → Indexes, or
+REST `POST /data/indexes/<name>` per your cluster process; the endpoint is
+documented under introspection endpoints:
+<https://docs.splunk.com/Documentation/Splunk/9.2.1/RESTREF/RESTintrospect>)
+and create an HEC token scoped to it (Settings → Data → HTTP Event Collector
+→ New; token management is documented at
+<https://docs.splunk.com/Documentation/Splunk/9.3.0/Data/HTTPEventCollectortokenmanagement>).
+Then point the CLI at your Splunk:
 
 ```bash
 su - splunk -c 'bucket-roller --hec-url https://splunk.example.com:8088 \
@@ -225,7 +256,8 @@ su - splunk -c 'bucket-roller --hec-url https://splunk.example.com:8088 \
 The top-level `"index"` field in the event is documented HEC behavior (the
 event is indexed into that index if it is within the token's allowed indexes —
 <https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector>);
-`setup_hec.sh` scopes the token to the logging index, so it works out of the box.
+scoping the token to `bucket_roller` when you create it makes this work out
+of the box.
 
 ## Splunk app + queue bridge (optional)
 
@@ -305,7 +337,7 @@ The tool prints two things at the end:
 ```bash
 tests/run-tests.sh   # plain bash harness (fixtures built in-test)
 shellcheck bin/bucket-roller bin/bucket-roller-enqueue bin/bucket-roller-worker \
-    splunk-app/bin/bucket_roller_queue splunk-app/bin/setup_hec.sh tests/run-tests.sh
+    splunk-app/bin/bucket_roller_queue tests/run-tests.sh
 ```
 
 ## License

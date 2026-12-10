@@ -219,7 +219,8 @@ json_escape() {
 # Top-level "index" field: confirmed documented HEC behavior - the event is indexed
 # into the named index if it is within the token's allowed indexes list.
 #   https://docs.splunk.com/Documentation/Splunk/latest/Data/UsetheHTTPEventCollector
-# setup_hec.sh scopes the token to the configured index, so this works out of the box.
+# Scope the HEC token to the logging index when you create it (Splunk Web →
+# Settings → Data → HTTP Event Collector), and this works out of the box.
 # hec_extra KEY VALUE - queue an extra audit key for the NEXT event(s).
 # The fragment accumulates as raw JSON (each fragment carries its LEADING
 # comma: ,"k1":"v1","); values go through json_escape) and build_hec_json

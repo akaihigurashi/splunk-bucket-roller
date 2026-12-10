@@ -18,12 +18,11 @@
       index; scheduled-search stanza shape (enableSched/cron_schedule/
       dispatch.*): https://docs.splunk.com/Documentation/Splunk/latest/Admin/Savedsearchesconf
       and https://docs.splunk.com/Documentation/Splunk/8.2.12/SearchReference/Collect
-      The snapshot index [bucket_roller_snapshot] ships in default/indexes.conf;
-      index definitions take effect on a splunkd RESTART
-      (https://docs.splunk.com/Documentation/Splunk/9.4.2/Admin/Indexesconf) -
-      until the first restart after app install the scheduled snapshot may
-      fail; that is expected and harmless (every CLI migration run restarts
-      Splunk anyway).
+      The snapshot index [bucket_roller_snapshot] is created CLUSTER-WIDE by
+      the operator (Splunk Web → Settings → Indexes, or REST
+      POST /data/indexes/&lt;name&gt; per their cluster process) - the app ships
+      no index definitions; until it exists the scheduled snapshot errors,
+      which is expected and harmless.
 
     Verdict formula (transparent, shown in panel titles):
       complete   = a bucket is migrated (GUID-suffixed path) AND present on
@@ -330,10 +329,11 @@
         <p><strong>Trend (shipped):</strong> the two charts above read a scheduled snapshot -
         <code class="br-mono">default/savedsearches.conf</code> runs the per-index replication
         counts every 10 minutes and stores them via <code class="br-mono">| collect</code> into
-        <code class="br-mono">index=bucket_roller_snapshot</code> (defined in
-        <code class="br-mono">default/indexes.conf</code>). The index definition takes effect on
-        the next Splunk restart; until then the scheduled search may report an error - expected
-        and harmless (every migration run restarts Splunk anyway). Mechanism per official docs:
+        <code class="br-mono">index=bucket_roller_snapshot</code>. That index is NOT shipped
+        with the app: create it cluster-wide (Splunk Web → Settings → Indexes, or REST
+        <code class="br-mono">POST /data/indexes/&lt;name&gt;</code> per your cluster process).
+        Until it exists the scheduled search reports an error - expected and harmless.
+        Mechanism per official docs:
         collect (<code class="br-mono">index=</code> must pre-exist; a non-<code class="br-mono">stash</code>
         sourcetype counts against license usage) and the saved-search stanza shape - see
         docs/splunk-app.md for citations.</p>
