@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.9.2
+
+Polish: the overview art screen no longer renders the mockup's own fixed art
+header (wordmark + "BUCKET ROLLER · OVERVIEW" line) - the SPA shell's fixed
+nav bar is the single chrome across all six screens; live evidence showed two
+stacked wordmarks (`webapp-overview.png`, v2.9.1). The unboxed stats, data
+labels and recent-events panel are independently positioned and stay put.
+The other five screens render boxed panels only - no duplicate chrome found
+(grep-verified: the wordmark asset appears only in the nav). The screens.css
+overview-only header offset rule is removed with it. Version bump 2.9.1 ->
+2.9.2 (cache-bust refs + view anchors follow, as always).
+
 ## v2.9.1
 
 Webapp data layer — the six screens now show REAL data, no mock fallback:

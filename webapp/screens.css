@@ -90,8 +90,10 @@ ul.tech code{font-family:var(--mono);font-size:12px;color:var(--brand-text)}
 
 /* ---------- overview art screen (void.html) ---------- */
 /* shell deviation: the mockup's art page has no nav band; the SPA shell keeps
-   #nav on every route, so the fixed art header sits below it here. */
-body[data-screen="overview"] header{top:78px}
+   #nav on every route and is the ONLY chrome - the mockup's own fixed art
+   header (wordmark line) is not rendered by the overview screen (v2.9.2:
+   stacking both showed two wordmarks live). Stats/labels/#recent below are
+   independently positioned, so they need no offset for the removed header. */
 #recent{position:fixed;right:64px;top:57%;z-index:5;width:470px;pointer-events:none}
 #recent .rh{font-family:var(--mono);font-size:10px;color:var(--dim);letter-spacing:.1em;text-transform:uppercase;margin-bottom:10px;
   text-shadow:0 1px 10px rgba(6,2,6,.95)}

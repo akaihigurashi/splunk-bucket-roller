@@ -21,10 +21,10 @@
     load: function () { return D.api().then(map); },
     env: function (s) { return s.env; },
     render: function (s) {
-      return '<header>' +
-        '<img src="logos/calaguard-logo-horizontal-on-dark.svg?v=2.9.1" alt="calaguard">' +
-        '<span class="lbl">BUCKET ROLLER · OVERVIEW</span></header>' +
-        '<div class="st s1"><div class="num" data-count="' + s.legacyDb + '">0</div><div class="cap">legacy buckets on the path · db/</div></div>' +
+      // v2.9.2: the mockup's own art header (wordmark + label line) is NOT
+      // rendered - the SPA shell's fixed #nav is the single chrome on every
+      // route (shell deviation); stacking both showed two wordmarks live.
+      return '<div class="st s1"><div class="num" data-count="' + s.legacyDb + '">0</div><div class="cap">legacy buckets on the path · db/</div></div>' +
         '<div class="st s2"><div class="num" data-count="' + s.runs + '">0</div><div class="cap">runs recorded · ' + s.failed + ' failed</div></div>' +
         '<div class="st s3">' +
         '<svg viewBox="0 0 52 52" aria-hidden="true">' +
