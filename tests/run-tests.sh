@@ -10,8 +10,11 @@
 #   SC1091 - bin/bucket-roller is sourced dynamically; not followable statically
 #   SC2016 - the "nasty" JSON test string intentionally contains unexpanded
 #            $VAR/`tick` to prove escaping works
+#   SC2153 - sourced-CLI globals (LOCK_FILE_DEFAULT, ...) shellcheck cannot see
+#   SC2030 - subshell-scoped modifications are the ISOLATION mechanism here
+#   SC2031 - same: subshell re-reads after scoped modification (by design)
 
-# shellcheck disable=SC2317,SC2034,SC1091,SC2016
+# shellcheck disable=SC2317,SC2034,SC1091,SC2016,SC2153,SC2030,SC2031
 
 set -uo pipefail
 
@@ -1092,7 +1095,8 @@ PYEOF
 }
 
 # ----------------------------------------------------------------------------
-# Test 25: v2.4.0 single tool dir - TOOL_DIR-relative defaults + hint consts
+# Test 25: v2.4.0 single tool dir - TOOL_DIR-relative defaults, symlink/PATH
+# resolution (delta-review finding 1), legacy-hint behaviour
 # ----------------------------------------------------------------------------
 test_tool_dir_defaults() {
     # Sourced CLI: TOOL_DIR derives from the script's own location (bin/..).
@@ -1105,17 +1109,58 @@ test_tool_dir_defaults() {
     grep -q 'dirname "$LOG_FILE")/bucket_roller.hec-spool' "$CLI" \
         || { printf '  spool default no longer derives from the log dir\n' >&2; return 1; }
 
-    # All three scripts resolve TOOL_DIR via BUCKET_ROLLER_HOME identically.
-    local f
-    for f in "$REPO_ROOT/bin/bucket-roller" "$REPO_ROOT/bin/bucket-roller-enqueue" "$REPO_ROOT/bin/bucket-roller-worker"; do
-        grep -q 'BUCKET_ROLLER_HOME' "$f" || { printf '  %s does not honor BUCKET_ROLLER_HOME\n' "$f" >&2; return 1; }
-        grep -q 'TOOL_DIR=' "$f" || { printf '  %s has no TOOL_DIR\n' "$f" >&2; return 1; }
+    # --print-tool-dir: direct / symlink / PATH invocation must all resolve
+    # the SAME realpath'd tool dir, on ALL THREE scripts (finding 1).
+    local linkdir="$TMPDIR_TEST/linkdir" s out_direct out_symlink out_path expect
+    mkdir -p "$linkdir"
+    expect="$(readlink -f "$REPO_ROOT")"
+    for s in bucket-roller bucket-roller-enqueue bucket-roller-worker; do
+        ln -sf "$REPO_ROOT/bin/$s" "$linkdir/$s"
+        out_direct="$("$REPO_ROOT/bin/$s" --print-tool-dir)" \
+            || { printf '  %s --print-tool-dir (direct) failed\n' "$s" >&2; return 1; }
+        out_symlink="$("$linkdir/$s" --print-tool-dir)" \
+            || { printf '  %s --print-tool-dir (symlink) failed\n' "$s" >&2; return 1; }
+        out_path="$(PATH="$linkdir:$PATH" "$s" --print-tool-dir)" \
+            || { printf '  %s --print-tool-dir (PATH) failed\n' "$s" >&2; return 1; }
+        [[ "$out_direct" == "$expect" ]] \
+            || { printf '  %s direct resolved "%s" (want "%s")\n' "$s" "$out_direct" "$expect" >&2; return 1; }
+        [[ "$out_symlink" == "$expect" ]] \
+            || { printf '  %s via SYMLINK resolved "%s" - symlink not resolved (want "%s")\n' "$s" "$out_symlink" "$expect" >&2; return 1; }
+        [[ "$out_path" == "$expect" ]] \
+            || { printf '  %s via PATH resolved "%s" (want "%s")\n' "$s" "$out_path" "$expect" >&2; return 1; }
     done
+
+    # BUCKET_ROLLER_HOME override wins over script-location derivation.
+    local override_dir="$TMPDIR_TEST/override-home"
+    mkdir -p "$override_dir"
+    local got
+    got="$(BUCKET_ROLLER_HOME="$override_dir" "$REPO_ROOT/bin/bucket-roller" --print-tool-dir)"
+    assert_eq "$got" "$(readlink -f "$override_dir")" "BUCKET_ROLLER_HOME override" || return 1
 
     # Legacy-location hint constants exist (hint only, never moved).
     grep -q 'LEGACY_OLD_LOG="/var/log/bucket_roller.log"' "$CLI" || return 1
     grep -q 'LEGACY_OLD_STATE_DIR="/var/lib/bucket-roller"' "$CLI" || return 1
     grep -q 'LEGACY_OLD_CONFIG="/etc/bucket-roller.conf"' "$CLI" || return 1
+
+    # Functional hint check (finding 2): the legacy-log hint must actually
+    # FIRE when the old log holds data and the new log did not exist before
+    # this run (the touch inside ensure_tool_layout used to mask it) - and
+    # must NOT fire again on a second run.
+    local hintdir="$TMPDIR_TEST/hintdir" oldlog="$TMPDIR_TEST/oldlog.log"
+    mkdir -p "$hintdir"
+    printf 'old data\n' > "$oldlog"
+    local n
+    (
+        LOG_FILE_DEFAULT="$hintdir/bucket_roller.log"
+        LOG_FILE="$hintdir/bucket_roller.log"
+        LOCK_FILE="$hintdir/lock"
+        LEGACY_OLD_LOG="$oldlog"
+        rm -f "$LOG_FILE"   # new log must NOT exist yet
+        ensure_tool_layout
+        ensure_tool_layout  # second run: log now exists -> no second hint
+    )
+    n="$(grep -c 'hint: an older, non-empty log exists' "$hintdir/bucket_roller.log")"
+    assert_eq "$n" "1" "legacy-log hint fires exactly once" || return 1
 
     # Usage + conf example reflect the tool-dir defaults.
     "$CLI" --help | grep -q '<tool dir>/log/' || { printf '  usage missing <tool dir>/log/ default\n' >&2; return 1; }
@@ -1129,7 +1174,7 @@ test_tool_dir_defaults() {
 # Test 26: root_chown helper (fake chown/stat stubs; no real root needed)
 # ----------------------------------------------------------------------------
 test_root_chown_helper() {
-    local fakebin="$TMPDIR_TEST/rootchown-bin" chowned="$TMPDIR_TEST/chown.calls" target
+    local fakebin="$TMPDIR_TEST/rootchown-bin" chowned="$TMPDIR_TEST/chown.calls" target REAL_EUID="$EUID_EFFECTIVE"
     mkdir -p "$fakebin"; : > "$chowned"
     cat > "$fakebin/chown" <<'CHOWN_EOF'
 #!/usr/bin/env bash
@@ -1172,6 +1217,68 @@ STAT_EOF
     ROOT_CHOWN_OK=1; IS_ROOT_RUN=0
     root_chown "$target"
     [[ ! -s "$chowned" ]] || { printf '  chown invoked in non-root run\n' >&2; return 1; }
+
+    # Case 6 (finding 10): chown FAILURE -> WARN, run continues (no abort).
+    : > "$chowned"; : > "$LOG_FILE"; IS_ROOT_RUN=1; ROOT_CHOWN_OK=1
+    DRY_RUN=0; FAKE_STAT_OWNER="somebody"; export FAKE_STAT_OWNER
+    cat > "$fakebin/chown" <<'CHOWN_FAIL_EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${CHOWN_CALL_LOG:-/dev/null}"
+exit 1
+CHOWN_FAIL_EOF
+    chmod +x "$fakebin/chown"
+    root_chown "$target" || { printf '  root_chown propagated chown failure\n' >&2; return 1; }
+    grep -q 'chown failed for' "$LOG_FILE" || { printf '  chown failure did not WARN\n' >&2; return 1; }
+
+    # Case 7 (finding 10): resolve_root_chown with a MISSING getent ->
+    # ROOT_CHOWN_OK=0 + one WARN, even under euid 0.
+    cat > "$fakebin/getent" <<'GETENT_EOF'
+#!/usr/bin/env bash
+exit 1
+GETENT_EOF
+    chmod +x "$fakebin/getent"
+    : > "$LOG_FILE"; EUID_EFFECTIVE=0
+    resolve_root_chown
+    assert_eq "$ROOT_CHOWN_OK" "0" "missing user/group must disable chown" || return 1
+    assert_eq "$IS_ROOT_RUN" "1" "root run still flagged" || return 1
+    grep -q 'not found on this host' "$LOG_FILE" || { printf '  missing user/group did not WARN\n' >&2; return 1; }
+    rm -f "$fakebin/getent"   # restore real getent for the worker part
+    EUID_EFFECTIVE="$REAL_EUID"
+
+    # Case 8 (finding 10): worker_root_chown + ensure_state_dirs cover the
+    # four state subdirs (a sudo worker on a fresh install must not leave
+    # them root-owned).
+    local wchowned="$TMPDIR_TEST/worker-chown.calls" wstate="$TMPDIR_TEST/worker-state" wtarget
+    rm -rf "$wstate"; mkdir -p "$wstate"
+    : > "$wchowned"
+    cat > "$fakebin/chown" <<'CHOWN_OK_EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${WORKER_CHOWN_CALL_LOG:-/dev/null}"
+exit 0
+CHOWN_OK_EOF
+    chmod +x "$fakebin/chown"
+    wtarget="$wstate/foreign"
+    : > "$wtarget"
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
+        set +eu                                        # ...which we neutralize
+        STATE_DIR="$wstate"
+        WORKER_LOG="$wstate/worker.log"
+        WORKER_EUID_EFFECTIVE=0
+        WORKER_CHOWN_STATE=1        # skip the getent probe (real getent works)
+        FAKE_STAT_OWNER="somebody"; export FAKE_STAT_OWNER
+        WORKER_CHOWN_CALL_LOG="$wchowned"; export WORKER_CHOWN_CALL_LOG
+        export PATH="$fakebin:$PATH" CHOWN_CALL_LOG="$wchowned"
+        worker_root_chown "$wtarget"
+        ensure_state_dirs
+    )
+    grep -q "^splunk:splunk $wtarget$" "$wchowned" || { printf '  worker_root_chown did not chown a foreign path\n' >&2; return 1; }
+    local sub
+    for sub in queue inprogress "done" failed; do
+        grep -q "^splunk:splunk $wstate/$sub$" "$wchowned" \
+            || { printf '  ensure_state_dirs did not chown state/%s\n' "$sub" >&2; return 1; }
+    done
 
     rm -f "$target"
     return 0
@@ -1224,6 +1331,23 @@ test_testmode_arg_validation() {
     # Bad --test-buckets value -> exit 2.
     out="$("$CLI" --test-mode --test-buckets 0 -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
     [[ $rc -eq 2 ]] || { printf '  test-buckets=0 exit %d (want 2)\n' "$rc" >&2; return 1; }
+
+    # (finding 8) a stray test_buckets=abc in the config must NOT kill a
+    # NORMAL migration run - knobs are validated only in test mode.
+    local cfg="$TMPDIR_TEST/tm-stray.conf"
+    printf 'test_buckets=abc\ntest_events=nope\n' > "$cfg"
+    out="$("$CLI" --dry-run --yes -i main --config "$cfg" "${common[@]}" </dev/null 2>&1)"; rc=$?
+    [[ $rc -ne 2 ]] || { printf '  stray test knobs killed a normal run (exit 2)\noutput:\n%s\n' "$out" >&2; return 1; }
+
+    # (finding 6) the test-mode interactive list must include indexes that
+    # have NO legacy buckets yet (a fresh throwaway index).
+    SPLUNK_DB="$fx/var/lib/splunk"
+    local -a all_idx
+    mapfile -t all_idx < <(list_all_indexes _internal)
+    printf '%s\n' "${all_idx[@]}" | grep -qx migrated \
+        || { printf '  list_all_indexes missed a bucket-less index (migrated)\n' >&2; return 1; }
+    printf '%s\n' "${all_idx[@]}" | grep -qx _internal \
+        && { printf '  list_all_indexes did not honor excludes\n' >&2; return 1; }
     return 0
 }
 
@@ -1250,6 +1374,7 @@ test_testmode_dry_run_plan() {
 
     printf '%s' "$out" | grep -q '\[dry-run\] seed plan' || { printf '  no seed-plan line in output\n' >&2; return 1; }
     printf '%s' "$out" | grep -q 'TEST MODE' || { printf '  banner missing\n' >&2; return 1; }
+    printf '%s' "$out" | grep -q 'plan only, nothing seeded' || { printf '  dry-run summary wording missing (finding 13)\n' >&2; return 1; }
     # Zero synthetic ingest POSTs (audit events may ride the same fake curl,
     # and their MESSAGES quote the sourcetype - count the payload marker).
     if grep -q '"test_mode":true' "$curl_log"; then
@@ -1398,8 +1523,8 @@ run_test "21. HEC spool on failure + drain after start"         test_hec_spool_a
 run_test "22. stopped-window events spooled, no retries"        test_hec_spool_stopped_window
 run_test "23. audit-rich event keys (run_start/guid_append/run_end)" test_audit_event_keys
 run_test "24. v2.2.0 view structure (verdict row, audit view)"  test_v22_view_structure
-run_test "25. tool-dir defaults + legacy-hint consts"           test_tool_dir_defaults
-run_test "26. root_chown helper (fake chown/stat stubs)"        test_root_chown_helper
+run_test "25. tool-dir defaults + symlink/PATH resolution + hint"  test_tool_dir_defaults
+run_test "26. root_chown + worker chown branches (stubs)"         test_root_chown_helper
 run_test "27. rename guard + bucket_roller structure"           test_rename_guard_and_structure
 run_test "28. --test-mode argument validation"                  test_testmode_arg_validation
 run_test "29. --test-mode dry-run prints plan, zero calls"      test_testmode_dry_run_plan

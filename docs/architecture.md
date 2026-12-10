@@ -86,7 +86,7 @@ the fallback/legacy path for headless instances or troubleshooting.
  state dir (--state-dir,                        |        job_end (job_id +        |
  default <tool dir>/state):                      |        requested_via)           |
    queue/ inprogress/ done/ failed/             +---------------------------------+
-   worker.log  .  <job_id>.state.json
+   <job_id>.state.json  (worker.log lives in <tool dir>/log/)
 ```
 
 - Job schema: `{job_id, created_at, created_by, requested_via: "app"|"cli",

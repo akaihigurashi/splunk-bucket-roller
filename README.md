@@ -250,6 +250,8 @@ bucket-roller --test-mode -i mytestindex --test-buckets 5 --test-events 500
 | `--test-buckets N` | `BUCKET_ROLLER_TEST_BUCKETS` | `test_buckets` | `3` | Warm-bucket cycles to produce in test mode |
 | `--test-events M` | `BUCKET_ROLLER_TEST_EVENTS` | `test_events` | `200` | Synthetic events per cycle (`sourcetype=bucket_roller:testdata`) |
 | `-m, --multi` | `BUCKET_ROLLER_MULTI` | `multi` | off | Multi-select mode |
+| `--no-color` | — (`NO_COLOR` honored) | — | off | Disable colored console output |
+| `--print-tool-dir` | — | — | — | Print the resolved tool dir and exit (support/debug) |
 | `-h, --help` | — | — | — | Full usage |
 | `-V, --version` | — | — | — | Version |
 
@@ -416,8 +418,8 @@ The tool prints two things at the end:
   file still has everything.
 - **Queue job never processed** — check the worker is running as splunk
   (`systemctl status bucket-roller-worker`), that `<tool dir>/state/queue`
-  is owned by splunk, and `worker.log` in the state dir. Failed jobs land in
-  `failed/` with a `<job_id>.state.json` next to them.
+  is owned by splunk, and `worker.log` in `<tool dir>/log/`. Failed jobs land
+  in `failed/` with a `<job_id>.state.json` next to them.
 
 ## Development
 

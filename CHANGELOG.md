@@ -16,7 +16,10 @@
   `LOG_FILE=<tool dir>/log/bucket_roller.log` (HEC spool follows),
   `STATE_DIR=<tool dir>/state`, lock at `<tool dir>/state/bucket-roller.lock`
   (the old `/run/lock` + `/var/lock` fallback pair is gone — one location,
-  a held lock always fails fast).
+  a held lock always fails fast). Upgrade-window note: a v2.3 process still
+  in flight during the upgrade locks `/run/lock` while the new binary locks
+  `<tool dir>/state/` — for that brief window the two share no lock file;
+  within-version mutual exclusion is unchanged (and stricter).
 - **Legacy locations are hinted, never touched**: the first run prints a
   one-line INFO for each pre-v2.4.0 location that still holds data — the old
   log (`/var/log/bucket_roller.log`), the old state/queue root
@@ -68,6 +71,32 @@
   otherwise); loud banner + type-yes confirmation; `--dry-run` prints the
   seed plan only; mutually exclusive with `--as-root`. Cleanup of test data
   is an operator action (documented, never automated).
+
+### Post-release delta-review fixes (same release)
+
+- **TOOL_DIR resolution hardened**: CLI + enqueue now `readlink -f` the
+  script path first (like the worker) — symlinked or PATH-invoked scripts
+  derive the same tool dir as direct invocation; `--print-tool-dir` prints
+  the resolved dir on all three scripts (support/debug).
+- **Legacy-log hint fixed**: the hint check ran after the log file was
+  created, so it could never fire — existence is now captured first.
+- **Spool-append can no longer abort a run**: both `hec_spool_append` call
+  sites are `|| true` (logging never fails the migration, as documented).
+- **Worker root-run chown covers the four state subdirs** (`queue/`,
+  `inprogress/`, `done/`, `failed/`): a one-off `sudo worker` on a fresh
+  install no longer leaves them root-owned against the splunk-user enqueue.
+- **Test mode**: interactive selection now lists ALL existing index dirs
+  (a fresh throwaway index has no legacy buckets and must be selectable);
+  `--test-buckets`/`--test-events` are validated only in test mode (a stray
+  config value can no longer kill a normal run); clear up-front `curl`
+  requirement error; dry-run prints "plan only, nothing seeded" instead of
+  a completion summary.
+- **`RENAMED_PATHS` is now consumed**: the end-of-run log lists exactly the
+  bucket dirs this run renamed (the "tracked paths" claim, made observable).
+- **Docs**: `worker.log` location corrected in README troubleshooting +
+  architecture diagram (it lives in `<tool dir>/log/`, not the state dir);
+  README flags table gains the missing `--no-color` (and `--print-tool-dir`)
+  rows.
 
 ### Versioning
 

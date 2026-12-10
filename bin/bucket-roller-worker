@@ -42,6 +42,7 @@
 #   --hec-url URL / --hec-token TOKEN / --hec-index NAME
 #                       worker-side HEC fallback (job options win if set)
 #   --once | --daemon   mode (default --once)
+#   --print-tool-dir    print the resolved tool dir (TOOL_DIR) and exit
 #   -h, --help
 #
 # Env: BUCKET_ROLLER_HOME (tool dir), BUCKET_ROLLER_STATE_DIR,
@@ -129,9 +130,11 @@ worker_log() {
 WORKER_CHOWN_USER="${BUCKET_ROLLER_SPLUNK_USER:-splunk}"
 WORKER_CHOWN_GROUP="${BUCKET_ROLLER_SPLUNK_GROUP:-splunk}"
 WORKER_CHOWN_STATE=0    # 0 unchecked | 1 enabled | 2 user/group missing (warned)
+# Mirrors the CLI's EUID_EFFECTIVE so tests can exercise the root branch.
+WORKER_EUID_EFFECTIVE="$EUID"
 worker_root_chown() {
     local p="$1" owner
-    [[ $EUID -eq 0 ]] || return 0
+    [[ "$WORKER_EUID_EFFECTIVE" -eq 0 ]] || return 0
     if [[ "$WORKER_CHOWN_STATE" -eq 0 ]]; then
         if getent passwd "$WORKER_CHOWN_USER" >/dev/null 2>&1 && getent group "$WORKER_CHOWN_GROUP" >/dev/null 2>&1; then
             WORKER_CHOWN_STATE=1
@@ -147,6 +150,24 @@ worker_root_chown() {
     if ! chown "${WORKER_CHOWN_USER}:${WORKER_CHOWN_GROUP}" "$p" 2>/dev/null; then
         worker_log WARN "chown failed for ${p}; continuing (worker log remains source of truth)"
     fi
+}
+
+# ensure_state_dirs - create the state tree (queue/ inprogress/ done/ failed/)
+# and chown it plus the worker log when running as root. The FOUR subdirs get
+# their own chown: a one-off `sudo worker` on a fresh install would otherwise
+# leave them root-owned and the later splunk-user enqueue would fail.
+ensure_state_dirs() {
+    local sub
+    mkdir -p "$STATE_DIR/queue" "$STATE_DIR/inprogress" "$STATE_DIR/done" "$STATE_DIR/failed" 2>/dev/null || true
+    # v2.4.0: state dir + subdirs + worker log are artifacts THIS process
+    # owns - when running as root they must end up splunk-owned (no-op else).
+    : >> "$WORKER_LOG" 2>/dev/null || true
+    worker_root_chown "$STATE_DIR"
+    for sub in queue inprogress "done" failed; do
+        worker_root_chown "$STATE_DIR/$sub"
+    done
+    worker_root_chown "$(dirname "$WORKER_LOG")"
+    worker_root_chown "$WORKER_LOG"
 }
 
 # hec_cfg_escape S -> escape backslash/quote for a curl --config quoted string.
@@ -576,7 +597,8 @@ main() {
             --hec-index=*)     HEC_INDEX="${1#*=}" ;;
             --once)            MODE="once" ;;
             --daemon)          MODE="daemon" ;;
-            -h|--help)         sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+            --print-tool-dir)  printf '%s\n' "$TOOL_DIR"; exit 0 ;;
+            -h|--help)         sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
             *)                 echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
         esac
         shift
@@ -592,13 +614,7 @@ main() {
 
     [[ -x "$CLI_BIN" ]] || { echo "ERROR: CLI not found or not executable: $CLI_BIN (use --cli-bin)" >&2; exit 1; }
     [[ "$INTERVAL" =~ ^[0-9]+$ ]] || { echo "ERROR: --interval must be a non-negative integer" >&2; exit 2; }
-    mkdir -p "$STATE_DIR/queue" "$STATE_DIR/inprogress" "$STATE_DIR/done" "$STATE_DIR/failed" 2>/dev/null || true
-    # v2.4.0: state dir + worker log are artifacts THIS process owns - when
-    # running as root they must end up splunk-owned (non-root: no-op).
-    : >> "$WORKER_LOG" 2>/dev/null || true
-    worker_root_chown "$STATE_DIR"
-    worker_root_chown "$(dirname "$WORKER_LOG")"
-    worker_root_chown "$WORKER_LOG"
+    ensure_state_dirs
 
     worker_log INFO "worker starting (mode=${MODE}, state_dir=${STATE_DIR}, cli=${CLI_BIN})"
     if [[ "$MODE" == "daemon" ]]; then

@@ -26,6 +26,7 @@
 #   --state-dir DIR     state/queue root (default: <tool dir>/state; env
 #                       BUCKET_ROLLER_STATE_DIR; tool dir = BUCKET_ROLLER_HOME)
 #   --requested-via V   provenance tag: "app" (Splunk UI) or "cli" (default)
+#   --print-tool-dir    print the resolved tool dir (TOOL_DIR) and exit
 #   -h, --help          show help
 #
 # Prints the job_id on success; exits nonzero with a clear message on any
@@ -34,13 +35,15 @@
 set -Eeuo pipefail
 
 # TOOL_DIR (v2.4.0): ONE self-contained tool folder (bin/ conf/ log/ state/),
-# derived from this script's location; override with BUCKET_ROLLER_HOME.
+# derived from this script's location (symlinks and PATH invocations resolved
+# via readlink -f); override with BUCKET_ROLLER_HOME.
 # Resolved identically by the CLI and worker (same snippet).
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 TOOL_DIR="${BUCKET_ROLLER_HOME:-}"
 if [[ -n "$TOOL_DIR" ]]; then
     TOOL_DIR="$(cd "$TOOL_DIR" 2>/dev/null && pwd -P)" || TOOL_DIR="$BUCKET_ROLLER_HOME"
 else
-    TOOL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd -P)" || TOOL_DIR="/opt/splunk-bucket-roller"
+    TOOL_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || TOOL_DIR="/opt/splunk-bucket-roller"
 fi
 
 STATE_DIR_DEFAULT="$TOOL_DIR/state"
@@ -80,7 +83,7 @@ splunk_home_has_dotdot() {
 # worker's pre-filing token blanking (sed) safe.
 HEC_TOKEN_RE='^[A-Za-z0-9_.:\-]+$'
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # json_escape STRING -> JSON-safe string body (no surrounding quotes).
 # Same escaping rules as bin/bucket-roller (kept self-contained on purpose:
@@ -136,6 +139,7 @@ parse_args() {
             --state-dir=*) STATE_DIR="${1#*=}" ;;
             --requested-via) [[ $# -ge 2 ]] || { echo "ERROR: --requested-via requires a value" >&2; exit 2; }; JOB_REQUESTED_VIA="$2"; shift ;;
             --requested-via=*) JOB_REQUESTED_VIA="${1#*=}" ;;
+            --print-tool-dir) printf '%s\n' "$TOOL_DIR"; exit 0 ;;
             -h|--help)    usage; exit 0 ;;
             *)            echo "ERROR: unknown option '$1' (try --help)" >&2; exit 2 ;;
         esac
