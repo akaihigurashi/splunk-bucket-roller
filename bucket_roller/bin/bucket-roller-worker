@@ -106,6 +106,8 @@ STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$APP_ROOT/state}"
 LOCK_FILE="${BUCKET_ROLLER_LOCK_FILE:-$APP_ROOT/state/bucket-roller.lock}"
 CLI_BIN="${BUCKET_ROLLER_CLI_BIN:-$(dirname "$SCRIPT_PATH")/bucket-roller}"
 SPLUNK_HOME="${BUCKET_ROLLER_SPLUNK_HOME:-/opt/splunk}"
+WORKER_SH_FLAGGED=0   # 1 when --splunk-home was given explicitly (operator config:
+                      # trusted without validation; env/default must validate)
 SPLUNK_USER="splunk"
 INTERVAL=5
 LOCK_TIMEOUT=60
@@ -129,6 +131,52 @@ splunk_home_has_dotdot() {
         [[ "$comp" == ".." ]] && return 0
         rest="${rest#*/}"
     done
+    return 1
+}
+
+# validate_splunk_home - MIRROR of bin/bucket-roller (house style: every
+# executable is self-contained). Used for the v2.6.0 fast-ship decision below.
+validate_splunk_home() {
+    local d="$1"
+    [[ -n "$d" && -f "$d/etc/instance.cfg" && -x "$d/bin/splunk" ]]
+}
+
+# resolve_splunk_home - MIRROR of bin/bucket-roller (same order + validation).
+# Used ONLY as the on-instance fallback when the worker's own --splunk-home /
+# env default does not validate; the CLI's resolve_options is the primary.
+resolve_splunk_home() {
+    local override="${1:-}" cand src tried="" pid binpath
+    local -a cands=()
+    if [[ -n "$override" ]]; then cands+=("$override|explicit flag/option"); fi
+    if [[ -n "${BUCKET_ROLLER_SPLUNK_HOME:-}" ]]; then cands+=("$BUCKET_ROLLER_SPLUNK_HOME|env BUCKET_ROLLER_SPLUNK_HOME"); fi
+    if [[ -n "${SPLUNK_HOME:-}" ]]; then cands+=("$SPLUNK_HOME|env SPLUNK_HOME"); fi
+    cands+=("$APP_ROOT/../../..|app-relative APP_ROOT/../../..")
+    pid="$(pgrep -x splunkd 2>/dev/null | head -1 || true)"   # rc 1 when none: not an error
+    if [[ -n "$pid" ]]; then
+        binpath="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+        if [[ -n "$binpath" ]]; then
+            cand="$(dirname "$(dirname "$binpath")")"
+            cands+=("$cand|running splunkd process /proc/$pid/exe")
+        fi
+    fi
+    cands+=("/opt/splunk|default /opt/splunk")
+    cands+=("/opt/splunkforwarder|default /opt/splunkforwarder")
+    if [[ -n "${HOME:-}" ]]; then cands+=("$HOME/splunk|default \$HOME/splunk"); fi
+    for cand in "${cands[@]}"; do
+        src="${cand#*|}"; cand="${cand%%|*}"
+        if [[ -n "$cand" ]]; then
+            cand="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
+            tried+="  - ${cand} (${src})"
+            if validate_splunk_home "$cand"; then
+                printf '%s\t%s\n' "$cand" "$src"
+                return 0
+            fi
+        else
+            tried+="  - (empty candidate) (${src})"
+        fi
+        tried+=$'\n'
+    done
+    printf 'resolve_splunk_home: no valid Splunk base dir (need etc/instance.cfg + bin/splunk). Tried:%s\n' "$tried" >&2
     return 1
 }
 
@@ -487,7 +535,21 @@ process_job() {
     # choose the base dir per job; empty = use the worker's --splunk-home).
     job_splunk_home="$(json_field "$job_file" splunk_home)"
     splunk_home="$SPLUNK_HOME"
-    if [[ -n "$job_splunk_home" ]]; then
+    if [[ -z "$job_splunk_home" ]]; then
+        # v2.6.0 fast-ship: empty job option => worker's own --splunk-home/env
+        # wins when it VALIDATES (explicit operator config); otherwise detect
+        # ON-INSTANCE at job execution (resolve_splunk_home: env/app-relative/
+        # splunkd/defaults) - detection happens where the job RUNS, not on the
+        # enqueueing host; blind default last (CLI errors clearly if wrong).
+        if [[ "${WORKER_SH_FLAGGED:-0}" -eq 1 ]] || validate_splunk_home "$SPLUNK_HOME"; then
+            splunk_home="$SPLUNK_HOME"
+        elif _sh="$(resolve_splunk_home "")"; then
+            splunk_home="${_sh%%$'\t'*}"
+            worker_log INFO "job ${job_id}: splunk_home auto-detected on-instance: ${splunk_home} (${_sh#*$'\t'})"
+        else
+            splunk_home="$SPLUNK_HOME"
+        fi
+    elif [[ -n "$job_splunk_home" ]]; then
         if [[ "$job_splunk_home" =~ $SPLUNK_HOME_PATH_RE ]] && ! splunk_home_has_dotdot "$job_splunk_home"; then
             splunk_home="$job_splunk_home"
         else
@@ -597,7 +659,9 @@ process_job() {
     send_hec "$run_id" INFO job_step "$job_id" "$via" "job moved to inprogress"
 
     # --- invoke the CLI non-interactively (argv array; no eval/shell string) ---
-    local -a cli_args=(--yes --roll-wait "$roll_wait" --splunk-home "$splunk_home")
+    local -a cli_args=(--yes --roll-wait "$roll_wait")
+    # v2.6.0: empty (auto-detect) => flag omitted; CLI resolves on-instance.
+    if [[ -n "$splunk_home" ]]; then cli_args+=(--splunk-home "$splunk_home"); fi
     if [[ "$dry_run" == "true" ]]; then cli_args+=(--dry-run); fi
     # v2.6.0: test-mode jobs seed synthetic data instead of migrating.
     if [[ $WORKER_TEST_MODE -eq 1 ]]; then
@@ -846,8 +910,8 @@ main() {
             --lock-file=*)     LOCK_FILE="${1#*=}" ;;
             --cli-bin)         [[ $# -ge 2 ]] || { echo "ERROR: --cli-bin requires a value" >&2; exit 2; };         CLI_BIN="$2"; shift ;;
             --cli-bin=*)       CLI_BIN="${1#*=}" ;;
-            --splunk-home)     [[ $# -ge 2 ]] || { echo "ERROR: --splunk-home requires a value" >&2; exit 2; };     SPLUNK_HOME="$2"; shift ;;
-            --splunk-home=*)   SPLUNK_HOME="${1#*=}" ;;
+            --splunk-home)     [[ $# -ge 2 ]] || { echo "ERROR: --splunk-home requires a value" >&2; exit 2; };     SPLUNK_HOME="$2"; WORKER_SH_FLAGGED=1; shift ;;
+            --splunk-home=*)   SPLUNK_HOME="${1#*=}"; WORKER_SH_FLAGGED=1 ;;
             --interval)        [[ $# -ge 2 ]] || { echo "ERROR: --interval requires a value" >&2; exit 2; };         INTERVAL="$2"; shift ;;
             --interval=*)      INTERVAL="${1#*=}" ;;
             --lock-timeout)    [[ $# -ge 2 ]] || { echo "ERROR: --lock-timeout requires a value" >&2; exit 2; };     LOCK_TIMEOUT="$2"; shift ;;

@@ -30,6 +30,16 @@ trap 'rm -rf "$TMPDIR_TEST"' EXIT
 # worker explicitly; test 32 covers the spawn itself with a stubbed worker).
 export BUCKET_ROLLER_NO_SPAWN=1
 
+# v2.6.0 fast-ship: VALID fake Splunk base dir harness-wide - the worker
+# omits --splunk-home for empty job options (CLI auto-detects on-instance),
+# so tests exercising that path need a valid env-tier candidate on any box.
+# Tests needing different detection inputs override/unset it locally.
+export BUCKET_ROLLER_SPLUNK_HOME="$TMPDIR_TEST/global-splunk-home"
+mkdir -p "$BUCKET_ROLLER_SPLUNK_HOME/etc" "$BUCKET_ROLLER_SPLUNK_HOME/bin" "$BUCKET_ROLLER_SPLUNK_HOME/var/lib/splunk"
+printf 'guid = harness\n' > "$BUCKET_ROLLER_SPLUNK_HOME/etc/instance.cfg"
+printf '#!/bin/sh\nexit 0\n' > "$BUCKET_ROLLER_SPLUNK_HOME/bin/splunk"
+chmod +x "$BUCKET_ROLLER_SPLUNK_HOME/bin/splunk"
+
 PASS=0
 FAIL=0
 FAILED_TESTS=()
@@ -2025,6 +2035,12 @@ test_setup_csc() {
     out="$("$APP_DIR/bin/bucket_roller_setup" -wat 2>&1)"; rc=$?
     [[ $rc -eq 2 ]] || { printf '  unknown option exit %d (want 2)\n' "$rc" >&2; return 1; }
     printf '%s' "$out" | grep -q "unknown_option" || { printf '  no unknown_option row\n' >&2; return 1; }
+    # detect action: resolved dir + source when a valid base dir exists, else
+    # a clear not_detected row (exit 2). Either outcome is honest.
+    out="$("$APP_DIR/bin/bucket_roller_setup" -action detect 2>&1)"; rc=$?
+    [[ $rc -eq 0 || $rc -eq 2 ]] || { printf '  detect exit %d (want 0 or 2)\n' "$rc" >&2; return 1; }
+    { printf '%s' "$out" | grep -q $'^detect\t' || printf '%s' "$out" | grep -q $'error\tnot_detected'; } \
+        || { printf '  detect row missing: %s\n' "$out" >&2; return 1; }
     # status: index dirs present in the fixture tree => filesystem truth (no REST)
     fx="$TMPDIR_TEST/setup-fx"
     mkdir -p "$fx/var/lib/splunk/bucket_roller" "$fx/var/lib/splunk/bucket_roller_snapshot"
@@ -2093,6 +2109,7 @@ EOF
     printf '{"job_id":"tm-1","created_at":1,"created_by":"test","requested_via":"app","indexes":["main"],"options":{"dry_run":true,"roll_wait":10,"test_mode":true,"test_buckets":2,"test_events":50,"hec_url":"","hec_token":"","hec_index":"bucket_roller","log_file":"","splunk_home":""},"status":"queued"}' \
         > "$st/queue/tm-1.json"
     export BUCKET_ROLLER_CLI_BIN="$TMPDIR_TEST/tm-cli-stub"
+    local _saved_sph="${BUCKET_ROLLER_SPLUNK_HOME:-}"
     export BUCKET_ROLLER_SPLUNK_HOME="$TMPDIR_TEST/tm-nonexistent-splunk"
     (
         # shellcheck source=/dev/null
@@ -2125,6 +2142,7 @@ EOF
     [[ $rc -ne 0 ]] || { printf '  invalid test_buckets did not fail the job\n' >&2; return 1; }
     [[ -f "$st/failed/tm-2.json" ]] || { printf '  job not filed to failed/\n' >&2; return 1; }
     grep -q "test knobs" "$st/worker.log" || { printf '  no knob message in worker log\n' >&2; return 1; }
+    export BUCKET_ROLLER_SPLUNK_HOME="$_saved_sph"   # restore harness default
     return 0
 }
 
@@ -2206,6 +2224,183 @@ EOF
 }
 
 run_test "41. run_splunk direct-exec prepends SPLUNK_BIN + rc propagates" test_run_splunk_direct_exec
+
+# ----------------------------------------------------------------------------
+# Test 42: test-mode bucket-generation reliability (v2.6.0 fast-ship):
+#   (a) roll returns no buckets on attempt 1 => retry path exercised, attempt 2
+#       creates the legacy dir => success;
+#   (b) zero indexed testdata events => diagnostic message present;
+#   (c) final zero after 3 attempts => clear ERROR text, rc 1.
+# Stubs: fake curl on PATH (sid/results JSON from FAKE_N), fake splunk binary
+# that logs every roll POST and creates a legacy dir from call #2 on.
+# ----------------------------------------------------------------------------
+test_testmode_bucket_generation() {
+    local base="$TMPDIR_TEST/tm-gen" fx stub cstub log rc=0 i
+    rm -rf "$base"; mkdir -p "$base"/{bin,spool}
+    fx="$base/fxdb"; mkdir -p "$fx/bucket_roller/db"
+    log="$base/br.log"; : > "$log"
+    # fake curl: any https URL containing /results? => results JSON; else sid
+    cstub="$base/bin/curl"
+    cat > "$cstub" <<'EOF'
+#!/usr/bin/env bash
+url=""
+for a in "$@"; do case "$a" in https://*) url="$a";; esac; done
+case "$url" in
+  *"/services/search/jobs/"*"/results?"*) printf '{"results":[{"n":"%s"}]}' "${FAKE_N:-0}" ;;
+  *) printf '{"sid":"fakesid"}' ;;
+esac
+EOF
+    chmod +x "$cstub"
+    # fake curl: any https URL ending in /results? => results JSON; else sid
+    cstub="$base/bin/curl"
+    cat > "$cstub" <<'EOF'
+#!/usr/bin/env bash
+url=""
+for a in "$@"; do case "$a" in https://*) url="$a";; esac; done
+case "$url" in
+  *"/services/search/jobs/"*"/results?"*) printf '{"results":[{"n":"%s"}]}' "${FAKE_N:-0}" ;;
+  *) printf '{"sid":"fakesid"}' ;;
+esac
+EOF
+    chmod +x "$cstub"
+    # fake splunk binary: log roll POSTs; from call #2 create a legacy dir
+    stub="$base/bin/splunk"
+    cat > "$base/bin/splunk-stub-gen" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$base/roll.log"
+# Count ONLY roll POSTs (the CLI's log() also delivers audit events via
+# 'add oneshot' through the same stub - those must not trigger the retry
+# bookkeeping or the legacy-dir creation).
+case "\$1" in
+  _internal)
+    n=\$(cat "$base/rollcount" 2>/dev/null || echo 0)
+    n=\$((n + 1))
+    printf '%s\n' "\$n" > "$base/rollcount"
+    if [ "\$n" -ge 2 ]; then mkdir -p "$fx/bucket_roller/db/db_1700000000_5_6"; fi
+    ;;
+esac
+exit 0
+EOF
+    chmod +x "$base/bin/splunk-stub-gen"
+    cp "$base/bin/splunk-stub-gen" "$stub"
+    : > "$base/roll.log"; printf '0\n' > "$base/rollcount"
+
+    # (a) retry path: first roll yields no legacy dir, second creates it
+    rc=0
+    (
+        export FAKE_N=5
+        export PATH="$base/bin:$PATH"
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller"
+        set +eu
+        SPLUNK_DB="$fx"
+        ROLL_WAIT=1
+        BUCKET_ROLLER_TEST_RETRY_WAIT=0
+        SPLUNK_USER="$(id -un)"   # force the direct-exec branch (dev box != splunk)
+        SPLUNK_BIN="$stub"
+        LOG_FILE="$log"
+        ONESHOT_SPOOL_DIR="$base/spool"
+        : > "$base/spool/oneshot.ndjson"
+        test_mode_ensure_legacy_buckets "bucket_roller"
+    ) || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  (a) ensure rc %d (want 0); log:\n%s\n' "$rc" "$(cat "$log")" >&2; return 1; }
+    local rolls
+    rolls="$(grep -c 'roll-hot-buckets' "$base/roll.log" 2>/dev/null | head -1)"
+    [[ "$rolls" =~ ^[0-9]+$ ]] || rolls=0
+    [[ "$rolls" -ge 2 ]] || { printf '  (a) retry path not exercised: %d roll POSTs\n' "$rolls" >&2; return 1; }
+    grep -q "ingestion verified - 5 testdata" "$log" || { printf '  (a) no ingestion-verified line\n' >&2; return 1; }
+
+    # (b)+(c) zero indexed events => diagnostics; final zero => ERROR text
+    : > "$base/roll.log"; printf '0\n' > "$base/rollcount"
+    rm -rf "$fx"/bucket_roller/db; mkdir -p "$fx/bucket_roller/db"
+    : > "$log"
+    rc=0
+    (
+        export FAKE_N=0
+        export PATH="$base/bin:$PATH"
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller"
+        set +eu
+        SPLUNK_DB="$fx"
+        ROLL_WAIT=1
+        BUCKET_ROLLER_TEST_RETRY_WAIT=0
+        SPLUNK_USER="$(id -un)"   # force the direct-exec branch (dev box != splunk)
+        SPLUNK_BIN="$base/bin/splunk-stub-never"
+        cat > "$SPLUNK_BIN" <<EOG
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$base/roll.log"
+exit 0
+EOG
+        chmod +x "$SPLUNK_BIN"
+        LOG_FILE="$log"
+        ONESHOT_SPOOL_DIR="$base/spool"
+        printf '{"x":1}\n' > "$base/spool/oneshot.ndjson"
+        test_mode_ensure_legacy_buckets "bucket_roller"
+    ) || rc=$?
+    [[ $rc -ne 0 ]] || { printf '  (c) final zero did not fail\n' >&2; return 1; }
+    grep -q "ZERO events with sourcetype=bucket_roller:testdata" "$log" || { printf '  (b) no zero-event diagnostic\n' >&2; return 1; }
+    grep -q "spool lines=1" "$log" || { printf '  (b) no spool diagnostic\n' >&2; return 1; }
+    grep -q "STILL 0 legacy-format bucket dirs after seeding + 3 roll attempts" "$log" \
+        || { printf '  (c) no final-zero ERROR\n' >&2; return 1; }
+    grep -q "roll-hot-buckets -method POST" "$log" || grep -q "_internal call /data/indexes/bucket_roller/roll-hot-buckets" "$base/roll.log" \
+        || { printf '  (c) roll attempts not logged\n' >&2; return 1; }
+    return 0
+}
+
+run_test "42. test-mode bucket generation: retry + zero-event diagnostics + ERROR" test_testmode_bucket_generation
+
+# ----------------------------------------------------------------------------
+# Test 43: resolve_splunk_home detection order + validation (v2.6.0 fast-ship)
+#   app-relative (fake tree), env precedence, explicit-override precedence,
+#   invalid-candidate rejection, none-valid error text.
+# ----------------------------------------------------------------------------
+test_splunk_home_detection() {
+    local base="$TMPDIR_TEST/sh-detect" fx ok rc out err
+    rm -rf "$base"; mkdir -p "$base"/{rel/etc/apps/bucket_roller/bin,ok/etc,ok/bin,empty}
+    # valid fake Splunk base dir
+    printf 'guid = test\n' > "$base/ok/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$base/ok/bin/splunk"; chmod +x "$base/ok/bin/splunk"
+    # (1) app-relative: APP_ROOT/../.. = $base/rel ; make rel a valid base dir
+    mkdir -p "$base/rel/etc" "$base/rel/bin"
+    printf 'guid = rel\n' > "$base/rel/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$base/rel/bin/splunk"; chmod +x "$base/rel/bin/splunk"
+    rc=0; out="$(env -u BUCKET_ROLLER_SPLUNK_HOME -u SPLUNK_HOME HOME="$base/empty" \
+        bash -c 'source "'"$APP_DIR"'/bin/bucket-roller"; set +eu; APP_ROOT="'"$base"'/rel/etc/apps/bucket_roller"; resolve_splunk_home ""' 2>&1)" || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  (1) app-relative rc %d: %s\n' "$rc" "$out" >&2; return 1; }
+    [[ "${out%%$'\t'*}" == "$base/rel" ]] || { printf '  (1) got %s\n' "$out" >&2; return 1; }
+    [[ "$out" == *"app-relative"* ]] || { printf '  (1) source missing: %s\n' "$out" >&2; return 1; }
+
+    # (2) env precedence: BUCKET_ROLLER_SPLUNK_HOME (valid) beats app-relative
+    rc=0; out="$(env -u SPLUNK_HOME BUCKET_ROLLER_SPLUNK_HOME="$base/ok" HOME="$base/empty" \
+        bash -c 'source "'"$APP_DIR"'/bin/bucket-roller"; set +eu; APP_ROOT="'"$base"'/rel/etc/apps/bucket_roller"; resolve_splunk_home ""' 2>&1)" || rc=$?
+    [[ $rc -eq 0 && "${out%%$'\t'*}" == "$base/ok" && "$out" == *"BUCKET_ROLLER_SPLUNK_HOME"* ]] \
+        || { printf '  (2) env precedence failed: rc=%d %s\n' "$rc" "$out" >&2; return 1; }
+
+    # (3) explicit override beats env
+    rc=0; out="$(env -u SPLUNK_HOME BUCKET_ROLLER_SPLUNK_HOME="$base/ok" HOME="$base/empty" \
+        bash -c 'source "'"$APP_DIR"'/bin/bucket-roller"; set +eu; resolve_splunk_home "'"$base"'/rel"' 2>&1)" || rc=$?
+    [[ $rc -eq 0 && "${out%%$'\t'*}" == "$base/rel" && "$out" == *"explicit"* ]] \
+        || { printf '  (3) override precedence failed: rc=%d %s\n' "$rc" "$out" >&2; return 1; }
+
+    # (4) invalid candidates rejected: APP_ROOT tree WITHOUT instance.cfg falls
+    #     through; nothing valid on this box => rc 1 + tried-list on stderr
+    rc=0; err="$(env -u SPLUNK_HOME -u BUCKET_ROLLER_SPLUNK_HOME HOME="$base/empty" \
+        bash -c 'source "'"$APP_DIR"'/bin/bucket-roller"; set +eu; APP_ROOT="'"$base"'/empty/etc/apps/bucket_roller"; resolve_splunk_home "" 2>&1 >/dev/null' )" || rc=$?
+    [[ $rc -eq 1 ]] || { printf '  (4) expected rc 1, got %d\n' "$rc" >&2; return 1; }
+    printf '%s' "$err" | grep -q "no valid Splunk base dir" || { printf '  (4) no error text: %s\n' "$err" >&2; return 1; }
+    printf '%s' "$err" | grep -q "$base/empty" \
+        || { printf '  (4) tried-list missing app-relative entry: %s\n' "$err" >&2; return 1; }
+
+    # (5) invalid instance.cfg-less candidate is SKIPPED, next valid wins:
+    #     env SPLUNK_HOME invalid + app-relative valid => app-relative wins
+    rc=0; out="$(env -u BUCKET_ROLLER_SPLUNK_HOME SPLUNK_HOME="$base/empty" HOME="$base/empty" \
+        bash -c 'source "'"$APP_DIR"'/bin/bucket-roller"; set +eu; APP_ROOT="'"$base"'/rel/etc/apps/bucket_roller"; resolve_splunk_home ""' 2>&1)" || rc=$?
+    [[ $rc -eq 0 && "${out%%$'\t'*}" == "$base/rel" ]] \
+        || { printf '  (5) invalid env candidate not skipped: rc=%d %s\n' "$rc" "$out" >&2; return 1; }
+    return 0
+}
+
+run_test "43. resolve_splunk_home order + validation + error text" test_splunk_home_detection
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

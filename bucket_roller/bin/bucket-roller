@@ -697,6 +697,93 @@ roll_hot_buckets() {
     wait_for_roll "$index"
 }
 
+# test_mode_indexed_count INDEX -> number of events indexed with
+# sourcetype=bucket_roller:testdata in INDEX; prints -1 when the count could
+# NOT be determined (no curl / local REST unreachable). Local management REST
+# on localhost needs no auth for local requests (verified on 9.2.1), so this
+# works for any user that can reach the instance. Pure sed/grep parsing (no
+# python dependency on the target host).
+test_mode_indexed_count() {
+    local idx="$1" sid n body
+    command -v curl >/dev/null 2>&1 || { printf -- '-1\n'; return 0; }
+    body="$(curl -sk -m 10 https://localhost:8089/services/search/jobs \
+        --data-urlencode "search=search index=$idx sourcetype=bucket_roller:testdata | stats count as n" \
+        --data-urlencode output_mode=json --data-urlencode earliest_time=0 2>/dev/null)" || body=""
+    sid="$(printf '%s' "$body" | sed -n 's/.*"sid"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+    [[ -n "$sid" ]] || { printf -- '-1\n'; return 0; }
+    sleep 2
+    body="$(curl -sk -m 15 "https://localhost:8089/services/search/jobs/$sid/results?output_mode=json" 2>/dev/null)" || body=""
+    n="$(printf '%s' "$body" | sed -n 's/.*"n"[[:space:]]*:[[:space:]]*"\{0,1\}\(-\{0,1\}[0-9]\+\)"\{0,1\}.*/\1/p' | head -1)"
+    [[ "$n" =~ ^-?[0-9]+$ ]] || n=-1
+    printf '%s\n' "$n"
+}
+
+# test_mode_roll_post INDEX -> POST roll-hot-buckets via run_splunk; returns
+# the POST rc to the caller WITHOUT aborting it (callers use it in `if !`).
+test_mode_roll_post() {
+    local idx="$1"
+    run_splunk "_internal call /data/indexes/${idx}/roll-hot-buckets -method POST"
+}
+
+# test_mode_ensure_legacy_buckets INDEX
+# v2.6.0 reliability (user-reported: "test data gen doesnt generate any
+# buckets"): after seeding, (a) VERIFY ingestion actually happened (indexed
+# testdata event count via local REST); 0 => actionable WARN/ERROR diagnosing
+# the oneshot path (spool lines, Splunk up?, db/ writable). (b) events indexed
+# but legacy buckets still 0 => retry roll-hot-buckets up to 3 attempts with
+# waits, re-polling hot_v1_* disappearance each time. (c) STILL 0 => clear
+# ERROR with exactly what was tried, the current index state (hot dirs, db/
+# listing, Splunk up?, spool) and the manual trigger command. Never silent-
+# zero. Returns 0 when legacy buckets are present, 1 otherwise.
+test_mode_ensure_legacy_buckets() {
+    local idx="$1" indexed attempt legacy hot splunk_up wait_s="${BUCKET_ROLLER_TEST_RETRY_WAIT:-}"
+    if [[ -z "$wait_s" ]]; then
+        wait_s=10   # harness/test knob keeps suite fast; default respects ROLL_WAIT
+        if [[ "$ROLL_WAIT" -gt 10 ]]; then wait_s="$ROLL_WAIT"; fi
+    fi
+    indexed="$(test_mode_indexed_count "$idx")"
+    if [[ "$indexed" -eq 0 ]]; then
+        local spool_lines dbw
+        spool_lines="$(wc -l < "${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot.ndjson" 2>/dev/null || printf '0')"
+        splunk_up=down
+        if curl -sk -m 5 https://localhost:8089/services/server/info >/dev/null 2>&1; then splunk_up=up; fi
+        dbw=no
+        if [[ -d "$SPLUNK_DB/$idx/db" && -w "$SPLUNK_DB/$idx/db" ]]; then dbw=yes; fi
+        log ERROR test_verify "index ${idx}: ZERO events with sourcetype=bucket_roller:testdata indexed after seeding. State: oneshot spool lines=${spool_lines} (undelivered events), Splunk ${splunk_up}, db/ dir writable=${dbw}. spool>0 => the oneshot delivery failed earlier (see WARN lines; events drain on a later successful run); Splunk down => seeding cannot deliver until it is up; db not writable => check ownership of ${SPLUNK_DB}/${idx}." "$idx"
+        echo "ERROR: test-mode seeding for index '${idx}' produced ZERO indexed testdata events (spool=${spool_lines} lines, Splunk ${splunk_up}, db writable=${dbw}). See log lines above; events are never lost silently - undelivered lines sit in ${ONESHOT_SPOOL_DIR:-<app>/state/spool}/oneshot.ndjson." >&2
+    elif [[ "$indexed" -lt 0 ]]; then
+        log WARN test_verify "index ${idx}: indexed testdata event count could NOT be determined (curl/local REST unavailable); continuing with roll verification anyway" "$idx"
+    else
+        log INFO test_verify "index ${idx}: ingestion verified - ${indexed} testdata event(s) indexed" "$idx"
+    fi
+    for attempt in 1 2 3; do
+        legacy="$(count_legacy_buckets "$idx")"
+        if [[ "$legacy" -gt 0 ]]; then
+            log INFO test_verify "index ${idx}: ${legacy} legacy-format bucket dir(s) present (roll attempt ${attempt})" "$idx"
+            return 0
+        fi
+        if [[ "$attempt" -eq 3 ]]; then break; fi
+        hot="$(count_hot_buckets "$idx")"
+        log WARN test_verify "index ${idx}: 0 legacy buckets after attempt ${attempt} (hot_v1_* dirs=${hot}); retrying roll-hot-buckets in ${wait_s}s (attempt $((attempt + 1))/3)" "$idx"
+        if ! test_mode_roll_post "$idx"; then
+            log WARN test_verify "index ${idx}: roll-hot-buckets POST failed on attempt ${attempt}; will retry" "$idx"
+        fi
+        wait_for_roll "$idx" || true
+        sleep "$wait_s"
+    done
+    # final zero: clear ERROR with the exact state + manual trigger command
+    local dblist spool_lines splunk_up
+    hot="$(count_hot_buckets "$idx")"
+    dblist="$(find "$SPLUNK_DB/$idx/db" -mindepth 1 -maxdepth 1 -printf '%f ' 2>/dev/null | cut -c1-200)" || dblist=""
+    [[ -n "$dblist" ]] || dblist="(empty or db/ not readable by the current user)"
+    spool_lines="$(wc -l < "${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot.ndjson" 2>/dev/null || printf '0')"
+    splunk_up=down
+    if curl -sk -m 5 https://localhost:8089/services/server/info >/dev/null 2>&1; then splunk_up=up; fi
+    log ERROR test_verify "index ${idx}: STILL 0 legacy-format bucket dirs after seeding + 3 roll attempts. Tried: roll-hot-buckets POST (3x, ${wait_s}s waits) on top of per-cycle rolls. State: indexed testdata events=${indexed}, hot_v1_* dirs=${hot}, db/ first entries: ${dblist}, Splunk ${splunk_up}, oneshot spool lines=${spool_lines}. Manual trigger (as splunk user): su - splunk -c '${SPLUNK_BIN} _internal call /data/indexes/${idx}/roll-hot-buckets -method POST'; if events are missing too, re-run test mode once Splunk is confirmed up (undelivered oneshot lines drain from the spool)." "$idx"
+    echo "ERROR: index '${idx}' still has 0 legacy buckets after 3 roll attempts (hot dirs=${hot}; db/ entries: ${dblist}; Splunk ${splunk_up}). Manual trigger: su - splunk -c '${SPLUNK_BIN} _internal call /data/indexes/${idx}/roll-hot-buckets -method POST'. See log for the full state dump." >&2
+    return 1
+}
+
 # wait_for_roll INDEX
 # Polls until no hot_v1_* dirs remain in db/ (see count_hot_buckets for the
 # doc citation + inference label). Conservative fallback per spec: if hot
@@ -1113,11 +1200,71 @@ declare -a CFG_EXCLUDE_LIST=()
 
 truthy() { [[ "$1" =~ ^([1yY]|true|TRUE|yes|on)$ ]]; }
 
+# validate_splunk_home DIR -> 0 when DIR looks like a Splunk base dir:
+# etc/instance.cfg present AND bin/splunk executable. (v2.6.0 fast-ship.)
+validate_splunk_home() {
+    local d="$1"
+    [[ -n "$d" && -f "$d/etc/instance.cfg" && -x "$d/bin/splunk" ]]
+}
+
+# resolve_splunk_home [OVERRIDE] -> prints "<dir><TAB><source>" for the first
+# VALID candidate; rc 1 + empty output when nothing validates (stderr lists
+# what was tried). Detection order (v2.6.0 fast-ship "grab splunk install dir
+# automatically"): explicit override > env BUCKET_ROLLER_SPLUNK_HOME > env
+# SPLUNK_HOME > app-relative APP_ROOT/../.. (normal self-contained deploy) >
+# running splunkd process path (/proc/<pid>/exe) > common defaults.
+# INVALID candidates are rejected, not fatal: the next one is tried.
+resolve_splunk_home() {
+    local override="${1:-}" cand src tried="" pid binpath
+    local -a cands=()
+    if [[ -n "$override" ]]; then cands+=("$override|explicit flag/option"); fi
+    if [[ -n "${BUCKET_ROLLER_SPLUNK_HOME:-}" ]]; then cands+=("$BUCKET_ROLLER_SPLUNK_HOME|env BUCKET_ROLLER_SPLUNK_HOME"); fi
+    if [[ -n "${SPLUNK_HOME:-}" ]]; then cands+=("$SPLUNK_HOME|env SPLUNK_HOME"); fi
+    cands+=("$APP_ROOT/../../..|app-relative APP_ROOT/../../..")
+    pid="$(pgrep -x splunkd 2>/dev/null | head -1 || true)"   # rc 1 when none: not an error
+    if [[ -n "$pid" ]]; then
+        binpath="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+        if [[ -n "$binpath" ]]; then
+            cand="$(dirname "$(dirname "$binpath")")"
+            cands+=("$cand|running splunkd process /proc/$pid/exe")
+        fi
+    fi
+    cands+=("/opt/splunk|default /opt/splunk")
+    cands+=("/opt/splunkforwarder|default /opt/splunkforwarder")
+    if [[ -n "${HOME:-}" ]]; then cands+=("$HOME/splunk|default \$HOME/splunk"); fi
+    for cand in "${cands[@]}"; do
+        src="${cand#*|}"; cand="${cand%%|*}"
+        if [[ -n "$cand" ]]; then
+            cand="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
+            tried+="  - ${cand} (${src})"
+            if validate_splunk_home "$cand"; then
+                printf '%s\t%s\n' "$cand" "$src"
+                return 0
+            fi
+        else
+            tried+="  - (empty candidate) (${src})"
+        fi
+        tried+=$'\n'
+    done
+    printf 'resolve_splunk_home: no valid Splunk base dir (need etc/instance.cfg + bin/splunk). Tried:%s\n' "$tried" >&2
+    return 1
+}
+
 resolve_options() {
-    # SPLUNK_HOME
-    if [[ -n "${FLAG_SPLUNK_HOME:-}" ]]; then SPLUNK_HOME="$FLAG_SPLUNK_HOME"
-    elif [[ -n "${BUCKET_ROLLER_SPLUNK_HOME:-}" ]]; then SPLUNK_HOME="$BUCKET_ROLLER_SPLUNK_HOME"
-    elif [[ -n "${CFG_SPLUNK_HOME:-}" ]]; then SPLUNK_HOME="$CFG_SPLUNK_HOME"
+    # SPLUNK_HOME: explicit flag wins; config next (when valid); otherwise
+    # auto-detect on-instance (env / app-relative / splunkd process / defaults).
+    local _sh_src="" _sh=""
+    if [[ -n "${FLAG_SPLUNK_HOME:-}" ]]; then SPLUNK_HOME="$FLAG_SPLUNK_HOME"; _sh_src="flag --splunk-home"
+    elif [[ -n "${CFG_SPLUNK_HOME:-}" ]] && validate_splunk_home "$CFG_SPLUNK_HOME"; then
+        SPLUNK_HOME="$CFG_SPLUNK_HOME"; _sh_src="config splunk_home"
+    else
+        if _sh="$(resolve_splunk_home "")"; then
+            SPLUNK_HOME="${_sh%%$'\t'*}"; _sh_src="${_sh#*$'\t'}"
+            log INFO splunk_home "Splunk base dir auto-detected: ${SPLUNK_HOME} via ${_sh_src}"
+        else
+            echo "ERROR: could not detect a valid Splunk base dir (need etc/instance.cfg + bin/splunk); pass --splunk-home /opt/splunk explicitly." >&2
+            exit 2
+        fi
     fi
     SPLUNK_DB="${SPLUNK_HOME}/var/lib/splunk"
     SPLUNK_BIN="${SPLUNK_HOME}/bin/splunk"
@@ -1687,7 +1834,7 @@ hec_post_testdata() {
 # NO suffix stripping, NO Splunk stop/start anywhere (ingest + roll are
 # online). NEVER creates indexes. Dry-run prints the plan only.
 run_test_mode() {
-    local idx cycle e seq_total=0
+    local idx cycle e seq_total=0 verify_failed=0
     # v2.6.0: ingestion is mode-aware - HEC (configured/discovered) keeps
     # priority as the OPTIONAL remote path; the DEFAULT is on-instance
     # `splunk add oneshot` (zero config, splunk user, no auth needed).
@@ -1780,10 +1927,22 @@ run_test_mode() {
                     break
                 fi
             fi
-            roll_hot_buckets "$idx"   # existing helper: POST roll-hot-buckets + settle wait
+            # v2.6.0 reliability: a failing roll POST must NOT abort the seed
+            # loop (the ensure step below retries with diagnostics); keep the
+            # per-cycle roll best-effort here.
+            if ! test_mode_roll_post "$idx"; then
+                log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS}: roll-hot-buckets POST failed for ${idx}; ensure step will retry" "$idx"
+            fi
+            wait_for_roll "$idx" || true
             sleep 2                   # brief settle between cycles
             log INFO test_seed "cycle ${cycle}/${TEST_BUCKETS} done for index ${idx}" "$idx"
         done
+        # v2.6.0 reliability: verify ingestion + roll retries + clear ERROR on
+        # final zero (never silent-zero); failures collected, not aborting here
+        # so every selected index gets the same treatment.
+        if ! test_mode_ensure_legacy_buckets "$idx"; then
+            verify_failed=1
+        fi
     done
 
     # Post-seed summary: legacy-format bucket dirs the seed produced (same
@@ -1796,6 +1955,15 @@ run_test_mode() {
     done
     if [[ $DRY_RUN -eq 1 ]]; then
         echo -e "${GREEN}${BOLD}Dry run - plan only, nothing seeded.${NC}"
+    elif [[ $verify_failed -eq 1 ]]; then
+        # Never silent-zero: verification/roll failed for >=1 index. The ERROR
+        # lines above state exactly what was tried and the current state.
+        echo -e "${RED}${BOLD}Test-mode verification FAILED for at least one index.${NC} See the ERROR lines above (ingestion count, roll attempts, bucket-dir state, manual trigger command)." >&2
+        echo "Fix the reported state and re-run test mode; undelivered oneshot lines are spooled (never lost)." >&2
+        EXIT_STATUS=1
+        RUN_END_LOGGED=1
+        HEC_EVENT_EXTRA=""
+        exit 1
     else
         echo -e "${GREEN}${BOLD}Test seeding complete.${NC} Legacy-format buckets per index: ${summary% }"
         echo "Next step: start the migration from the app (Bucket Roller -> Start Migration) or run the CLI."

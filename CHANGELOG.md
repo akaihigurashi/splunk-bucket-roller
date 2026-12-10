@@ -57,10 +57,31 @@ the ingestion rework (oneshot default, HEC optional).
   possible: Simple XML ships no JS on this build). `<nav>` tags are avoided in
   views — the 9.2 sanitizer strips them (verified live); the nav is a
   `div role="navigation"`. `nav/default.xml` stays valid for deep links.
-- **Version:** `SCRIPT_VERSION` + `app.conf` → 2.6.0. Tests: 41 passed (new:
-  37 setup-CSC actions/status, 38 CSC test-mode validation + job schema,
-  39 worker test-mode argv passthrough + knob re-validation, 40 nav markup
-  guard). Suite: 42 passed incl. the fix below.
+- **Reliable test-mode bucket generation (fast-ship):** after seeding, test
+  mode now (a) VERIFIES ingestion via the local management REST (indexed
+  `bucket_roller:testdata` count; zero => actionable ERROR diagnosing spool /
+  Splunk-up / db-writable), (b) retries roll-hot-buckets up to 3 attempts with
+  waits + hot-dir re-polling when legacy buckets are still 0, (c) on final
+  zero emits a clear ERROR with the exact tried steps, index state (hot dirs,
+  db/ entries, Splunk up?, spool lines) and the manual trigger command -
+  never silent-zero; the run exits 1 with a loud summary. A failing roll POST
+  no longer aborts the seed loop. Tests 42 (retry path / zero-event
+  diagnostics / final-zero ERROR) added.
+- **Splunk base dir auto-detection (fast-ship):** `resolve_splunk_home`
+  (CLI + worker fallback) - explicit flag/option > env `BUCKET_ROLLER_SPLUNK_HOME`
+  > env `SPLUNK_HOME` > app-relative `APP_ROOT/../../..` > running splunkd
+  process path (`/proc/<pid>/exe`) > `/opt/splunk`, `/opt/splunkforwarder`,
+  `$HOME/splunk`; validation = `etc/instance.cfg` + executable `bin/splunk`;
+  invalid candidates are skipped, none-valid => clear ERROR listing what was
+  tried. Worker: empty job `splunk_home` => worker flag (trusted) or validated
+  default wins, else on-instance detection at job execution. New
+  `bucket_roller_setup -action detect` prints the resolved dir + source.
+  Tests 43 (order / precedence / rejection / error text) + test 37 extended.
+- **Version:** `SCRIPT_VERSION` + `app.conf` → 2.6.0. Suite: 44 passed (new
+  since v2.5.0 draft: 37 setup-CSC actions/status (+detect), 38 CSC test-mode
+  validation + job schema, 39 worker test-mode argv passthrough, 40 nav
+  markup guard, 41 run_splunk binary-prefix regression, 42 test-mode bucket
+  generation reliability, 43 splunk-home detection order).
 - **Fix (live bug):** `run_splunk`'s direct-exec branch (running as the
   splunk user) executed the bare subcommand without prepending `$SPLUNK_BIN`,
   so splunkd subcommands died with "_internal: command not found" and the
