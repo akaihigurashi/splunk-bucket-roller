@@ -59,6 +59,35 @@
        buckets 0". All dbinspect panels use "<earliest>0</earliest>" (all time);
        <refresh> still re-runs them so numbers track live state. The two trend
        panels query the snapshot index (real time-series) and keep -7d. -->
+  <!-- ================= Row 0: custom nav band =================
+       v2.8.1: moved to the TOP band like the other five views. It used to
+       ride the bottom html panel (test 24 pinned rows[0] to the verdict
+       row), which put the nav ~1600px down a 2000px page - invisible on
+       arrival. Test 24 now skips nav rows when it looks for the verdict. -->
+  <row>
+    <panel>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <div class="br-nav" role="navigation" aria-label="Bucket Roller">
+          <a class="br-nav-brand" href="/app/bucket_roller/overview" aria-label="calaguard">
+            <img class="br-nav-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          </a>
+          <div class="br-nav-pills">
+            <a class="br-nav-pill" href="/app/bucket_roller/overview">overview</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/start_migration">start migration</a>
+            <a class="br-nav-pill active" href="/app/bucket_roller/migration_progress">progress</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/run_history">run history</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/audit">audit</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
+          </div>
+          <div class="br-nav-meta">
+            <span class="br-nav-version">v2.8.1</span>
+            <a class="br-nav-home" href="/en-US">splunk home</a>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
   <!-- ================= Row 1: the verdict (single values) ================= -->
   <row>
     <panel>
@@ -342,27 +371,8 @@
       <title>Historical tracking &amp; v1-compatible snippet</title>
       <html>
         <style>@import url("/static/app/bucket_roller/application.css");</style>
-        <!-- v2.6.0 custom nav (steer 8). NOTE: it lives in THIS panel, not a
-             top row of its own: test 24 requires rows[0] to be the verdict
-             row (>=5 single panels), so the nav rides the existing html
-             panel here. The other five views carry it as their top band. -->
-        <div class="br-nav" role="navigation" aria-label="Bucket Roller">
-          <a class="br-nav-brand" href="/app/bucket_roller/overview" aria-label="calaguard">
-            <img class="br-nav-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
-          </a>
-          <div class="br-nav-pills">
-            <a class="br-nav-pill" href="/app/bucket_roller/overview">overview</a>
-            <a class="br-nav-pill" href="/app/bucket_roller/start_migration">start migration</a>
-            <a class="br-nav-pill active" href="/app/bucket_roller/migration_progress">progress</a>
-            <a class="br-nav-pill" href="/app/bucket_roller/run_history">run history</a>
-            <a class="br-nav-pill" href="/app/bucket_roller/audit">audit</a>
-            <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
-          </div>
-          <div class="br-nav-meta">
-            <span class="br-nav-version">v2.8.0</span>
-            <a class="br-nav-home" href="/en-US">splunk home</a>
-          </div>
-        </div>
+        <!-- v2.8.1: the custom nav band moved to Row 0 (top band, like the
+             other five views); this panel keeps only its content. -->
         <p><strong>Trend (shipped):</strong> the two charts above read a scheduled snapshot -
         <code class="br-mono">default/savedsearches.conf</code> runs the per-index replication
         counts every 10 minutes and stores them via <code class="br-mono">| collect</code> into

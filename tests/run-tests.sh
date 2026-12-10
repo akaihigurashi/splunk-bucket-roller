@@ -1100,7 +1100,13 @@ import sys, xml.etree.ElementTree as ET
 root = ET.parse(sys.argv[1]).getroot()
 rows = root.findall('row')
 assert rows, "no rows"
-# Row 1 must be the verdict row: single-value panels mentioning status/% complete.
+# v2.8.1: every view carries the nav band as its TOP row; migration_progress
+# used to ride it in the bottom html panel (nav ~1600px down the page). Skip
+# any nav row - the verdict row is the first CONTENT row.
+rows = [r for r in rows if 'class="br-nav"' not in ET.tostring(r, encoding='unicode')]
+assert rows, "no content rows"
+# Row 1 (first content row) must be the verdict row: single-value panels
+# mentioning status/% complete.
 first_panels = rows[0].findall('panel')
 singles = [p for p in first_panels if p.find('single') is not None]
 assert len(singles) >= 5, "verdict row needs >=5 single-value panels"
@@ -1114,6 +1120,21 @@ assert '1000' in titles or 'truncat' in (root.findtext('.') or '').lower() or 'S
 assert 'bucket_roller_snapshot' in all_text and 'bucket_roller:snapshot' in all_text
 # v1-compatible snippet kept.
 assert 'dbinspect' in all_text and 'indexer_count' in all_text
+print("ok")
+PYEOF
+    # v2.8.1 guard: the FIRST row of EVERY view is the nav band (regression
+    # catch: migration_progress regressed to a bottom-riding nav once, which
+    # put it ~1600px down the page - invisible on arrival).
+    python3 - "$APP_DIR/default/data/ui/views" <<'PYEOF' || return 1
+import sys, os, xml.etree.ElementTree as ET
+d = sys.argv[1]
+for fn in sorted(os.listdir(d)):
+    if not fn.endswith('.xml'):
+        continue
+    root = ET.parse(os.path.join(d, fn)).getroot()
+    rows = root.findall('row')
+    assert rows and 'br-nav' in ET.tostring(rows[0], encoding='unicode'), \
+        fn + ': first row is not the nav band'
 print("ok")
 PYEOF
     local audit="$APP_DIR/default/data/ui/views/audit.xml"
@@ -2508,6 +2529,20 @@ sys.stdout.write(s)' "$APP_DIR/appserver/static/js/setup.js" \
         || { printf '  run_history lost the skipped-indexes panel\n' >&2; return 1; }
     grep -qF 'not recorded - pre-v2.7.1' "$rh" \
         || { printf '  run_history skipped panel lacks the honest fallback marker\n' >&2; return 1; }
+    # v2.8.1 layout guards (steer: migration_progress tile-row collapse + page
+    # horizontal scroll). Root-cause selectors to keep present: Splunk floats
+    # dashboard cells with inline %-widths + content-box, so the .dashboard-cell
+    # padding needs border-box math, and Splunk's body min-width:960px must be
+    # zeroed or every view scrolls horizontally below 960px.
+    local css="$APP_DIR/appserver/static/application.css"
+    grep -qF 'body.dashboard-dashboardpage { min-width: 0 !important; }' "$css" \
+        || { printf '  application.css lost the body min-width zeroing (page scroll guard)\n' >&2; return 1; }
+    grep -qF '.dashboard-body *, .dashboard-body *::before, .dashboard-body *::after {' "$css" \
+        || { printf '  application.css lost the border-box guard for float percent-width cells\n' >&2; return 1; }
+    grep -qF 'box-sizing: border-box;' "$css" \
+        || { printf '  application.css lost box-sizing: border-box\n' >&2; return 1; }
+    grep -qF '@media (max-width: 960px) {' "$css" \
+        || { printf '  application.css lost the narrow-window cell stack guard\n' >&2; return 1; }
     return 0
 }
 

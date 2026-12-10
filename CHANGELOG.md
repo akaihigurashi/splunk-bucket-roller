@@ -1,5 +1,34 @@
 # Changelog
 
+## v2.8.1
+
+Layout fixes (steer 2026-12-10: migration_progress tile row collapse +
+page-level horizontal scrollbar; root causes verified in lab DevTools):
+
+- **Page horizontal scroll on every view below 960px:** Splunk forces
+  `min-width: 960px` on the dashboard body. Zeroed
+  (`body.dashboard-dashboardpage { min-width: 0 !important; }`) - views
+  reflow instead of scrolling; gradient stays full-bleed.
+- **migration_progress tile row:** Splunk lays dashboard cells out as FLOATS
+  with inline %-widths and CONTENT-BOX sizing, so the app's
+  `.dashboard-cell { padding: 0 8px }` added 16px to every cell rect -
+  7 cells x (14.2857% + 16px) overflowed the row and the floats wrapped
+  (headings squeezed to mid-word wraps). Fix: `box-sizing: border-box` on all
+  dashboard-body descendants (the % widths now include the padding: cells
+  share the row evenly at any width) + `overflow-wrap: break-word` on panel
+  titles/labels for graceful narrow-window wrapping. Below a 960px window
+  Splunk's own stack loses to the inline %-width (measured: 14px overflow at
+  900px on migration_progress), so a ≤960px media query forces cells back to
+  full-width blocks - narrow windows wrap gracefully, no page scroll.
+- **migration_progress nav band:** the custom nav rode the BOTTOM html panel
+  (test 24 pinned `rows[0]` to the verdict row), putting it ~1600px down a
+  2000px page - invisible on arrival. Moved to its own top row (Row 0), like
+  the other five views; test 24 now skips nav rows when looking for the
+  verdict row, and a new guard asserts the FIRST row of every view is the
+  nav band.
+- Harness test 44 gains the width-regression guards (the two selectors above
+  must stay present in application.css).
+
 ## v2.8.0
 
 Stage-d colddb parity (steer 2026-12-10; folded out of the 2.7.x rounds and

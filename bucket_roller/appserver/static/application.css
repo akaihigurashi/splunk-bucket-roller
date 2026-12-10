@@ -630,6 +630,39 @@ body.dashboard-dashboardpage::before {
 .dashboard-body svg .highcharts-tooltip rect { fill: var(--surface-2) !important; }
 .dashboard-body svg .highcharts-tooltip text { fill: var(--ink) !important; }
 
+/* ---- v2.8.1 layout guards (steer 2026-12-10: migration_progress tile row
+    collapse + page-level horizontal scrollbar; root causes verified in the
+    lab DevTools, not guessed):
+    1. Splunk forces min-width: 960px on the dashboard body -> every view
+       scrolls horizontally below 960px. Zero it: views reflow instead.
+    2. Splunk lays dashboard cells out as FLOATS with inline %-widths and
+       CONTENT-BOX sizing; ANY padding on .dashboard-cell (ours: 0 8px) is
+       added to every cell's rect -> the row overflows its own width and the
+       floats wrap (migration_progress tile row: 7 x (14.2857% + 16px)).
+       border-box makes the % widths include our padding: cells share the
+       row evenly at any width. THIS IS THE SELECTOR PAIR TO GUARD:
+       .dashboard-cell padding + content-box floats.
+    3. narrow tiles wrap at word boundaries, never mid-word. ------------------ */
+body.dashboard-dashboardpage { min-width: 0 !important; }
+.dashboard-body *, .dashboard-body *::before, .dashboard-body *::after {
+  box-sizing: border-box;
+}
+.dashboard-body .panel-title,
+.dashboard-body .dashboard-element-title,
+.dashboard-body .single-value-label {
+  overflow-wrap: break-word;
+}
+/* v2.8.1: Splunk's responsive stack LOSES to the inline width:14.2857% on
+   dashboard cells (inline style beats stylesheet rules), so below the
+   breakpoint migration_progress kept 7 columns across and overflowed 14px at
+   a 900px window (measured). Force the stack: cells become full-width blocks. */
+@media (max-width: 960px) {
+  .dashboard-body .dashboard-row > .dashboard-cell {
+    float: none !important;
+    width: auto !important;
+  }
+}
+
 /* ---- reduced motion: silence every animation/transition ----------------- */
 @media (prefers-reduced-motion: reduce) {
   .br-header::before, .br-hero::before, .br-hero-accent, .br-nav::before,
