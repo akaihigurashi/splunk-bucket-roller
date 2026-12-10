@@ -25,6 +25,7 @@
         '<div class="kv"><span class="k">error</span><span class="v">' + s.stats.error + '</span></div>' +
         '<div class="kv"><span class="k">actions</span><span class="v">' + window.BR.esc(s.stats.actions) + '</span></div>' +
         '<div class="kv"><span class="k">last flush</span><span class="v">' + window.BR.esc(s.stats.lastFlush) + '</span></div>' +
+        '<div class="kv"><span class="k">local log</span><span class="v ' + (s.logState === "ok" ? "" : "warnv") + '">' + window.BR.esc(s.logState) + '</span></div>' +
         '<div class="hint" style="margin-top:10px">provenance keys (operator, requested_via, job_id) are additive since v2.2.0 — older events lack them; the local log remains the source of truth</div></section>' +
         '<section class="panel stats" style="animation-delay:.25s"><div class="ph"><h2>Host</h2><span class="sub">' + window.BR.esc(s.guardLabel) + '</span></div>' +
         '<div class="kv"><span class="k">disk free</span><span class="v">' + window.BR.esc(s.host.disk) + '</span></div>' +
@@ -38,6 +39,11 @@
       var reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
       var filter = "all";
       function fill(items) {
+        // m1 (v2.9.4): the pool is newest-first and the header says newest
+        // first -> APPEND, not prepend (prepend inverted the console). The 3 s
+        // refresh must not yank the scroll: preserve it across the repaint.
+        var sc = con.parentElement;
+        var st = sc ? sc.scrollTop : 0;
         con.innerHTML = "";
         items.forEach(function (it, i) {
           var d = document.createElement("div"); d.className = "line"; d.dataset.lv = it.level;
@@ -45,8 +51,9 @@
           else d.style.animationDelay = (i * 0.05).toFixed(2) + "s";
           d.innerHTML = '<span class="t">' + window.BR.esc(it.t) + '</span>  <span class="lv ' + it.level + '">' + window.BR.esc(it.level.toUpperCase()) + '</span>  <span class="r">' + window.BR.esc(it.runid) + '</span>  ' + window.BR.esc(it.msg);
           d.style.display = (filter === "all" || filter === it.level || (filter === "err" && it.level === "err")) ? "" : "none";
-          con.prepend(d);
+          con.appendChild(d);
         });
+        if (sc) sc.scrollTop = st;
       }
       fill(s.pool);
       var timer = setInterval(function () {
@@ -73,7 +80,15 @@
 
   function map(d) {
     var a = d.audit_stats.actions;
+    // m5 (v2.9.4): the handler distinguishes a missing log (first run not yet
+    // logged) from an unreadable one (permissions); surface it honestly.
+    var ls = d.log || { state: "unknown", lines: 0 };
+    var logState = ls.state === "ok" ? "ok · " + ls.lines + " lines (tail-bounded read)"
+      : ls.state === "missing" ? "missing - no run logged yet"
+      : ls.state === "unreadable" ? "unreadable - check file permissions"
+      : ls.state;
     return {
+      logState: logState,
       pool: d.audit,
       stats: { lines: d.audit_stats.lines, warn: d.audit_stats.warn, error: d.audit_stats.error,
         actions: "run_start " + a.run_start + " · run_end " + a.run_end + " · rolled " + a.rolled,

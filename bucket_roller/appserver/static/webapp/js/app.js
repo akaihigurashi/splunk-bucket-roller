@@ -35,9 +35,10 @@
     var why = err && err.message ? err.message : "unknown error";
     var extra = why === "session_expired" ? "session expired - sign-in bounce fired" :
       why.indexOf("http_") === 0 ? "endpoint answered " + why.slice(5) : why;
+    // n1 (v2.9.4): err.message can carry endpoint/URL text - escape it.
     return '<section class="panel red"><div class="ph"><h2>Data layer unavailable</h2><span class="sub">degraded state · no mock fallback</span></div>' +
       '<div class="hint" style="margin-top:0">The webapp reads its numbers from the app REST endpoint ' +
-      '(<span class="mono">' + esc(window.BRData.endpoint) + '</span>). ' + extra + '. ' +
+      '(<span class="mono">' + esc(window.BRData.endpoint) + '</span>). ' + esc(extra) + '. ' +
       'The local log (&lt;app&gt;/log/bucket_roller.log) remains the source of truth; retry or use the Simple-XML views.</div>' +
       '<div class="btnrow"><button class="btn ember" id="brretry">retry</button>' +
       '<a class="btn ghost" href="/en-US/app/bucket_roller/overview">Simple-XML views</a></div></section>';
@@ -51,7 +52,11 @@
     var seq = ++renderSeq;
     document.body.setAttribute("data-screen", route);
     document.querySelectorAll("#nav a[data-route]").forEach(function (a) {
-      a.classList.toggle("on", a.getAttribute("data-route") === route);
+      var on = a.getAttribute("data-route") === route;
+      a.classList.toggle("on", on);
+      // n4 (v2.9.4): expose the active route to AT, not just via colour.
+      if (on) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
     });
     document.title = scr.title || "calaguard · bucket roller";
 

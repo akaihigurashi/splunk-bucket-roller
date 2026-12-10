@@ -75,10 +75,15 @@ body{background:var(--bg);color:var(--ink);font-family:var(--sans);overflow:hidd
 @keyframes eglowpulse{0%,100%{opacity:1}50%{opacity:.55}}
 
 /* ---------- UI layer (recedes) ---------- */
-header{position:fixed;left:56px;top:44px;z-index:6;display:flex;align-items:center;gap:20px}
-header img{height:32px}
-header .lbl{font-family:var(--mono);font-size:12px;color:var(--dim);letter-spacing:.08em}
-
+/* ---------- overview art screen (void.html) ---------- */
+/* shell deviation: the mockup's art page has no nav band; the SPA shell keeps
+   #nav on every route and is the ONLY chrome - the mockup's own fixed art
+   header (wordmark line) is not rendered by the overview screen (v2.9.2:
+   stacking both showed two wordmarks live). Stats/labels/#recent below are
+   independently positioned, so they need no offset for the removed header.
+   (v2.9.4 n3: the mockup's header{}/header img{}/header .lbl{} rules went
+   with it - dead selectors, no screen renders a <header> anymore.) */
+#recent{position:fixed;right:64px;top:57%;z-index:5;width:470px;pointer-events:none}
 .st{position:fixed;z-index:5;pointer-events:none}
 .st .num{font-weight:700;letter-spacing:-.03em;line-height:.85;font-variant-numeric:tabular-nums}
 .st .cap{font-family:var(--mono);font-size:11px;color:var(--dim);letter-spacing:.09em;text-transform:uppercase;margin-top:8px}

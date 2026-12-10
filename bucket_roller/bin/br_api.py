@@ -39,6 +39,16 @@ except ImportError:  # pragma: no cover - unit-test / ast.parse path
     BaseRestHandler = object
 
 _GUARD_CACHE = [0.0, None]
+_SCAN_CACHE = [0.0, None]  # m4 (v2.9.4): the SPA polls every 3 s; a full
+                           # var/lib/splunk walk per poll is wasteful - same
+                           # 30 s TTL as the guard verdict.
+
+# m4 (v2.9.4): tail-bounded log read. The console polls every 3 s and only
+# ever shows the newest 40 lines + 7-day stats; reading a multi-MB log whole
+# on every poll is pointless. Last LOG_TAIL_BYTES, capped at LOG_MAX_LINES
+# parsed lines (newest kept).
+LOG_TAIL_BYTES = 4 * 1024 * 1024
+LOG_MAX_LINES = 20000
 
 
 def _version():
@@ -90,18 +100,53 @@ def _guard():
     return out
 
 
-def build_payload():
-    lines = []
+def _read_log():
+    """(state, lines) for <app>/log/bucket_roller.log.
+
+    m4 (v2.9.4): tail-bounded read (LOG_TAIL_BYTES from the end, partial
+    first line dropped; parsed lines capped at LOG_MAX_LINES, newest kept).
+    m5 (v2.9.4): "missing" (no log yet - first run not logged) is distinct
+    from "unreadable" (permissions); the SPA surfaces both honestly instead
+    of showing a bare empty state for either.
+    """
+    try:
+        size = os.path.getsize(LOG_FILE)
+    except FileNotFoundError:
+        return "missing", []
+    except OSError:
+        return "unreadable", []
     try:
         with open(LOG_FILE, errors="replace") as fh:
-            lines = lp.parse_lines(fh.read())
+            if size > LOG_TAIL_BYTES:
+                fh.seek(size - LOG_TAIL_BYTES)
+                fh.readline()  # drop the partial first line
+            text = fh.read()
     except OSError:
-        pass  # empty/missing log -> honest empty state in the SPA
+        return "unreadable", []
+    lines = lp.parse_lines(text)
+    if len(lines) > LOG_MAX_LINES:
+        lines = lines[-LOG_MAX_LINES:]
+    return "ok", lines
+
+
+def _scan(home):
+    """Candidate scan with a 30 s TTL (m4, v2.9.4)."""
+    if _SCAN_CACHE[1] and time.time() - _SCAN_CACHE[0] < 30:
+        return _SCAN_CACHE[1]
+    out = lp.scan_indexes(os.path.join(home, "var", "lib", "splunk"))
+    _SCAN_CACHE[0] = time.time()
+    _SCAN_CACHE[1] = out
+    return out
+
+
+def build_payload():
+    state, lines = _read_log()
     home = _splunk_home()
     return {
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "version": _version(),
-        "indexes": lp.scan_indexes(os.path.join(home, "var", "lib", "splunk")),
+        "log": {"state": state, "lines": len(lines)},
+        "indexes": _scan(home),
         "runs": lp.group_runs(lines),
         "audit": lp.audit_tail(lines, 40),
         "audit_stats": lp.audit_stats(lines),

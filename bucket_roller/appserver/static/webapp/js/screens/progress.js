@@ -25,10 +25,15 @@
         '<div class="sub">' + s.movedGb + ' GB of ' + s.totalGb + ' GB crossed over.<br>' + s.migrated + ' of ' + s.total + ' legacy buckets verified in colddb/.</div></div></div>' +
         '<style>@keyframes gsweep{from{stroke-dashoffset:527.8}to{stroke-dashoffset:' + off + '}}</style>' +
         '<div style="margin-top:18px">' +
-        '<div class="kv"><span class="k">verdict (live)</span><span class="v"> (…) IN PROGRESS — complete = migrated AND present on ≥ 1 server</span></div>' +
-        '<div class="kv"><span class="k">total / migrated / replicated</span><span class="v">' + s.total + ' · ' + s.migrated + ' · ' + s.replicated + '</span></div>' +
+        // m6 (v2.9.4) copy honesty: these counts come from the FILESYSTEM scan
+        // (GUID suffix in colddb/), not from any replication query - the old
+        // copy claimed "present on >= 1 server" / a snapshot-index source the
+        // webapp never reads. Replicated == migrated by construction, so the
+        // redundant third column is gone rather than implied-verified.
+        '<div class="kv"><span class="k">verdict</span><span class="v">filesystem scan — complete once GUID-suffixed in colddb/</span></div>' +
+        '<div class="kv"><span class="k">total / migrated</span><span class="v">' + s.total + ' · ' + s.migrated + '</span></div>' +
         '<div class="kv"><span class="k">pending</span><span class="v warnv">' + s.pending + ' buckets · ' + s.remainGb + ' GB remaining</span></div>' +
-        '<div class="hint" style="margin-top:8px">replication trend reads the 10-min snapshot index (bucket_roller_snapshot · | collect) — expected_peers 1, the standalone honest default</div></div></section>' +
+        '<div class="hint" style="margin-top:8px">counts are the db/ vs colddb/ filesystem scan; peer replication is NOT queried from the webapp — expected_peers 1, the standalone honest default</div></div></section>' +
         '<section class="panel" style="animation-delay:.15s"><div class="ph"><h2>Pending volume</h2><span class="sub">remaining in db/</span></div>' +
         '<div class="meter"><i style="width:' + s.pct + '%"></i></div>' +
         '<div class="mlab"><span>0 GB</span><span>' + s.pct + '% moved · ' + s.remainGb + ' GB remain · ' + s.pending + ' buckets</span><span>' + s.totalGb + ' GB</span></div></section>' +
@@ -72,7 +77,7 @@
       pct: Math.round(pct * 10) / 10,
       movedGb: D.gb(s.migratedBytes), totalGb: D.gb(totalBytes),
       remainGb: D.gb(s.pendingBytes),
-      total: total, migrated: s.migrated, replicated: s.migrated,
+      total: total, migrated: s.migrated,
       pending: pending,
       runId: run,
       inflight: inflight,

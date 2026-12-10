@@ -1,5 +1,41 @@
 # Changelog
 
+## v2.9.4
+
+Audit fixes — polish (minor/nit items from the same read-only audit):
+
+- **m1 audit console order**: the pool is newest-first and the console label
+  says "newest first", but both consoles PREPENDED (inverted display). Both
+  `scene.js` `CalScene.audit` (overview mini-audit) and `audit.js` (stream)
+  now append; the stream preserves scroll position across the 3 s repaint.
+- **m2/n2 scene cleanup**: the audit interval and the ringTravel `<style>`
+  are now tracked and cleared/removed by `CalScene.unmount()` - route changes
+  no longer leak a ticking timer or style nodes.
+- **m3 reduced motion**: the comet trails' SMIL `<animateMotion>` ignores CSS
+  `prefers-reduced-motion`; `mount()` now calls `svg.pauseAnimations()` when
+  the user prefers reduced motion.
+- **m4 perf**: the filesystem scan gets the guard's 30 s cache, and the log
+  read is tail-bounded (last 4 MiB, partial head line dropped, 20 000 parsed
+  lines cap) - the SPA polls every 3 s and only renders the newest 40.
+- **m5 log state**: `missing` (no run logged yet) and `unreadable`
+  (permissions) are now distinct payload states (`log.state`), surfaced in
+  the audit screen's Host/Stream stats instead of a bare empty console.
+- **m6 progress copy honesty**: the progress verdict claimed "present on >= 1
+  server" and a snapshot-index replication source the webapp never reads; the
+  counts are the db/ vs colddb/ filesystem scan. Copy reworded; the redundant
+  "replicated" column (== migrated by construction) removed. No snapshot
+  querying added (per audit).
+- **n1**: errorPanel escapes `err.message` (can carry endpoint text).
+- **n3**: dead `header{}`/`header img{}`/`header .lbl{}` rules deleted from
+  scene.css (no screen renders a `<header>` since v2.9.2).
+- **n4**: `:focus-visible` outlines on nav links + buttons; the active nav
+  link gets `aria-current="page"`.
+- **n6**: `tools/sync-webapp.sh` added to the harness shellcheck list (test
+  7); new test 53 gates the data.js session-expiry bounce, the m5 log states
+  and the m4 tail-bounded read.
+
+Suite 53 -> 54 tests. Version bump 2.9.3 -> 2.9.4.
+
 ## v2.9.3
 
 Audit fixes — correctness + security (read-only audit, file:line evidence):

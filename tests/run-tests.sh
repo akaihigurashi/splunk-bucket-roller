@@ -287,6 +287,8 @@ test_shellcheck() {
         "$APP_DIR/bin/bucket_roller_queue"
         "$APP_DIR/bin/bucket_roller_setup"
         "$REPO_ROOT/tests/run-tests.sh"
+        "$REPO_ROOT/tools/sync-webapp.sh"  # n6 (v2.9.4): the mirror tool is
+                                           # part of every ship round - gate it
     ) f
     for f in "${scripts[@]}"; do
         [[ -f "$f" ]] || { printf '  missing script: %s\n' "$f" >&2; return 1; }
@@ -3008,7 +3010,7 @@ const ctx = {
     set innerHTML(v) { captured.push(v); } }) },
 };
 vm.runInNewContext(src, ctx);
-const el = { prepend(d) {}, children: { length: 0 }, lastChild: { remove() {} } };
+const el = { prepend(d) {}, appendChild(d) {}, children: { length: 0 }, lastChild: { remove() {} } };
 ctx.window.CalScene.audit(el, [["<script>alert(1)</script>", "r&b", "'x\"y"]], 3, 0);
 const html = captured.join("\n");
 if (html.includes("<script>") || html.includes("'x\"y")) {
@@ -3063,6 +3065,88 @@ EOF
 }
 
 run_test "52. audit fixes v2.9.3: M1 lab-layout candidate policy + drift guard, M2 guard detail, M3 XSS escape, M4 in-flight mapping" test_audit_fixes_v293
+
+# ----------------------------------------------------------------------------
+# Test 53: v2.9.4 polish gates. data.js session-expiry bounce (n6), the
+# handler's log-state distinction missing vs unreadable (m5) and the
+# tail-bounded read dropping the partial first line (m4).
+# ----------------------------------------------------------------------------
+test_polish_v294() {
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary for data.js bounce test\n' >&2; return 1; }
+    command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
+
+    # --- n6: session-expired 303 (followed by fetch) -> bounce URL + throw
+    "$node_bin" - "$REPO_ROOT/webapp/js/data.js" <<'EOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+let fetched = 0;
+const ctx = {
+  window: {}, Date,
+  location: { href: "https://splunk.example/en-US/static/app/bucket_roller/webapp/index.html#/overview" },
+  fetch: (url, opts) => {
+    fetched++;
+    if (fetched === 1) {  // expired session: 303 followed silently -> HTML
+      return Promise.resolve({ redirected: true, ok: true,
+        headers: { get: () => "text/html" }, json: () => Promise.resolve({}) });
+    }
+    return Promise.resolve({ redirected: false, ok: true,
+      headers: { get: () => "application/json" },
+      json: () => Promise.resolve({ marker: fetched }) });
+  },
+};
+vm.runInNewContext(src, ctx);
+const origHref = ctx.location.href;  // capture BEFORE the bounce rewrites it
+ctx.window.BRData.api().then(() => {
+  console.error("n6 FAIL: expired session did not throw"); process.exit(1);
+}).catch((e) => {
+  if (e.message !== "session_expired") {
+    console.error("n6 FAIL: wrong error: " + e); process.exit(1);
+  }
+  const want = "/en-US/account/login?return_to=" + encodeURIComponent(origHref);
+  if (ctx.location.href !== want) {
+    console.error("n6 FAIL: bounce href = " + ctx.location.href); process.exit(1);
+  }
+  console.log("n6 session-expiry bounce OK");
+});
+EOF
+
+    # --- m4/m5: log state + tail-bounded read (dir-as-log = unreadable, no
+    # root-only chmod trick needed: open() on a directory raises OSError)
+    python3 - "$APP_DIR/bin/br_api.py" "$TMPDIR_TEST" <<'PYEOF' || return 1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+tmp = sys.argv[2]
+
+# m5: missing vs unreadable are distinct states
+ba.LOG_FILE = os.path.join(tmp, "no_such_log.log")
+assert ba._read_log() == ("missing", []), ba._read_log()
+d = os.path.join(tmp, "a_directory")
+os.makedirs(d, exist_ok=True)
+ba.LOG_FILE = d  # open() on a dir -> OSError -> unreadable (not missing)
+assert ba._read_log()[0] == "unreadable", ba._read_log()
+
+# m4: tail-bounded read drops the partial first line and caps line count
+ba.LOG_FILE = os.path.join(tmp, "big.log")
+ba.LOG_TAIL_BYTES = 400
+with open(ba.LOG_FILE, "w") as fh:
+    for i in range(60):
+        # format must match LINE_RE: "[ts] [LEVEL] msg" (square brackets)
+        fh.write("[2026-12-10 12:%02d:%02d] [INFO] filler line %02d\n" % (i % 60, i, i))
+state, lines = ba._read_log()
+assert state == "ok" and 0 < len(lines) < 60, (state, len(lines))
+# every kept line parsed with a timestamp -> the partial head line was dropped
+assert all(l["ts"] is not None for l in lines), lines[:3]
+print("m4/m5 log state + tail-bounded read OK")
+PYEOF
+    return 0
+}
+
+run_test "53. polish v2.9.4: session-expiry bounce (data.js), log-state m5, tail-bounded read m4" test_polish_v294
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

@@ -45,6 +45,12 @@
        <div id="stage" aria-hidden="true"${sceneOpacity<1?` style="opacity:${sceneOpacity}"`:""}><div id="swirl"${swirl!==170?` style="animation-duration:${swirl}s"`:""}><div id="cam"${push!==46?` style="animation-duration:${push}s"`:""}></div></div></div>`);
     if(trailsOpacity<1) document.body.insertAdjacentHTML("beforeend", TRAILS), document.getElementById("trails").style.opacity=trailsOpacity;
     else document.body.insertAdjacentHTML("beforeend", TRAILS);
+    // m3 (v2.9.4): the trails' SMIL <animateMotion> ignores CSS
+    // prefers-reduced-motion media queries; pause it explicitly.
+    if(matchMedia("(prefers-reduced-motion: reduce)").matches){
+      const tr=document.getElementById("trails");
+      if(tr&&tr.pauseAnimations)tr.pauseAnimations();
+    }
     const cam=document.getElementById("cam");
     let k=0;
     function block(w,h,dp,x,y,z,mig,op){
@@ -110,6 +116,7 @@
     }
     css+="}";
     const st=document.createElement("style");st.textContent=css;document.head.appendChild(st);
+    _injected.push(st); // n2 (v2.9.4): removed again by unmount()
     for(const kind of ["bloom","cube"]){
       const slot=document.createElement("div");slot.className="slot";
       slot.style.animation=`ringtravel ${dur}s linear infinite`;
@@ -139,15 +146,21 @@
   // three fields are escaped here. Deliberate deviation from the verbatim port.
   function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 
+  // m2/n2 (v2.9.4): route changes must not leave the audit interval ticking or
+  // the ringTravel <style> behind - both are tracked and cleaned by unmount().
+  const _timers=[], _injected=[];
+
   function audit(el,pool,max=3,interval=2800){
     const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
     let cur=0;
+    // m1 (v2.9.4): the pool is newest-first and the label says newest first,
+    // so APPEND (prepend reversed the console); trim from the end = oldest.
     function add(it,anim){const d=document.createElement("div");d.className="line";
       if(!anim||reduced)d.style.animation="none",d.style.opacity=1;
       d.innerHTML=`<span class="t">${esc(it[0])}</span>  <span class="r">${esc(it[1])}</span>  ${esc(it[2])}`;
-      el.prepend(d);while(el.children.length>max)el.lastChild.remove();}
+      el.appendChild(d);while(el.children.length>max)el.lastChild.remove();}
     pool.slice(0,max).forEach(it=>add(it,false));
-    if(!reduced&&interval)setInterval(()=>{add(pool[cur%pool.length],true);cur++;},interval);
+    if(!reduced&&interval)_timers.push(setInterval(()=>{add(pool[cur%pool.length],true);cur++;},interval));
   }
 
   // v2.9.0 SPA reuse: the mockups mount the scene once per page; the shell
@@ -157,6 +170,8 @@
       const el = document.querySelector(sel);
       if (el) el.remove();
     }
+    for (const t of _timers.splice(0)) clearInterval(t);
+    for (const st of _injected.splice(0)) st.remove();
   }
 
   window.CalScene={mount,unmount,countUps,audit,rnd};
