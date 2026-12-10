@@ -60,7 +60,17 @@ the ingestion rework (oneshot default, HEC optional).
 - **Version:** `SCRIPT_VERSION` + `app.conf` → 2.6.0. Tests: 41 passed (new:
   37 setup-CSC actions/status, 38 CSC test-mode validation + job schema,
   39 worker test-mode argv passthrough + knob re-validation, 40 nav markup
-  guard). Suite: 41 passed.
+  guard). Suite: 42 passed incl. the fix below.
+- **Fix (live bug):** `run_splunk`'s direct-exec branch (running as the
+  splunk user) executed the bare subcommand without prepending `$SPLUNK_BIN`,
+  so splunkd subcommands died with "_internal: command not found" and the
+  run aborted (reproduced live on 9.2.1 during test-mode seeding; latent
+  since the function was introduced — earlier runs aborted before reaching
+  it). The su branch always prepended the binary. Fix: direct branch now
+  execs `"${SPLUNK_BIN}" "${cmd[@]}"`; all three callers audited (stop /
+  start / `_internal` roll-hot) — bare-subcommand convention everywhere, no
+  double prefixing; `oneshot_ingest` prefixes correctly on its own. New
+  regression test forces the direct branch via SPLUNK_USER/SPLUNK_BIN stubs.
 
 ## v2.5.0
 

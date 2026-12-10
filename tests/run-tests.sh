@@ -2155,6 +2155,58 @@ test_nav_markup() {
 
 run_test "40. custom webapp nav in all six views + chrome escape" test_nav_markup
 
+# ----------------------------------------------------------------------------
+# Test 41: run_splunk direct-exec branch prepends $SPLUNK_BIN (live bug:
+# "_internal: command not found" at the roll step when already running as
+# the splunk user). Forces the direct branch by overriding SPLUNK_USER to the
+# test user and SPLUNK_BIN to an argv-logging stub; asserts the binary
+# prefix is present for BOTH call shapes (service control + _internal) and
+# that rc propagates. The su branch is untouched by the fix.
+# ----------------------------------------------------------------------------
+test_run_splunk_direct_exec() {
+    local stub="$TMPDIR_TEST/rs-stub-bin" log="$TMPDIR_TEST/rs-argv.log" rcfile="$TMPDIR_TEST/rs-rc" rc=0
+    rm -f "$log" "$rcfile"; : > "$log"; printf '0\n' > "$rcfile"
+    cat > "$stub" <<EOF
+#!/usr/bin/env bash
+# Log our own path (proof the stub binary was exec'd => \$SPLUNK_BIN prefix
+# present; in the bug the stub is never exec'd at all) + the argv.
+printf 'BIN=%s ARGV=%s\n' "\$0" "\$*" >> "$log"
+exit "\$(cat "$rcfile")"
+EOF
+    chmod +x "$stub"
+    local me; me="$(id -un)"
+    (
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller"   # source guard: main() not run
+        set +eu
+        SPLUNK_USER="$me"      # id -un == SPLUNK_USER => direct-exec branch
+        SPLUNK_BIN="$stub"
+        run_splunk "stop"
+        run_splunk "start"
+        run_splunk "_internal call /data/indexes/bucket_roller/roll-hot-buckets -method POST"
+    ) || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  direct-exec rc %d (want 0)\n' "$rc" >&2; return 1; }
+    grep -qF "BIN=$stub ARGV=stop" "$log" || { printf '  stop call did not exec SPLUNK_BIN:\n%s\n' "$(cat "$log")" >&2; return 1; }
+    grep -qF "BIN=$stub ARGV=start" "$log" || { printf '  start call did not exec SPLUNK_BIN\n' >&2; return 1; }
+    grep -qF "BIN=$stub ARGV=_internal call /data/indexes/bucket_roller/roll-hot-buckets -method POST" "$log" \
+        || { printf '  _internal roll call lost binary prefix/args:\n%s\n' "$(cat "$log")" >&2; return 1; }
+    # rc propagation (stub exits 7)
+    printf '7\n' > "$rcfile"
+    rc=0
+    (
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller"
+        set +eu
+        SPLUNK_USER="$me"
+        SPLUNK_BIN="$stub"
+        run_splunk "stop"
+    ) || rc=$?
+    [[ $rc -eq 7 ]] || { printf '  rc not propagated: %d (want 7)\n' "$rc" >&2; return 1; }
+    return 0
+}
+
+run_test "41. run_splunk direct-exec prepends SPLUNK_BIN + rc propagates" test_run_splunk_direct_exec
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

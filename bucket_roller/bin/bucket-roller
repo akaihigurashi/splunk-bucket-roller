@@ -539,7 +539,11 @@ run_splunk() {
     if [[ "$(id -un)" == "$SPLUNK_USER" ]]; then
         local -a cmd
         read -r -a cmd <<< "$*"
-        "${cmd[@]}"
+        # v2.6.1 fix: the direct-exec branch MUST prepend the binary like the
+        # su branch does. Callers pass bare subcommands ("stop", "_internal
+        # call ..."); without $SPLUNK_BIN the first word is looked up as a
+        # command ("_internal: command not found") and the run aborts.
+        "${SPLUNK_BIN}" "${cmd[@]}"
     else
         su - "$SPLUNK_USER" -c "$SPLUNK_BIN $*"
     fi
