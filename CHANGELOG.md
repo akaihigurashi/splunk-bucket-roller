@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.9.5
+
+`historydb` added to the server-side candidate policy (`SERVICE_INDEXES` in
+`br_logparse.py`): user-confirmed service-internal store. It carries `db/` +
+`colddb/` dirs on the lab, so it passed the v2.9.3 dir-requirement gate and
+was offered as a (zero-row) candidate; set membership now keeps it out like
+fishbucket/hashDb/kvstore et al. Test 52's lab-layout fixture gains a
+historydb dir with legacy buckets in both subdirs - fails pre-fix, passes
+post-fix - plus an explicit `is_candidate_index("historydb")` assertion.
+Version bump 2.9.4 -> 2.9.5.
+
 ## v2.9.4
 
 Audit fixes — polish (minor/nit items from the same read-only audit):

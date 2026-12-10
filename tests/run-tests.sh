@@ -2958,6 +2958,7 @@ for tok in queue_set:
 assert lp.is_candidate_index("main") and lp.is_candidate_index("os")
 assert not lp.is_candidate_index("audit") and not lp.is_candidate_index("_internal")
 assert not lp.is_candidate_index("osk3s") and not lp.is_candidate_index("siw")
+assert not lp.is_candidate_index("historydb")  # v2.9.5: user-confirmed
 
 # lab-layout mirror: service stores with legacy buckets, audit (queue
 # refuses), "_" stores, one index without db/colddb, two real user indexes.
@@ -2965,7 +2966,11 @@ for d in ("summarydb/db/db_1700000001_1", "osk3s/db/db_1700000002_2",
           "siw/colddb/db_1700000003_3", "fishbucket/db/db_1700000004_4",
           "audit/db/db_1700000005_5", "_internal/db/db_1700000006_6",
           "main/db/db_1700000010_1", "main/db/db_1700000011_A1B2C3D4-E5F6-7A8B-9C0D-EF1234567890",
-          "main/colddb/db_1700000012_2", "os/db/db_1700000020_3"):
+          "main/colddb/db_1700000012_2", "os/db/db_1700000020_3",
+          # v2.9.5: historydb carries db/ + colddb/ with legacy buckets -
+          # passes the dir-requirement gate, so ONLY the service-set
+          # membership keeps it out (fails pre-fix).
+          "historydb/db/db_1700000030_7", "historydb/colddb/db_1700000031_8"):
     os.makedirs(os.path.join(db, d))
 os.makedirs(os.path.join(db, "kvstore"))  # no db/ or colddb/ at all
 scan = {r["index"]: r for r in lp.scan_indexes(db)}

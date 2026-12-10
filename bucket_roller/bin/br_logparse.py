@@ -54,6 +54,10 @@ SERVICE_INDEXES = frozenset([
     # Splunk service/app stores (live-lab leak list, v2.9.3 audit):
     "osk3s", "osk3sdep", "siw", "ame_default", "defaultdb", "fishbucket",
     "hashDb", "kvstore", "modinputs", "persistentstorage", "summarydb",
+    # v2.9.5: user-confirmed service-internal store - never a candidate even
+    # though it carries db/ + colddb/ dirs on the lab (would have passed the
+    # dir-requirement gate).
+    "historydb",
 ])
 
 
