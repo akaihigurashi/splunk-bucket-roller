@@ -527,9 +527,16 @@ is_legacy_bucket() {
 # treating "no hot_v1_* dirs remain" as "roll complete" is inferred from it.
 count_hot_buckets() {
     local index="$1"
-    local dir="$SPLUNK_DB/$index/db"
+    local dir="$SPLUNK_DB/$index/db" n=0 d
     [[ -d "$dir" ]] || { printf '0\n'; return 0; }
-    find "$dir" -mindepth 1 -maxdepth 1 -type d -name 'hot_v1_*' 2>/dev/null | wc -l
+    # glob loop, NOT find|wc: a pipeline here can die under pipefail in the
+    # migration stopped-window (live repro 2026-12-10: "command failed at
+    # line ...: wc -l" aborted the run mid wait_for_roll); a glob loop has no
+    # pipeline and cannot fail the caller.
+    for d in "$dir"/hot_v1_*; do
+        if [[ -d "$d" ]]; then n=$((n + 1)); fi
+    done
+    printf '%s\n' "$n"
 }
 
 # Run a Splunk command. Standard path: as the splunk user, NO sudo needed -
@@ -742,6 +749,13 @@ test_mode_ensure_legacy_buckets() {
         if [[ "$ROLL_WAIT" -gt 10 ]]; then wait_s="$ROLL_WAIT"; fi
     fi
     indexed="$(test_mode_indexed_count "$idx")"
+    # indexing lag: oneshot events take a moment to become searchable; give the
+    # index a few seconds and recount ONCE before declaring zero (a false
+    # zero would fire a misleading diagnostic).
+    if [[ "$indexed" -eq 0 ]]; then
+        sleep 3
+        indexed="$(test_mode_indexed_count "$idx")"
+    fi
     if [[ "$indexed" -eq 0 ]]; then
         local spool_lines dbw
         spool_lines="$(wc -l < "${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot.ndjson" 2>/dev/null || printf '0')"
