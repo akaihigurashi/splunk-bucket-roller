@@ -90,7 +90,9 @@ splunk_home_has_dotdot() {
 # worker's pre-filing token blanking (sed) safe.
 HEC_TOKEN_RE='^[A-Za-z0-9_.:\-]+$'
 
-usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
+# Robust header extraction: comment/blank lines from line 2 until the FIRST
+# code line (no fragile hard-coded end range).
+usage() { awk 'FNR>1 { if ($0 ~ /^#/ || $0 ~ /^[[:space:]]*$/) { sub(/^#[[:space:]]?/, ""); print; next } exit }' "$0"; }
 
 # json_escape STRING -> JSON-safe string body (no surrounding quotes).
 # Same escaping rules as bin/bucket-roller (kept self-contained on purpose:

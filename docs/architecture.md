@@ -128,14 +128,17 @@ the fallback/legacy path for headless instances or troubleshooting.
   move cgroups). If migration + drain outlive `TimeoutStopSec` (the ~360 s
   figure is unverified for a given distro — systemd's own default is 90 s
   unless overridden), the worker CAN die with splunkd.
-- **Recovery after such a kill is MANUAL** (nothing self-heals): SIGKILL is
-  untrappable, so the CLI EXIT trap (Splunk restart) does NOT fire in this
-  case — it only applies when the process survives (non-SIGKILL deaths) —
-  and NO `<job_id>.state.json` exists for the killed job (state files are
-  written only at finalization). The job file persists in `inprogress/`:
+- **Recovery after such a kill is MANUAL** (nothing self-heals): the CLI
+  EXIT trap (Splunk restart) does NOT fire under SIGKILL (untrappable) — it
+  does fire for trappable deaths (SIGTERM/SIGHUP/SIGINT etc.) — and NO
+  `<job_id>.state.json` exists for the killed job (state files are written
+  only at finalization). The job file persists in `inprogress/`:
   requeue + drain manually:
   `mv <app>/state/inprogress/<job>.json <app>/state/queue/ && .../bucket_roller/bin/bucket-roller-worker --once`
-  (or re-run the CLI with the job's indexes).
+  (or re-run the CLI with the job's indexes). SIGKILL mid-rename can leave
+  Splunk DOWN until that recovery (the re-drain, or `splunk start`); a
+  re-run's `splunk stop` on an already-stopped instance is covered by the
+  worker's `ensure_splunk_up` net (live-validation item).
 - **No network listener / HTTP service / tunnel / port-forward** anywhere —
   everything is file-based on localhost.
 
@@ -260,7 +263,7 @@ path; drain partially failing → spool kept (self-heals next run), WARN.
 | Partial drain failure | A drain failing part-way keeps the WHOLE spool, so already-accepted events are re-POSTed on the next run (audit duplication). Tolerable by design: spooled events are append-only observations, the local log stays the source of truth. Spool perms (dir 0700 / file 0600) are re-tightened on every append, not just at creation. |
 | `curl` not installed | HEC silently skipped (transport is optional); console + file logging unaffected. |
 | Lock held by another run | CLI: fail fast before confirmation, clear message, exit 1. Worker (`--once`): a non-blocking migration-lock probe BEFORE pickup (and a post-CLI contention probe that requeues instead of mislabeling) keeps jobs out of `inprogress/` while another run is mid-flight; bounded retry rounds so a job enqueued mid-migration is still drained; if the cap is reached the jobs stay in `queue/` (never lost — a later enqueue or a manual `--once` run drains them). |
-| Worker spawn fails / worker killed mid-migration | The job file is already safely in `queue/`/`inprogress/`; the enqueue never fails over a spawn. If the worker dies mid-migration (e.g. systemd cgroup cleanup after `splunk stop` — see bridge section): under SIGKILL the CLI EXIT trap CANNOT fire and no state JSON exists — recovery is manual: `mv state/inprogress/<job>.json state/queue/ && bucket-roller-worker --once` (the EXIT-trap Splunk restart applies only to non-SIGKILL deaths). |
+| Worker spawn fails / worker killed mid-migration | The job file is already safely in `queue/`/`inprogress/`; the enqueue never fails over a spawn. If the worker dies mid-migration (e.g. systemd cgroup cleanup after `splunk stop` — see bridge section): under SIGKILL the CLI EXIT trap CANNOT fire (it fires for trappable deaths — SIGTERM/SIGHUP/SIGINT etc.) and no state JSON exists — Splunk can stay DOWN until recovery is manual: `mv state/inprogress/<job>.json state/queue/ && bucket-roller-worker --once` (or `splunk start`). |
 | Capability check fails (no rename perms, or `--as-root` without actual root) | ERROR event + guidance (run as splunk user / use `sudo --as-root`), exit 1 — before any side effects. |
 | GUID missing from instance.cfg | ERROR event + exit 1. The EXIT safety net restarts Splunk (it is stopped before the GUID is read, v1 order preserved), so no renames have occurred yet and the instance comes back up automatically. |
 | Command fails mid-run | ERR trap logs ERROR with line + command; EXIT trap **restarts Splunk if a stop happened without a start**, releases the lock, and logs the final summary; exit status propagated. The worker additionally verifies Splunk is up on failed non-dry-run jobs and starts it if not. |

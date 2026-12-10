@@ -28,15 +28,18 @@
 # systemd's own default is 90s unless overridden), the worker CAN die with
 # splunkd.
 #
-# RECOVERY after such a kill is MANUAL - nothing self-heals: SIGKILL is
-# untrappable, so the CLI's EXIT trap (Splunk restart) CANNOT fire here (it
-# only applies when the process SURVIVES, e.g. non-SIGKILL deaths), and NO
+# RECOVERY after such a kill is MANUAL - nothing self-heals. The CLI's EXIT
+# trap (Splunk restart) does NOT fire under SIGKILL (untrappable); it DOES
+# fire for trappable deaths (SIGTERM/SIGHUP/SIGINT etc.). And NO
 # <job_id>.state.json exists for the killed job (state files are written
 # only at job finalization). The job file persists in inprogress/ - requeue
 # it and drain:
 #   mv <app>/state/inprogress/<job>.json <app>/state/queue/ \
 #     && $SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller-worker --once
-# (or re-run the CLI directly with the job's indexes).
+# (or re-run the CLI directly with the job's indexes). SIGKILL mid-rename
+# can leave Splunk DOWN until that recovery (the re-drain, or `splunk
+# start`); a re-run's splunk stop on an already-stopped instance is covered
+# by the worker's ensure_splunk_up net (live-validation item).
 #
 # Modes:
 #   --once (default)  drain the queue until quiet, then exit (the
@@ -429,8 +432,6 @@ process_job() {
     local idx_csv
     idx_csv="$(printf '%s,' "${indexes[@]}")"; idx_csv="${idx_csv%,}"
 
-    send_hec "$run_id" INFO job_start "$job_id" "$via" "job accepted; indexes=${idx_csv}" "${indexes[0]}"
-
     # v2.5.0 delta-fix (sub-second two-worker race): NON-BLOCKING probe of
     # the MIGRATION lock BEFORE pickup. If another run is mid-migration, do
     # not move the job at all: return 2 - the job stays in queue/ and the
@@ -450,8 +451,14 @@ process_job() {
     if [[ "$pre_probe_rc" -ne 0 ]]; then
         HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
         worker_log WARN "job ${job_id}: migration lock (${LOCK_FILE}) held by another run before pickup; job stays in queue/ (a later drain round picks it up)"
+        send_hec "$run_id" WARN job_step "$job_id" "$via" "migration lock held before pickup; job stays in queue/"
         return 2
     fi
+
+    # v2.5.0 review-polish: job_start fires only AFTER the lock probe passes
+    # (a skip round must not emit a job_start it never honors - and retry
+    # rounds would otherwise duplicate it).
+    send_hec "$run_id" INFO job_start "$job_id" "$via" "job accepted; indexes=${idx_csv}" "${indexes[0]}"
 
     # --- take the shared lock only for the queue->inprogress move ---
     if ! acquire_pickup_lock; then
@@ -472,7 +479,20 @@ process_job() {
         worker_log INFO "job ${job_id}: vanished from queue (concurrent worker picked it up); skipping"
         return 3
     fi
-    mv "$job_file" "$inprogress_file"
+    # v2.5.0 review-polish: CHECK the queue->inprogress mv. drain_once calls
+    # process_job under an errexit-exempt "|| job_rc=$?" guard, so an
+    # unchecked failing mv here would go SILENT: job_file would point at a
+    # nonexistent path, the CLI would run anyway, finalize's mv would fail
+    # silently and the job file would STAY in queue/ -> next_job re-finds it
+    # -> unbounded loop with repeated splunk stop/start. On failure: WARN +
+    # rc 2 (the bounded LOCK_BLOCKED-style path; the job stays in queue/).
+    if ! mv "$job_file" "$inprogress_file" 2>/dev/null; then
+        release_pickup_lock
+        HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+        worker_log WARN "job ${job_id}: could not move the job file into inprogress/ (${inprogress_file}); job stays in queue/ - check writability of ${STATE_DIR}/inprogress (BUCKET_ROLLER_STATE_DIR / --state-dir escape hatch)"
+        send_hec "$run_id" WARN job_step "$job_id" "$via" "queue->inprogress move failed; job stays in queue/"
+        return 2
+    fi
     worker_root_chown "$inprogress_file"
     release_pickup_lock
     job_file="$inprogress_file"
@@ -514,8 +534,14 @@ process_job() {
             exec {cont_probe_fd}>&- || true
         fi
         if [[ $cont_probe_rc -ne 0 ]]; then
-            mv "$job_file" "$STATE_DIR/queue/${job_id}.json" 2>/dev/null || true
-            worker_log WARN "job ${job_id}: CLI exited ${rc} while the migration lock is held by another run - requeued to queue/ (lock contention, NOT a migration failure)"
+            # v2.5.0 review-polish: a FAILED requeue mv must not be silent -
+            # the job file would be orphaned in inprogress/ (drain_once's rc-2
+            # path then leaves it there; manual recovery = mv it back).
+            if mv "$job_file" "$STATE_DIR/queue/${job_id}.json" 2>/dev/null; then
+                worker_log WARN "job ${job_id}: CLI exited ${rc} while the migration lock is held by another run - requeued to queue/ (lock contention, NOT a migration failure)"
+            else
+                worker_log WARN "job ${job_id}: CLI exited ${rc} while the migration lock is held by another run, but the requeue FAILED - the job file is ORPHANED at ${job_file}; recover manually: mv '${job_file}' '${STATE_DIR}/queue/${job_id}.json'"
+            fi
             send_hec "$run_id" WARN job_step "$job_id" "$via" "lock contention detected post-run; job requeued to queue/"
             return 2
         fi
@@ -737,7 +763,10 @@ main() {
             --lock-wait-max)   [[ $# -ge 2 ]] || { echo "ERROR: --lock-wait-max requires a value" >&2; exit 2; }; LOCK_WAIT_MAX="$2"; shift ;;
             --lock-wait-max=*) LOCK_WAIT_MAX="${1#*=}" ;;
             --print-app-dir|--print-tool-dir) printf '%s\n' "$APP_ROOT"; exit 0 ;;
-            -h|--help)         sed -n '2,87p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+            # Robust header extraction: print comment/blank lines from line 2
+            # until the FIRST code line (v2.5.0 review-polish: no fragile
+            # hard-coded end range; the bound is "first non-comment line").
+            -h|--help)         awk 'FNR>1 { if ($0 ~ /^#/ || $0 ~ /^[[:space:]]*$/) { sub(/^#[[:space:]]?/, ""); print; next } exit }' "$0"; exit 0 ;;
             *)                 echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
         esac
         shift

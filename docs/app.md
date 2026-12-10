@@ -63,9 +63,9 @@ worker state files) ends up `splunk:splunk`-owned — best effort, never fatal.
    default is 90 s unless overridden; check `systemctl cat Splunkd.service`.
 
    **Recovery after such a kill (manual — nothing self-heals):** SIGKILL is
-   untrappable, so the CLI's EXIT trap (Splunk restart) does **not** fire in
-   this case — it only applies when the process survives (non-SIGKILL
-   deaths). And **no `<job_id>.state.json` exists** for a killed job (state
+   untrappable, so the CLI's EXIT trap (Splunk restart) does **not** fire
+   under it — the trap does fire for trappable deaths (SIGTERM/SIGHUP/SIGINT
+   etc.). And **no `<job_id>.state.json` exists** for a killed job (state
    files are written only at job finalization). The job file persists in
    `state/inprogress/` — requeue it and drain:
 
@@ -75,8 +75,11 @@ worker state files) ends up `splunk:splunk`-owned — best effort, never fatal.
    $SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller-worker --once
    ```
 
-   (or re-run the CLI directly with the job's indexes). This is a
-   LIVE-VALIDATION item on your instance (see below).
+   (or re-run the CLI directly with the job's indexes). SIGKILL mid-rename
+   can leave Splunk **DOWN** until that recovery (the re-drain above, or
+   `splunk start`); a re-run's `splunk stop` on an already-stopped instance
+   is covered by the worker's `ensure_splunk_up` net — all flagged
+   LIVE-VALIDATION on your instance (see below).
 
 ## Index + HEC token setup (manual, cluster-level)
 
@@ -246,7 +249,10 @@ fallback/legacy interface; the app starts migrations.
 > bridge section; recovery = manual requeue `mv state/inprogress/<job>.json
 > state/queue/` then `bucket-roller-worker --once` — NOT a bare re-drain);
 > (3) a job enqueued DURING a long migration is drained by the spawned
-> worker's bounded lock-wait rather than orphaned.
+> worker's bounded lock-wait rather than orphaned; (4) a SIGKILL mid-rename
+> leaves Splunk DOWN until recovery (re-drain or `splunk start`), and a
+> re-run's `splunk stop` on an already-stopped instance is covered by the
+> worker's `ensure_splunk_up` net.
 
 ## Custom search command: `bucket_roller_queue`
 

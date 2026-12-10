@@ -1861,6 +1861,106 @@ STUB_EOF
 }
 
 # ----------------------------------------------------------------------------
+# Test 36: mv-failure guards (v2.5.0 review polish). drain_once calls
+# process_job under an errexit-exempt guard, so internal mv failures must be
+# EXPLICIT rc checks - never silent.
+#   (a) queue->inprogress mv fails (inprogress/ blocked by a regular file):
+#       rc 2, job stays in queue/, CLI never runs, NO false "job moved to
+#       inprogress" HEC event (a "move failed" job_step IS emitted), and the
+#       drain cannot loop on the same job.
+#   (b) contention requeue mv fails (queue/ made unwritable by the stub CLI):
+#       the orphan in inprogress/ must be LOGGED with manual recovery steps -
+#       never silent, never reported as a successful requeue.
+# ----------------------------------------------------------------------------
+test_worker_mv_failure_guards() {
+    local base="$TMPDIR_TEST/mvfail" st rc i
+
+    # ---------------------------------------------------------------- (a)
+    st="$base/a"
+    rm -rf "$st" "$base/bin-a"; mkdir -p "$st"/{queue,done,failed} "$base/bin-a"
+    touch "$st/inprogress"                        # REGULAR file: mkdir -p + mv both fail
+    printf '%s' '{"job_id":"mvfail-1","created_at":1,"created_by":"x","requested_via":"cli","indexes":["main"],"options":{"dry_run":true,"roll_wait":10,"hec_url":"","hec_token":"","hec_index":"","log_file":"","splunk_home":""},"status":"queued"}' \
+        > "$st/queue/mvfail-1.json"
+    # Stub CLI: must NEVER run; if it does, leave a marker (test failure).
+    cat > "$base/bin-a/cli" <<EOF
+#!/usr/bin/env bash
+: > "$base/cli-a.marker"
+exit 0
+EOF
+    make_fake_curl "$base/bin-a"                  # fake curl for the HEC assertions
+    chmod +x "$base/bin-a/cli"
+    (
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
+        set +eu                                        # ...which we neutralize
+        STATE_DIR="$st"
+        WORKER_LOG="$st/worker.log"
+        LOCK_FILE="$base/lock-a"
+        CLI_BIN="$base/bin-a/cli"
+        SPLUNK_HOME="/nonexistent"
+        HEC_URL="http://127.0.0.1:8088"; HEC_TOKEN="tok"; HEC_INDEX="bucket_roller"
+        export FAKE_CURL_LOG="$base/curl-a.log"
+        : > "$FAKE_CURL_LOG"
+        PATH="$base/bin-a:$PATH"
+        process_job "$st/queue/mvfail-1.json"
+        rc=$?
+        exit "$rc"
+    )
+    rc=$?
+    assert_eq "$rc" "2" "mv-failure must return 2 (bounded path)" || return 1
+    [[ -f "$st/queue/mvfail-1.json" ]] || { printf '  (a) job left queue/ despite the failed mv\n' >&2; return 1; }
+    [[ ! -e "$base/cli-a.marker" ]] || { printf '  (a) CLI ran anyway after a failed queue->inprogress mv\n' >&2; return 1; }
+    grep -q 'could not move the job file into inprogress/' "$st/worker.log" \
+        || { printf '  (a) no mv-failure WARN in worker log\n' >&2; return 1; }
+    if ! { grep -q '"action":"job_step"' "$base/curl-a.log" && grep -q 'queue->inprogress move failed' "$base/curl-a.log"; }; then
+        printf '  (a) no move-failed job_step HEC event\n' >&2; return 1
+    fi
+    grep -q 'job moved to inprogress' "$base/curl-a.log" \
+        && { printf '  (a) FALSE "job moved to inprogress" HEC event emitted!\n' >&2; return 1; }
+    grep -q '"action":"job_start"' "$base/curl-a.log" \
+        || { printf '  (a) job_start missing (probe passed -> must fire once)\n' >&2; return 1; }
+
+    # ---------------------------------------------------------------- (b)
+    st="$base/b"
+    rm -rf "$st" "$base/held-b"; mkdir -p "$st"/{queue,inprogress,done,failed}
+    printf '%s' '{"job_id":"mvfail-2","created_at":1,"created_by":"x","requested_via":"cli","indexes":["main"],"options":{"dry_run":true,"roll_wait":10,"hec_url":"","hec_token":"","hec_index":"","log_file":"","splunk_home":""},"status":"queued"}' \
+        > "$st/queue/mvfail-2.json"
+    # Stub CLI: takes the migration lock (marker-signalled), makes queue/
+    # UNWRITABLE, exits 1 -> the contention requeue mv must FAIL.
+    cat > "$base/bin-a/cli" <<EOF
+#!/usr/bin/env bash
+rm -f "$base/held-b"
+( exec 7>"$base/lock-b"; flock -x 7; : > "$base/held-b"; sleep 2 ) &
+for i in 1 2 3 4 5 6 7 8 9 10; do [[ -e "$base/held-b" ]] && break; sleep 0.05; done
+chmod 555 "$st/queue"
+sleep 0.2
+exit 1
+EOF
+    chmod +x "$base/bin-a/cli"
+    BUCKET_ROLLER_HOME="$base/home-b" \
+        "$APP_DIR/bin/bucket-roller-worker" --once --quiet-secs 0 \
+        --lock-timeout 1 --lock-wait-max 1 \
+        --state-dir "$st" --lock-file "$base/lock-b" \
+        --cli-bin "$base/bin-a/cli" --splunk-home "/nonexistent" >/dev/null 2>&1
+    rc=$?
+    chmod 755 "$st/queue" 2>/dev/null || true
+    [[ $rc -eq 0 ]] || { printf '  (b) worker exit %d (want 0)\n' "$rc" >&2; return 1; }
+    grep -q 'ORPHANED at' "$base/home-b/log/worker.log" \
+        || { printf '  (b) failed requeue was SILENT (no ORPHANED log)\n' >&2; return 1; }
+    grep -q 'recover manually' "$base/home-b/log/worker.log" \
+        || { printf '  (b) orphan log lacks manual recovery steps\n' >&2; return 1; }
+    grep -q 'requeued to queue/ (lock contention' "$base/home-b/log/worker.log" \
+        && { printf '  (b) failed requeue reported as SUCCESS\n' >&2; return 1; }
+    [[ -f "$st/inprogress/mvfail-2.json" ]] || { printf '  (b) orphaned job file vanished\n' >&2; return 1; }
+    # let the stub's background holder finish before cleanup
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        [[ -e "$base/held-b" ]] && { sleep 2; break; }
+        sleep 0.2
+    done
+    return 0
+}
+
+# ----------------------------------------------------------------------------
 # Run all tests
 # ----------------------------------------------------------------------------
 FIXTURE="$(build_fixture)"
@@ -1905,6 +2005,7 @@ run_test "32. enqueue auto-spawn: detached one-shot worker"     test_enqueue_aut
 run_test "33. worker --once drain semantics (quiet/lock-cap)"   test_worker_once_drain_semantics
 run_test "34. worker --once lock-held e2e (bounded, no loss)"   test_worker_once_lock_wait_e2e
 run_test "35. post-CLI contention requeue (race fix, not failed/)" test_worker_contention_requeue
+run_test "36. mv-failure guards (explicit rc, no silent orphans)" test_worker_mv_failure_guards
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
