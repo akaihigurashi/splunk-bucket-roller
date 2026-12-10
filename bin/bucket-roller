@@ -18,7 +18,7 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="2.2.0"
 
 # UUID shape used by Splunk for clustered bucket names.
 # Confirmed naming convention (hot_v1_<localid> for hot, db_/rb_<times>_<localid>[_<guid>]
@@ -76,6 +76,21 @@ EXIT_STATUS=0
 RUN_END_LOGGED=0
 IN_TRAP=0   # set inside trap handlers: shrinks HEC retries so exit stays fast
 TOTAL_LEGACY=0
+# Audit provenance (v2.2.0): who asked for this run and through which door.
+REQUESTED_VIA="cli"   # "cli" | "app" (the worker passes the job's value down)
+JOB_ID=""             # queue job id (app-triggered runs; empty for CLI runs)
+OPERATOR=""           # effective user (SUDO_USER under sudo); resolved in resolve_options
+# HEC spool/replay (v2.2.0): events that cannot be delivered - because Splunk
+# is stopped during the rename phase, or delivery failed - are appended to a
+# local spool file (NDJSON, dir 0700 / file 0600) and re-POSTed after
+# 'splunk start' succeeds (NORMAL path only, never the failure trap's fast
+# path). The local file log stays the source of truth; a failed drain keeps
+# the spool for the next run and WARNs with its path.
+HEC_SPOOL_DIR=""      # resolved in resolve_options (default <log-dir>/bucket_roller.hec-spool)
+SPOOL_CAP_WARNED=0
+RENAMED_TOTAL=0       # buckets actually renamed this run (run_end audit totals)
+SKIPPED_TOTAL=0       # legacy buckets NOT renamed (run_end audit totals)
+HEC_EVENT_EXTRA=""    # pending extra event keys - JSON fragment, see hec_extra()
 # Safety tracking: if a run stops Splunk it MUST end with Splunk started,
 # even on the failure paths (see on_exit).
 SPLUNK_STOPPED=0
@@ -205,11 +220,23 @@ json_escape() {
 # into the named index if it is within the token's allowed indexes list.
 #   https://docs.splunk.com/Documentation/Splunk/latest/Data/UsetheHTTPEventCollector
 # setup_hec.sh scopes the token to the configured index, so this works out of the box.
+# hec_extra KEY VALUE - queue an extra audit key for the NEXT event(s).
+# The fragment accumulates as raw JSON (each fragment carries its LEADING
+# comma: ,"k1":"v1","); values go through json_escape) and build_hec_json
+# splices it after "guid", so an EMPTY HEC_EVENT_EXTRA still leaves valid
+# JSON. Callers reset HEC_EVENT_EXTRA="" after their log() call. Additive
+# only - the event schema stays backward compatible (dashboards via spath).
+hec_extra() {
+    local kv
+    kv=",\"$1\":\"$(json_escape "$2")\""
+    HEC_EVENT_EXTRA="${HEC_EVENT_EXTRA}${kv}"
+}
+
 build_hec_json() {
     local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
     local host
     host="$(json_escape "${HOSTNAME:-$(hostname 2>/dev/null || echo unknown)}")"
-    printf '{"time":%d,"host":"%s","index":"%s","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"%s","level":"%s","action":"%s","index":"%s","bucket":"%s","guid":"%s","message":"%s"}}' \
+    printf '{"time":%d,"host":"%s","index":"%s","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"%s","level":"%s","action":"%s","index":"%s","bucket":"%s","guid":"%s"%s,"message":"%s"}}' \
         "$(date +%s)" \
         "$host" \
         "$(json_escape "$HEC_INDEX")" \
@@ -219,6 +246,7 @@ build_hec_json() {
         "$(json_escape "$idx")" \
         "$(json_escape "$bkt")" \
         "$(json_escape "$g")" \
+        "$HEC_EVENT_EXTRA" \
         "$(json_escape "$msg")"
 }
 
@@ -243,16 +271,88 @@ hec_curl_post() {
         "$url" >/dev/null 2>&1
 }
 
+# hec_spool_append PAYLOAD - append one event JSON line to the spool file.
+# Dir 0700 / file 0600, NDJSON (one JSON object per line), append-only. The
+# payload NEVER contains the HEC token (build_hec_json carries no credentials).
+# Logging problems here must never fail the migration: worst case the event
+# stays in the file log (source of truth) and we WARN.
+hec_spool_append() {
+    local payload="$1" dir="${HEC_SPOOL_DIR:-}" file sz
+    [[ -n "$dir" ]] || return 0   # spooling disabled (explicit "")
+    file="$dir/events.ndjson"
+    if [[ ! -d "$dir" ]]; then
+        if ! mkdir -p "$dir" 2>/dev/null; then
+            log WARN hec_spool "could not create spool dir ${dir}; event stays in the file log only"
+            return 1
+        fi
+        chmod 700 "$dir" 2>/dev/null || true
+    fi
+    if [[ ! -f "$file" ]]; then
+        : > "$file" 2>/dev/null || { log WARN hec_spool "could not create spool file ${file}; event stays in the file log only"; return 1; }
+        chmod 600 "$file" 2>/dev/null || true
+    fi
+    if ! printf '%s\n' "$payload" >> "$file" 2>/dev/null; then
+        log WARN hec_spool "spool append failed (${file}); event stays in the file log only"
+        return 1
+    fi
+    # Size cap: warn ONCE above 10 MB (delivery is broken or the spool was
+    # never drained; never fail the migration over logging).
+    sz="$(stat -c %s "$file" 2>/dev/null || echo 0)"
+    if [[ "$sz" -gt 10485760 && "$SPOOL_CAP_WARNED" -eq 0 ]]; then
+        SPOOL_CAP_WARNED=1
+        log WARN hec_spool "HEC spool ${file} exceeds 10 MB (${sz} bytes) - check HEC delivery; events also remain in the file log"
+    fi
+    return 0
+}
+
+# hec_spool_drain - re-POST all spooled events. Called ONLY on the normal
+# path after 'splunk start' succeeded (never inside the failure trap's fast
+# path, where HEC delivery must not delay the exit). Best effort: every line
+# re-POSTed -> truncate the spool; any failure -> KEEP the file (self-heals
+# on the next run) and WARN with its path. The file log stays source of truth.
+hec_spool_drain() {
+    local file url line total=0 ok=0
+    [[ -n "${HEC_SPOOL_DIR:-}" ]] || return 0
+    file="$HEC_SPOOL_DIR/events.ndjson"
+    [[ -f "$file" ]] || return 0
+    if [[ ! -s "$file" ]]; then
+        rm -f "$file" 2>/dev/null || true
+        return 0
+    fi
+    if [[ -z "${HEC_URL:-}" || -z "${HEC_TOKEN:-}" ]]; then
+        log WARN hec_spool "spool kept at ${file} (HEC not configured on this run); file log remains source of truth"
+        return 0
+    fi
+    url="${HEC_URL%/}/services/collector/event"
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        total=$((total + 1))
+        if hec_curl_post "$line" "$url" 10; then
+            ok=$((ok + 1))
+        fi
+    done < "$file"
+    if [[ "$ok" -eq "$total" ]]; then
+        : > "$file" 2>/dev/null || true   # truncate; the 0600 file stays for reuse
+        if [[ "$total" -gt 0 ]]; then
+            log INFO hec_spool "drained spool: re-POSTed ${total} event(s) after Splunk start"
+        fi
+    else
+        log WARN hec_spool "spool drain incomplete (${ok}/${total} re-POSTed); spool KEPT at ${file} (retried on the next run); file log remains source of truth"
+    fi
+    return 0
+}
+
 # hec_send_event LEVEL ACTION INDEX BUCKET GUID MESSAGE
-# Best-effort: 3 attempts with short backoff, then WARN and continue.
+# Best-effort: 3 attempts with short backoff; on failure the event is SPOOLED
+# (audit events must not vanish while Splunk is stopped) and a WARN follows.
 # Never fails the migration because logging is down.
 hec_send_event() {
     local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
-    local payload url attempt delay
+    local payload url attempt delay max_attempts timeout_s
 
-    # Recursion guard: the delivery-failure WARN itself must not go through HEC.
-    # log() has already written it to console + log file; just stop here.
-    if [[ "$action" == "hec_error" ]]; then
+    # Recursion guard: the delivery-failure/spool WARNs themselves must not go
+    # through HEC. log() has already written them to console + log file.
+    if [[ "$action" == "hec_error" || "$action" == "hec_spool" ]]; then
         return 0
     fi
 
@@ -264,10 +364,19 @@ hec_send_event() {
     payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg")"
     url="${HEC_URL%/}/services/collector/event"
 
+    # Stopped window (Splunk down during the rename phase): HEC lives on the
+    # same instance, so delivery CANNOT succeed - spool straight away without
+    # burning retry sleeps. The spool is drained after 'splunk start'.
+    if [[ "$SPLUNK_STOPPED" -eq 1 && "$SPLUNK_STARTED" -eq 0 ]]; then
+        hec_spool_append "$payload"
+        return 0
+    fi
+
     # Inside trap handlers (on_error/on_exit): ONE quick attempt, no retries or
     # sleeps - the file log is already written, and HEC must never delay the
     # exit (and the Splunk restart in on_exit).
-    local max_attempts=3 timeout_s=10
+    max_attempts=3
+    timeout_s=10
     if [[ "$IN_TRAP" -eq 1 ]]; then
         max_attempts=1
         timeout_s=3
@@ -280,7 +389,10 @@ hec_send_event() {
         fi
         if [[ "$attempt" -lt "$max_attempts" ]]; then sleep "$delay"; delay=$((delay * 2)); fi
     done
-    log WARN hec_error "HEC delivery failed after ${max_attempts} attempt(s) (action=${action}); local log remains source of truth"
+    # All attempts failed: spool the event, then WARN (spool is drained after
+    # the next successful start; the file log is already written either way).
+    hec_spool_append "$payload"
+    log WARN hec_error "HEC delivery failed after ${max_attempts} attempt(s) (action=${action}); event spooled to ${HEC_SPOOL_DIR:-<spool disabled>}; local log remains source of truth"
 }
 
 # ----------------------------------------------------------------------------
@@ -533,7 +645,15 @@ append_guid_to_buckets() {
                 log INFO guid_append "[dry-run] would rename ${bucket_name} -> ${bucket_name}_${guid}" "$index" "$bucket_name" "$guid"
             else
                 mv "$bucket" "${bucket}_${guid}"
+                # Audit-grade rename record: old_name/new_name/index/guid as
+                # structured event keys - the index alone then is a complete
+                # record of every bucket rename (v2.2.0, additive keys).
+                HEC_EVENT_EXTRA=""
+                hec_extra old_name "$bucket_name"
+                hec_extra new_name "${bucket_name}_${guid}"
                 log INFO guid_append "renamed ${bucket_name} -> ${bucket_name}_${guid}" "$index" "$bucket_name" "$guid"
+                HEC_EVENT_EXTRA=""
+                RENAMED_TOTAL=$((RENAMED_TOTAL + 1))
             fi
             renamed=$((renamed + 1))
         fi
@@ -821,6 +941,37 @@ resolve_options() {
     elif [[ -n "${CFG_LOG_FILE:-}" ]]; then LOG_FILE="$CFG_LOG_FILE"
     fi
 
+    # Audit provenance (v2.2.0): flag > env > default "cli". The worker passes
+    # the job's requested_via/job_id down so CLI run events correlate with the
+    # queue job in the audit trail.
+    if [[ -n "${FLAG_REQUESTED_VIA:-}" ]]; then REQUESTED_VIA="$FLAG_REQUESTED_VIA"
+    elif [[ -n "${BUCKET_ROLLER_REQUESTED_VIA:-}" ]]; then REQUESTED_VIA="$BUCKET_ROLLER_REQUESTED_VIA"
+    fi
+    if [[ -n "${FLAG_JOB_ID:-}" ]]; then JOB_ID="$FLAG_JOB_ID"
+    elif [[ -n "${BUCKET_ROLLER_JOB_ID:-}" ]]; then JOB_ID="$BUCKET_ROLLER_JOB_ID"
+    fi
+    case "$REQUESTED_VIA" in
+        cli|app) ;;
+        *) echo "ERROR: --requested-via must be 'cli' or 'app', got '$REQUESTED_VIA'" >&2; exit 2 ;;
+    esac
+    if [[ -n "$JOB_ID" ]]; then
+        [[ "$JOB_ID" =~ ^[A-Za-z0-9_.:\-]+$ ]] || {
+            echo "ERROR: --job-id contains unsupported characters (allowed: letters, digits, underscore, dot, colon, hyphen), got '$JOB_ID'" >&2
+            exit 2
+        }
+    fi
+    # Effective operator for audit events: SUDO_USER when running under sudo.
+    if [[ -n "${SUDO_USER:-}" ]]; then OPERATOR="$SUDO_USER"; else OPERATOR="$(id -un)"; fi
+
+    # HEC spool dir (v2.2.0): flag > env > default anchored next to the log
+    # file. An explicitly given "" (flag) or unset-but-empty env disables
+    # spooling - the file log then stays the only trail during a stopped
+    # Splunk. ${VAR+x} distinguishes "set to empty" from "not set".
+    if [[ -n "${FLAG_HEC_SPOOL_DIR_GIVEN:-}" ]]; then HEC_SPOOL_DIR="$FLAG_HEC_SPOOL_DIR"
+    elif [[ -n "${BUCKET_ROLLER_HEC_SPOOL_DIR+set}" ]]; then HEC_SPOOL_DIR="${BUCKET_ROLLER_HEC_SPOOL_DIR:-}"
+    elif [[ -n "$LOG_FILE" ]]; then HEC_SPOOL_DIR="$(dirname "$LOG_FILE")/bucket_roller.hec-spool"
+    fi
+
     if [[ -n "${FLAG_LOCK_FILE:-}" ]]; then LOCK_FILE="$FLAG_LOCK_FILE"
     elif [[ -n "${BUCKET_ROLLER_LOCK_FILE:-}" ]]; then LOCK_FILE="$BUCKET_ROLLER_LOCK_FILE"
     elif [[ -n "${CFG_LOCK_FILE:-}" ]]; then LOCK_FILE="$CFG_LOCK_FILE"
@@ -934,6 +1085,13 @@ Options:
       --hec-index NAME     Index for HEC events (default: bucket_roller).
       --roll-wait SECONDS  Max seconds to wait for hot buckets to roll
                            (default: 10; polls, see docs).
+      --requested-via V   Audit provenance tag: "cli" (default) or "app"
+                           (the Splunk app's worker passes the job's value).
+      --job-id ID         Queue job id to stamp on audit events (app runs).
+      --hec-spool-dir DIR Spool dir for undeliverable HEC events (default:
+                           <log-file dir>/bucket_roller.hec-spool; passing ""
+                           disables spooling - file log then stays the only
+                           trail during a stopped Splunk).
       --as-root            OPTIONAL root path for edge cases only (Splunk
                            managed by a root systemd unit, aggressive
                            Restart=always, or stray root-owned bucket files).
@@ -949,7 +1107,8 @@ Precedence: flag > env var (BUCKET_ROLLER_*) > config file > default.
 Env vars: BUCKET_ROLLER_SPLUNK_HOME, _SPLUNK_USER, _SPLUNK_GROUP, _LOG_FILE,
   _LOCK_FILE, _DRY_RUN, _YES, _MULTI, _INDEX (comma/space separated),
   _EXCLUDE (comma/space separated), _ROLL_WAIT, _HEC_URL, _HEC_TOKEN,
-  _HEC_INDEX, _AS_ROOT, _SPLUNK_SERVICE.
+  _HEC_INDEX, _AS_ROOT, _SPLUNK_SERVICE, _REQUESTED_VIA, _JOB_ID,
+  _HEC_SPOOL_DIR.
 
 Always-excluded indexes: _internaldb audit _metrics _introspection
   _configtracker _telemetry
@@ -971,6 +1130,8 @@ parse_args() {
     FLAG_LOG_FILE="" FLAG_LOCK_FILE="" FLAG_DRY_RUN="" FLAG_YES=""
     FLAG_MULTI="" FLAG_ROLL_WAIT="" FLAG_HEC_URL="" FLAG_HEC_TOKEN=""
     FLAG_HEC_INDEX="" FLAG_AS_ROOT="" FLAG_SPLUNK_SERVICE=""
+    FLAG_REQUESTED_VIA="" FLAG_JOB_ID="" FLAG_HEC_SPOOL_DIR=""
+    FLAG_HEC_SPOOL_DIR_GIVEN=""
     CONFIG_FILE_GIVEN=""
     declare -ga FLAG_INDEX_LIST=() FLAG_EXCLUDE_LIST=()
 
@@ -1000,6 +1161,12 @@ parse_args() {
             --hec-index=*)     FLAG_HEC_INDEX="${1#*=}" ;;
             --roll-wait)       [[ $# -ge 2 ]] || { echo "ERROR: --roll-wait requires a value" >&2; exit 2; }; FLAG_ROLL_WAIT="$2"; shift ;;
             --roll-wait=*)     FLAG_ROLL_WAIT="${1#*=}" ;;
+            --requested-via)   [[ $# -ge 2 ]] || { echo "ERROR: --requested-via requires a value" >&2; exit 2; }; FLAG_REQUESTED_VIA="$2"; shift ;;
+            --requested-via=*) FLAG_REQUESTED_VIA="${1#*=}" ;;
+            --job-id)          [[ $# -ge 2 ]] || { echo "ERROR: --job-id requires a value" >&2; exit 2; }; FLAG_JOB_ID="$2"; shift ;;
+            --job-id=*)        FLAG_JOB_ID="${1#*=}" ;;
+            --hec-spool-dir)   [[ $# -ge 2 ]] || { echo "ERROR: --hec-spool-dir requires a value" >&2; exit 2; }; FLAG_HEC_SPOOL_DIR="$2"; FLAG_HEC_SPOOL_DIR_GIVEN=1; shift ;;
+            --hec-spool-dir=*) FLAG_HEC_SPOOL_DIR="${1#*=}"; FLAG_HEC_SPOOL_DIR_GIVEN=1 ;;
             --as-root)         FLAG_AS_ROOT=1 ;;
             --splunk-service)  [[ $# -ge 2 ]] || { echo "ERROR: --splunk-service requires a value" >&2; exit 2; }; FLAG_SPLUNK_SERVICE="$2"; shift ;;
             --splunk-service=*) FLAG_SPLUNK_SERVICE="${1#*=}" ;;
@@ -1162,7 +1329,18 @@ main() {
 
     print_header
     echo "run id: ${RUN_ID}"
-    log INFO run_start "${SCRIPT_NAME} v${SCRIPT_VERSION} starting; run id: ${RUN_ID}; dry_run=${DRY_RUN}; as_root=${AS_ROOT}; user=$(id -un)"
+    # Audit-rich run_start (v2.2.0): ADDITIVE event keys - operator, hostname,
+    # splunk_home, tool_version, requested_via (+ job_id on app-triggered runs).
+    # The file/console message keeps its v1 shape and gains the same facts.
+    HEC_EVENT_EXTRA=""
+    hec_extra operator "$OPERATOR"
+    hec_extra hostname "${HOSTNAME:-$(hostname 2>/dev/null || echo unknown)}"
+    hec_extra splunk_home "$SPLUNK_HOME"
+    hec_extra tool_version "$SCRIPT_VERSION"
+    hec_extra requested_via "$REQUESTED_VIA"
+    if [[ -n "$JOB_ID" ]]; then hec_extra job_id "$JOB_ID"; fi
+    log INFO run_start "${SCRIPT_NAME} v${SCRIPT_VERSION} starting; run id: ${RUN_ID}; dry_run=${DRY_RUN}; as_root=${AS_ROOT}; user=${OPERATOR}; requested_via=${REQUESTED_VIA}${JOB_ID:+; job_id=${JOB_ID}}"
+    HEC_EVENT_EXTRA=""
 
     # Fail fast if another run is in progress.
     acquire_lock
@@ -1272,9 +1450,30 @@ main() {
     echo -e "${GREEN}${BOLD}Processing complete.${NC}"
     start_splunk
 
+    # v2.2.0: drain the HEC spool on the NORMAL path only (never inside the
+    # failure trap's fast path): events spooled during the stopped window are
+    # re-POSTed now that HEC is reachable again. Best effort; a failed drain
+    # keeps the spool for the next run and WARNs with its path.
+    hec_spool_drain
+
     print_monitor_cmd "$TOTAL_LEGACY" "$guid"
 
-    log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success"
+    # Audit-rich run_end (v2.2.0, ADDITIVE event keys): totals + the auditor's
+    # note that replication tracking continues in the app - the expected
+    # fully-replicated count equals the number of buckets renamed. The message
+    # keeps the v1 'total_legacy_buckets=' token (overview.xml rex depends on it).
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        SKIPPED_TOTAL=0   # preview mode: nothing was renamed or skipped by design
+    else
+        SKIPPED_TOTAL=$((TOTAL_LEGACY - RENAMED_TOTAL))
+        if [[ "$SKIPPED_TOTAL" -lt 0 ]]; then SKIPPED_TOTAL=0; fi
+    fi
+    HEC_EVENT_EXTRA=""
+    hec_extra legacy_counted "$TOTAL_LEGACY"
+    hec_extra renamed "$RENAMED_TOTAL"
+    hec_extra skipped "$SKIPPED_TOTAL"
+    log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}"
+    HEC_EVENT_EXTRA=""
     RUN_END_LOGGED=1
     echo -e "${GREEN}${BOLD}All done!${NC} 🚀"
 }

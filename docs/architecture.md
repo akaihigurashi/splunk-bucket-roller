@@ -125,11 +125,25 @@ One JSON object per log event:
     "bucket": "<bucket dir name or empty>",
     "guid": "<instance guid or empty>",
     "message": "human-readable text",
-    "job_id": "<queue job id - worker job events only; CLI events omit this key entirely>",
-    "requested_via": "app|cli - worker job events only; CLI events omit this key entirely"
+    "job_id": "<queue job id - worker job events; CLI events of app-triggered runs (v2.2.0); omitted otherwise>",
+    "requested_via": "app|cli - worker job events; CLI run_start of app-triggered runs (v2.2.0); omitted otherwise"
   }
 }
 ```
+
+v2.2.0 **additive** event keys (older events simply lack them — dashboards
+extract with `| spath`, so nothing breaks):
+
+- `run_start`: `operator` (effective user; `SUDO_USER` under sudo),
+  `hostname`, `splunk_home`, `tool_version`, `requested_via`, and `job_id`
+  on app-triggered runs.
+- `guid_append` (per rename): `old_name`, `new_name` (in addition to the
+  existing `index`/`bucket`/`guid` keys) — the index alone is then a complete
+  record of every bucket rename.
+- `run_end`: `legacy_counted`, `renamed`, `skipped` (stringified integers),
+  plus a message note that the expected fully-replicated count equals the
+  renamed total. The v1 `total_legacy_buckets=` token in the message is kept
+  (overview.xml's `rex` depends on it).
 
 Notes:
 
@@ -160,11 +174,39 @@ Notes:
   so a single Splunk search (`run_id=<id>`) reconstructs the full timeline;
   the Run History dashboard groups events by `run_id`.
 
+## HEC spool & replay (v2.2.0)
+
+HEC lives on the same Splunk instance being migrated, so during the rename
+phase (Splunk stopped) delivery *cannot* succeed. Audit events must not
+vanish in that window — nor on any delivery failure:
+
+1. **Capture.** While `SPLUNK_STOPPED=1 && SPLUNK_STARTED=0`, events go
+   straight to the spool (no delivery attempt, no retry sleeps). Outside the
+   stopped window, delivery keeps its 3-attempt policy; after the final
+   failure the event is spooled too.
+2. **Spool file.** `<log-dir>/bucket_roller.hec-spool/events.ndjson` —
+   NDJSON (one JSON object per line), append-only, dir mode 0700 / file mode
+   0600. The payload never contains the HEC token (the token rides in curl's
+   `--config` on stdin, never in the payload). Above 10 MB the CLI WARNs once
+   per run. Location: `--hec-spool-dir` / `BUCKET_ROLLER_HEC_SPOOL_DIR`;
+   default anchored next to the log file; passing an explicitly empty value
+   disables spooling (the file log then stays the only trail).
+3. **Drain.** After `splunk start` succeeds on the **normal** path (never
+   inside the failure trap's fast path, where HEC must not delay the exit or
+   the Splunk restart), every spooled line is re-POSTed; on full success the
+   file is truncated. Any failure keeps the file for the next run and WARNs
+   with its path. The local file log remains the source of truth in all cases.
+
+Failure modes: spool dir/file not creatable → WARN, event stays in the file
+log only; drain with HEC unconfigured on this run → spool kept, WARN with
+path; drain partially failing → spool kept (self-heals next run), WARN.
+
 ## Failure modes
 
 | Failure | Behavior |
 |---|---|
-| HEC unreachable / Splunk down | 3 delivery attempts with backoff, then WARN event locally and **continue**. The migration never fails because logging is down; the local log file remains the source of truth. |
+| HEC unreachable / Splunk down | 3 delivery attempts with backoff, then the event is **spooled** (`<log-dir>/bucket_roller.hec-spool/`, see above) and a WARN follows locally; re-POSTed after the next successful `splunk start`. Stopped-window events spool immediately (no retries). The migration never fails because logging is down; the local log file remains the source of truth. |
+| Spool undrainable (HEC unconfigured / still failing) | Spool file kept for the next run, WARN with its path; events also remain in the file log. A >10 MB spool WARNs once per run. |
 | `curl` not installed | HEC silently skipped (transport is optional); console + file logging unaffected. |
 | Lock held by another run | Fail fast before confirmation, clear message, exit 1. |
 | Capability check fails (no rename perms, or `--as-root` without actual root) | ERROR event + guidance (run as splunk user / use `sudo --as-root`), exit 1 — before any side effects. |

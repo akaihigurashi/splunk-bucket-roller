@@ -141,6 +141,9 @@ without it the first selection is processed immediately.
 | `--hec-token TOKEN` | `BUCKET_ROLLER_HEC_TOKEN` | `hec_token` | — | HEC token |
 | `--hec-index NAME` | `BUCKET_ROLLER_HEC_INDEX` | `hec_index` | `bucket_roller` | Index for HEC events |
 | `--roll-wait SECONDS` | `BUCKET_ROLLER_ROLL_WAIT` | `roll_wait` | `10` | Max wait for hot buckets to roll (polls) |
+| `--requested-via V` | `BUCKET_ROLLER_REQUESTED_VIA` | — | `cli` | Audit provenance tag (`cli`/`app`; the app's worker passes the job's value) |
+| `--job-id ID` | `BUCKET_ROLLER_JOB_ID` | — | — | Queue job id stamped on audit events (app-triggered runs) |
+| `--hec-spool-dir DIR` | `BUCKET_ROLLER_HEC_SPOOL_DIR` | — | `<log-file dir>/bucket_roller.hec-spool` | Spool dir for undeliverable HEC events; an explicitly empty value disables spooling |
 | `--as-root` | `BUCKET_ROLLER_AS_ROOT` | `as_root` | off | OPTIONAL root edge-case path (systemctl stop/start, Restart= masking, chown safety net). Requires sudo. |
 | `--splunk-service UNIT` | `BUCKET_ROLLER_SPLUNK_SERVICE` | `splunk_service` | `Splunk` | systemd unit used by `--as-root` |
 | `-m, --multi` | `BUCKET_ROLLER_MULTI` | `multi` | off | Multi-select mode |
@@ -178,6 +181,38 @@ events of a single run; it is printed at start and included in every event.
 continue. **The local log file is always the source of truth** — a down Splunk
 or HEC never fails or delays the migration.
 
+### Audit trail (v2.2.0)
+
+Two complementary trails, by design:
+
+1. **Local file log** (`--log-file`, default `/var/log/bucket_roller.log`) —
+   always written, never lost. Source of truth.
+2. **HEC events** (`index=bucket_roller`, sourcetype `bucket_roller:cli`) —
+   the searchable trail in Splunk, surfaced by the app's Overview / Run
+   History / **Audit Trail** views. Events are audit-rich since v2.2.0:
+   `run_start` carries `operator` (effective user, `SUDO_USER` under sudo),
+   `hostname`, `splunk_home`, `tool_version`, `requested_via` (+ `job_id` on
+   app-triggered runs); every `guid_append` rename carries `old_name` +
+   `new_name`; `run_end` carries the counted/renamed/skipped totals. All keys
+   are additive — the schema never renames or removes.
+
+**Spool guarantees:** HEC lives on the instance being migrated, so events
+emitted while Splunk is stopped (the rename phase) or on delivery failure are
+appended to a local spool (`<log-dir>/bucket_roller.hec-spool/events.ndjson`,
+dir 0700 / file 0600, NDJSON) and re-POSTed after the next successful
+`splunk start`. A failed drain keeps the spool for the next run (WARN with
+its path); a >10 MB spool WARNs once. The spooled payload never contains the
+HEC token. Worst case (spool disabled or unwritable): events exist only in
+the file log — that is the documented fallback, not a loss.
+
+**Retention:** the tool ships **no retention guess** for the Splunk-side
+trail. How long `index=bucket_roller` (and the trend-snapshot index
+`bucket_roller_snapshot`) keep events is an operator decision — set it via
+your index's retention policy (e.g. `frozenTimePeriodInSecs` in an
+`indexes.conf` override) to match your audit requirements. The local spool
+file is drained-and-truncated, not a retention store; prune it only after
+confirming delivery.
+
 Set up the index + token on your Splunk instance with the bundled app's
 `splunk-app/bin/setup_hec.sh` (see [docs/splunk-app.md](docs/splunk-app.md)),
 then:
@@ -195,8 +230,9 @@ event is indexed into that index if it is within the token's allowed indexes —
 ## Splunk app + queue bridge (optional)
 
 `splunk-app/` installs as `$SPLUNK_HOME/etc/apps/bucket_roller` ("Bucket
-Roller") with five views: Overview, **Start Migration**, Run History,
-Migration Progress (`dbinspect`-based), and Setup. See
+Roller") with six views: Overview, **Start Migration**, Run History,
+Migration Progress (`dbinspect`-based, replication-complete verdict),
+**Audit Trail**, and Setup. See
 [docs/splunk-app.md](docs/splunk-app.md).
 
 The **Start Migration** view and the `bucket_roller_queue` search command let

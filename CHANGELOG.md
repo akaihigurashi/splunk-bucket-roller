@@ -1,5 +1,58 @@
 # Changelog
 
+## v2.2.0
+
+### Features — replication-complete visibility (`migration_progress.xml`)
+
+- **Verdict row (top):** single-value panels answering "have ALL buckets
+  arrived on ALL expected peers?" — status word+icon (`(✓) COMPLETE` /
+  `(…) IN PROGRESS`), % complete with the transparent formula in the title,
+  total / migrated / fully-replicated / pending counts, and remaining
+  pending volume in human-readable GB/MB from the real `sizeOnDiskMB`
+  dbinspect field (capital B — verified in the search reference). Status
+  colors ride the % panel via numeric thresholds (`rangeColors` are
+  numeric-only in SimpleXML): warning amber < 100%, success green at 100%.
+- **"Buckets not yet replicated" table:** every bucket with
+  `peers < $expected_peers$` or not migrated — index, bucketId, peers n/m,
+  server list, sizeOnDiskMB, path; sorted by size desc; capped at the first
+  1000 rows with a visible truncation note in the title.
+- **Trend:** a shipped scheduled snapshot (`default/savedsearches.conf`,
+  every 10 min) stores per-(index, peers) bucket counts + volume via
+  `| collect` into `index=bucket_roller_snapshot` (stanza in the new
+  `default/indexes.conf`; an index definition takes effect on a splunkd
+  restart). Two timechart panels: complete % over time and pending
+  buckets/volume over time. The chart-time SPL applies the view's
+  `$expected_peers$` token (saved searches cannot see view tokens).
+- **Reorder:** replication leads; the rename-% chart is demoted to the
+  bottom, labeled informational ("the rename phase completes in seconds").
+  The v1-compatible SPL snippet panel is kept.
+
+### Features — audit-grade logging hardening (CLI + worker)
+
+- **HEC spool & replay:** events that cannot be delivered — because Splunk
+  is stopped during the rename phase (spooled immediately, no retry sleeps)
+  or because delivery failed — are appended as NDJSON to
+  `<log-dir>/bucket_roller.hec-spool/events.ndjson` (dir 0700, file 0600).
+  After `splunk start` succeeds on the NORMAL path the spool is re-POSTed
+  and truncated (never inside the failure trap's fast path). Failed drains
+  keep the spool for the next run and WARN with its path; a >10 MB spool
+  WARNs once. The spooled payload never contains the HEC token. Spooling
+  can be disabled with `--hec-spool-dir ""` (env `BUCKET_ROLLER_HEC_SPOOL_DIR`).
+- **Audit-rich events (additive schema — no renames, old dashboards keep
+  working):** `run_start` gains `operator` (effective user; `SUDO_USER`
+  under sudo), `hostname`, `splunk_home`, `tool_version`, `requested_via`
+  and (app runs) `job_id`; every `guid_append` rename gains `old_name` +
+  `new_name` (plus the existing index/bucket/guid keys); `run_end` gains
+  `legacy_counted`, `renamed`, `skipped` and states that the expected
+  fully-replicated count equals the renamed total. The worker now passes
+  `--requested-via`/`--job-id` down to the CLI so CLI run events correlate
+  with the queue job.
+- **New Audit Trail view** (`audit.xml`, nav entry): every `bucket_roller:cli`
+  event of the last 7 days with the operator resolved per `run_id` from
+  `run_start` (left join, explicit fallback marker), plus an actions-over-
+  time chart. No red in this view (one-red-per-view budget).
+- **Version:** CLI `SCRIPT_VERSION` 2.2.0; app.conf 2.2.0 aligned.
+
 ## v2.1.0
 
 ### Features

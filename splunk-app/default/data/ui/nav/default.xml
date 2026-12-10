@@ -4,6 +4,7 @@
     <view name="start_migration" />
     <view name="run_history" />
     <view name="migration_progress" />
+    <view name="audit" />
     <view name="setup" />
   </collection>
 </nav>

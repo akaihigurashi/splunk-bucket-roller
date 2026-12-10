@@ -1,0 +1,61 @@
+<form version="1.1" label="Bucket Roller Audit Trail" restartKeyNone="true">
+  <!--
+    Audit trail: every bucket_roller:cli event, with the effective operator.
+
+    Provenance keys (operator, requested_via, job_id) are ADDITIVE event keys
+    introduced in v2.2.0 on run_start / guid_append / run_end events; older
+    events simply lack them. `operator` is stamped on run_start only, so the
+    table looks it up per run_id via a left join and falls back to an explicit
+    marker when no run_start is inside the search window (join is the standard
+    Splunk search command; subsearch limit default 50000 runs is ample here).
+
+    Field extraction via "| spath" (HEC event schema: see overview.xml comment;
+    HEC metadata keys documented in "Format events for HTTP Event Collector":
+    https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector)
+
+    Brand: no red in this view (the ONE-red budget is spent on the dashboard
+    views); the chart uses aubergine/granite/success tokens only.
+  -->
+  <row>
+    <panel>
+      <title>Audit events (last 7 days) — operator resolved from run_start per run_id</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath
+| fields _time, run_id, job_id, level, action, index, bucket, message
+| join type=left run_id [ search index=bucket_roller sourcetype=bucket_roller:cli action="run_start"
+    | spath
+    | fields run_id, operator ]
+| eval operator=if(isnotnull(operator), operator, "(no run_start in window)")
+| sort -_time</query>
+          <earliest>-7d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Actions over time</title>
+      <chart>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath action
+| timechart count by action</query>
+          <earliest>-7d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="charting.chart">column</option>
+        <!-- Brand tokens (no red in this view): aubergine-800, granite-600,
+             success green. -->
+        <option name="charting.seriesColors">[#3a1030,#5f5360,#1d7348]</option>
+        <option name="drilldown">none</option>
+      </chart>
+    </panel>
+  </row>
+</form>

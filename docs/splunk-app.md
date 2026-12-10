@@ -28,7 +28,7 @@ path (see repository README).
    app.conf reference:
    <https://help.splunk.com/en/splunk-enterprise/administer/admin-manual/9.4/configuration-file-reference/9.4.18-configuration-file-reference/app.conf>).
 
-3. Navigation: Home → the five views below
+3. Navigation: Home → the views below
    (`default/data/ui/nav/default.xml`).
 
 4. **Queue bridge (optional):** install the worker on each instance you want
@@ -110,25 +110,69 @@ so no index-time configuration is needed.
 
 ### Migration Progress (`migration_progress.xml`)
 
-- **Per-index progress via `dbinspect`** — bucket dirs are "migrated" when
-  `path` ends with `_<uuid>` (same predicate as the CLI):
+Rebuilt in v2.2.0 around the question an operator actually asks after a run:
+**have ALL buckets arrived on ALL expected peers — complete or not, and what
+is still missing?** Row order: verdict → pending list → per-index detail →
+trend → (demoted) rename-% + history.
 
-  ```spl
-  | dbinspect
-  | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
-  | stats sum(migrated) as migrated, count as total by index
-  | eval pct=round(migrated*100/total, 1)
-  ```
-
-  rendered as a bar chart + table. `dbinspect` field names (`path`, `index`,
-  `bucketId`, `splunk_server`) confirmed in the search reference:
-  <https://docs.splunk.com/Documentation/Splunk/9.4.2/SearchReference/Dbinspect>.
-- **Cluster-peer replication monitor** — static panel with the v1 SPL snippet
-  (`dc(splunk_server) ... BY bucketId | where indexer_count = 2`) for tracking
-  non-replicated buckets on the search head.
+- **Verdict row (top, single values)** — status word+icon (`(✓) COMPLETE` /
+  `(…) IN PROGRESS`), % complete, total, migrated, fully-replicated, pending
+  counts, and remaining pending volume in human-readable GB/MB. The formula
+  is stated in the panel titles: a bucket is *complete* when its `path` ends
+  with `_<uuid>` (migrated) **and** `dc(splunk_server) >= $expected_peers$`
+  (a search on an indexer cluster returns results from primary buckets and
+  their replicated copies — same dbinspect reference). Colors: SimpleXML
+  `rangeColors`/`rangeValues` are numeric-only, so the success/warning
+  tokens (`#1d7348` / `#94530a`) ride the % panel via a threshold at 100;
+  the status panel carries icon + word (brand rule: never color alone).
+- **Buckets not yet replicated** — table of every bucket with
+  `peers < $expected_peers$` or not migrated: index, bucketId, status
+  (`not migrated` / `partial (n/m)`), peers n/m, server list, sizeOnDiskMB,
+  path; sorted by size desc; capped at the first 1000 rows (visible
+  truncation note in the title).
+- **Per-index replication summary** — table + bar chart (buckets vs
+  migrated vs replicated per index). The chart keeps the view's ONE red
+  accent on the key `replicated` series (brand: red is accent-only).
+- **Trend** — two timecharts (complete % over time; pending buckets/volume
+  over time) reading a scheduled snapshot:
+  `default/savedsearches.conf` runs `| dbinspect … | stats … by index, peers
+  | collect index=bucket_roller_snapshot sourcetype=bucket_roller:snapshot`
+  every 10 minutes; the target index ships in `default/indexes.conf`.
+  Mechanism verified against official docs:
+  - `collect` requires a **pre-existing** index (it is not auto-created);
+    a non-`stash` sourcetype counts against license usage —
+    <https://docs.splunk.com/Documentation/Splunk/8.2.12/SearchReference/Collect>,
+    <https://help.splunk.com/splunk-enterprise/spl-search-reference/9.4/search-commands/collect>
+  - scheduled-search stanza shape (`enableSched`, `cron_schedule`,
+    `dispatch.earliest_time`, `dispatch.latest_time`) —
+    <https://docs.splunk.com/Documentation/Splunk/latest/Admin/Savedsearchesconf>
+  - an index definition takes effect on a splunkd **restart** —
+    <https://docs.splunk.com/Documentation/Splunk/9.4.2/Admin/Indexesconf>
+    (until the first restart after app install the scheduled search may
+    error; expected and harmless — every migration run restarts Splunk).
+  The snapshot stores per-(index, peers) counts + volume; the chart-time SPL
+  applies the view's `$expected_peers$` token (a saved search cannot see
+  view tokens).
+- **Rename-% chart (demoted)** — kept but labeled informational: the rename
+  phase completes in seconds; replication is the long pole.
+- **v1-compatible snippet** — the historical-tracking SPL snippet panel is
+  kept next to the trend explanation.
 
   Note: `dbinspect` reflects what Splunk currently sees; numbers update after
-  the CLI has restarted Splunk.
+  the CLI has restarted Splunk and peers have replicated. Verdict-row
+  refresh is 120 s (each refresh costs a dbinspect sweep); detail panels 60 s.
+
+### Audit Trail (`audit.xml`)
+
+- **Audit events (last 7 days)** — every `bucket_roller:cli` event:
+  `_time run_id job_id level action operator index bucket message`. The
+  `operator` key is stamped on `run_start` only (v2.2.0), so the table
+  resolves it per `run_id` with a left `join` against the run_start events
+  and falls back to an explicit `(no run_start in window)` marker.
+- **Actions over time** — small column chart (`timechart count by action`);
+  no red in this view (the one-red budget belongs to the dashboard views).
+- Provenance keys (`operator`, `requested_via`, `job_id`) are additive:
+  events from CLI versions < 2.2.0 simply lack them.
 
 ### Setup (`setup.xml`)
 

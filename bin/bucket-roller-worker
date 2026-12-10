@@ -374,6 +374,9 @@ process_job() {
     for idx in "${indexes[@]}"; do cli_args+=(--index "$idx"); done
     [[ -n "$log_file" ]] && cli_args+=(--log-file "$log_file")
     cli_args+=(--lock-file "$LOCK_FILE")
+    # Audit provenance (v2.2.0): pass the job's requested_via/job_id down so
+    # the CLI's run events correlate with the queue job in the audit trail.
+    cli_args+=(--requested-via "$via" --job-id "$job_id")
 
     worker_log INFO "job ${job_id}: running ${CLI_BIN} ${cli_args[*]}"
     set +e

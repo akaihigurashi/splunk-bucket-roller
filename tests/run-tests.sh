@@ -594,10 +594,14 @@ test_brand_assets() {
 # ----------------------------------------------------------------------------
 test_conf_wellformed() {
     command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
-    python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" <<'PYEOF'
+    # v2.2.0: extended to the new shipped conf files (savedsearches + indexes)
+    # and to their required stanzas/keys.
+    python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
+              "$APP_DIR/default/savedsearches.conf" "$APP_DIR/default/indexes.conf" <<'PYEOF'
 import sys
-for path in sys.argv[1:]:
-    sections = []
+
+def parse(path):
+    stanzas = {}
     current = None
     with open(path) as f:
         for line in f:
@@ -606,14 +610,43 @@ for path in sys.argv[1:]:
                 continue
             if s.startswith('[') and s.endswith(']'):
                 current = s[1:-1]
-                sections.append(current)
+                stanzas.setdefault(current, {})
                 continue
             if current is None or '=' not in s:
                 raise SystemExit('malformed line in %s: %s' % (path, line))
-    if 'bucket_roller_queue' not in sections:
+            k, v = s.split('=', 1)
+            stanzas[current][k.strip()] = v.strip()
+    return stanzas
+
+# commands/searchbnf: the custom search command stanza must exist.
+for path in sys.argv[1:3]:
+    st = parse(path)
+    if 'bucket_roller_queue' not in st:
         raise SystemExit('missing [bucket_roller_queue] stanza in ' + path)
+
+# savedsearches.conf: the replication-snapshot schedule must exist and carry
+# the documented keys (enableSched/cron_schedule/search with | collect).
+ss = parse(sys.argv[3])
+snap = ss.get('bucket_roller_replication_snapshot')
+if snap is None:
+    raise SystemExit('missing [bucket_roller_replication_snapshot] in savedsearches.conf')
+for key in ('enableSched', 'cron_schedule', 'dispatch.earliest_time', 'dispatch.latest_time', 'search'):
+    if key not in snap:
+        raise SystemExit('savedsearch stanza missing ' + key)
+if '| collect' not in snap['search'] or 'index=bucket_roller_snapshot' not in snap['search']:
+    raise SystemExit('snapshot search must collect into index=bucket_roller_snapshot')
+
+# indexes.conf: the snapshot target index must be defined (collect requires a
+# pre-existing index).
+ix = parse(sys.argv[4])
+if 'bucket_roller_snapshot' not in ix:
+    raise SystemExit('missing [bucket_roller_snapshot] stanza in indexes.conf')
 print('ok')
 PYEOF
+    # nav must list the new Audit Trail view (v2.2.0)
+    grep -q '<view name="audit"' "$APP_DIR/default/data/ui/nav/default.xml" \
+        || { printf '  nav/default.xml missing audit view entry\n' >&2; return 1; }
+    return 0
 }
 
 # ----------------------------------------------------------------------------
@@ -800,6 +833,239 @@ test_worker_blanks_hec_token() {
 }
 
 # ----------------------------------------------------------------------------
+# Shared fake curl (tests 21-23): consumes --config stdin, records the -d
+# payload, fails or succeeds per FAKE_CURL_MODE, logs to FAKE_CURL_LOG.
+# ----------------------------------------------------------------------------
+make_fake_curl() { # $1 = bin dir
+    mkdir -p "$1"
+    cat > "$1/curl" <<'FAKEEOF'
+#!/usr/bin/env bash
+# Fake curl for tests: --config - consumes stdin; records -d payload; mode via env.
+payload=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --config) shift; [[ "${1:-}" == "-" ]] && cat >/dev/null ;;
+        -d) payload="${2:-}"; shift ;;
+    esac
+    shift
+done
+if [[ -n "${FAKE_CURL_LOG:-}" && -n "$payload" ]]; then
+    printf '%s\n' "$payload" >> "$FAKE_CURL_LOG"
+fi
+[[ "${FAKE_CURL_MODE:-ok}" == "fail" ]] && exit 22
+exit 0
+FAKEEOF
+    chmod +x "$1/curl"
+}
+
+# ----------------------------------------------------------------------------
+# Test 21: HEC spool on delivery failure (dir 0700 / file 0600, NDJSON, no
+# token in payload) + drain after successful delivery (re-POST, then truncate)
+# ----------------------------------------------------------------------------
+test_hec_spool_and_drain() {
+    local bin="$TMPDIR_TEST/fakebin-spool" spool="$TMPDIR_TEST/spooltest" logf
+    rm -rf "$spool"; mkdir -p "$spool"
+    make_fake_curl "$bin"
+    PATH="$bin:$PATH"
+    HEC_URL="http://127.0.0.1:8088"
+    HEC_TOKEN="s3cr3t-token-abc"
+    HEC_SPOOL_DIR="$spool/sub"          # nested: dir must be created 0700
+    HEC_EVENT_EXTRA=""
+    IN_TRAP=1                           # single attempt, no retry sleeps
+
+    FAKE_CURL_MODE=fail
+    export FAKE_CURL_MODE
+    logf="$TMPDIR_TEST/spool-post.log"; : > "$logf"
+    export FAKE_CURL_LOG="$logf"
+
+    hec_send_event INFO spool_test "main" "db_1600000000_1599999600_1" "$FIXTURE_GUID" "delivery will fail" \
+        || { printf '  hec_send_event must never fail the run\n' >&2; return 1; }
+
+    [[ -d "$spool/sub" ]] || { printf '  spool dir not created\n' >&2; return 1; }
+    local dmode fmode
+    dmode="$(stat -c %a "$spool/sub")"
+    fmode="$(stat -c %a "$spool/sub/events.ndjson")"
+    assert_eq "$dmode" "700" "spool dir mode" || return 1
+    assert_eq "$fmode" "600" "spool file mode" || return 1
+    grep -q '"action":"spool_test"' "$spool/sub/events.ndjson" \
+        || { printf '  failed event not spooled\n' >&2; return 1; }
+    # The spooled JSON must NEVER contain the HEC token.
+    grep -q "s3cr3t-token-abc" "$spool/sub/events.ndjson" \
+        && { printf '  HEC token leaked into spool!\n' >&2; return 1; }
+    # Every spooled line must be valid JSON (NDJSON).
+    python3 -c 'import json,sys
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if line:
+        json.loads(line)' "$spool/sub/events.ndjson" || { printf '  spool is not NDJSON\n' >&2; return 1; }
+
+    # Drain with a succeeding curl: re-POST every event, then truncate.
+    FAKE_CURL_MODE=ok
+    export FAKE_CURL_MODE
+    : > "$logf"
+    hec_spool_drain || { printf '  hec_spool_drain must never fail the run\n' >&2; return 1; }
+    grep -q '"action":"spool_test"' "$logf" \
+        || { printf '  drained event not re-POSTed\n' >&2; return 1; }
+    local sz
+    sz="$(stat -c %s "$spool/sub/events.ndjson")"
+    assert_eq "$sz" "0" "spool truncated after successful drain" || return 1
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 22: stopped-window events go straight to the spool - no delivery
+# attempts, no retry sleeps (Splunk is down; HEC lives on the same instance)
+# ----------------------------------------------------------------------------
+test_hec_spool_stopped_window() {
+    local bin="$TMPDIR_TEST/fakebin-stop" spool="$TMPDIR_TEST/spoolstop" logf
+    rm -rf "$spool"
+    make_fake_curl "$bin"
+    PATH="$bin:$PATH"
+    HEC_URL="http://127.0.0.1:8088"
+    HEC_TOKEN="s3cr3t-token-abc"
+    HEC_SPOOL_DIR="$spool"
+    HEC_EVENT_EXTRA=""
+
+    SPLUNK_STOPPED=1
+    SPLUNK_STARTED=0
+    IN_TRAP=0                           # full retry policy would apply if we tried
+
+    FAKE_CURL_MODE=fail
+    export FAKE_CURL_MODE
+    logf="$TMPDIR_TEST/stop-post.log"; : > "$logf"
+    export FAKE_CURL_LOG="$logf"
+
+    local t0 t1 ms
+    t0="$(date +%s%N)"
+    hec_send_event INFO stopwin "main" "" "" "event during stopped window" || return 1
+    t1="$(date +%s%N)"
+    ms=$(( (t1 - t0) / 1000000 ))
+    # No retry sleeps: must be effectively instantaneous.
+    [[ "$ms" -lt 2000 ]] || { printf '  stopped-window send took %d ms (retry sleeps?)\n' "$ms" >&2; return 1; }
+
+    [[ -s "$spool/events.ndjson" ]] || { printf '  stopped-window event not spooled\n' >&2; return 1; }
+    grep -q '"action":"stopwin"' "$spool/events.ndjson" \
+        || { printf '  wrong event spooled\n' >&2; return 1; }
+    # Zero delivery attempts while Splunk is stopped.
+    [[ ! -s "$logf" ]] || { printf '  curl was called during the stopped window\n' >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 23: audit-rich event keys (ADDITIVE schema)
+#   a) e2e dry run: run_start carries operator/hostname/splunk_home/
+#      tool_version/requested_via/job_id; run_end carries legacy_counted/
+#      renamed/skipped and keeps the v1 total_legacy_buckets= token.
+#   b) direct call: guid_append rename events carry old_name/new_name.
+# ----------------------------------------------------------------------------
+test_audit_event_keys() {
+    local bin="$TMPDIR_TEST/fakebin-audit" fx logf out rc
+    fx="$TMPDIR_TEST/audit-fx"
+    rm -rf "$fx" "$TMPDIR_TEST/audit-spool"
+    mkdir -p "$fx/etc" "$fx/var/lib/splunk/main/db"
+    printf 'guid = %s\n' "$FIXTURE_GUID" > "$fx/etc/instance.cfg"
+    mkdir -p "$fx/var/lib/splunk/main/db/db_1600000000_1599999600_1"
+    make_fake_curl "$bin"
+    PATH="$bin:$PATH"
+
+    logf="$TMPDIR_TEST/audit-post.log"; : > "$logf"
+    export FAKE_CURL_LOG="$logf"
+
+    out="$("$CLI" --dry-run --yes --index main \
+        --splunk-home "$fx" \
+        --log-file "$TMPDIR_TEST/audit.log" \
+        --lock-file "$TMPDIR_TEST/audit.lock" \
+        --hec-url "http://127.0.0.1:8088" --hec-token "tok" \
+        --requested-via app --job-id "job-audit-1" \
+        --hec-spool-dir "$TMPDIR_TEST/audit-spool" 2>&1)"
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  dry-run exit %d\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
+
+    python3 - "$logf" <<'PYEOF' || return 1
+import json, sys
+events = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+by_action = {}
+for e in events:
+    by_action.setdefault(e["event"]["action"], []).append(e["event"])
+
+rs = by_action.get("run_start")
+assert rs, "no run_start event captured"
+k = rs[0]
+for key in ("operator", "hostname", "splunk_home", "tool_version", "requested_via", "job_id"):
+    assert key in k, "run_start missing key: %s" % key
+assert k["requested_via"] == "app", k["requested_via"]
+assert k["job_id"] == "job-audit-1", k["job_id"]
+assert k["tool_version"].startswith("2."), k["tool_version"]
+
+re_ = by_action.get("run_end")
+assert re_, "no run_end event captured"
+for key in ("legacy_counted", "renamed", "skipped"):
+    assert key in re_[0], "run_end missing key: %s" % key
+# v1 compatibility: overview.xml rex depends on this token.
+assert "total_legacy_buckets=" in re_[0]["message"], re_[0]["message"]
+print("ok")
+PYEOF
+
+    # (b) guid_append rename record: old_name -> new_name, index, guid.
+    : > "$logf"
+    HEC_URL="http://127.0.0.1:8088"
+    HEC_TOKEN="tok"
+    SPLUNK_DB="$fx/var/lib/splunk"
+    DRY_RUN=0
+    IN_TRAP=1
+    HEC_EVENT_EXTRA=""
+    append_guid_to_buckets main "$FIXTURE_GUID" || return 1
+    python3 - "$logf" "$FIXTURE_GUID" <<'PYEOF' || return 1
+import json, sys
+events = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+renames = [e["event"] for e in events if e["event"]["action"] == "guid_append" and "old_name" in e["event"]]
+assert renames, "no guid_append rename events with old_name captured"
+guid = sys.argv[2]
+for r in renames:
+    assert r["new_name"] == r["old_name"] + "_" + guid, r
+    assert r["index"] == "main", r
+    assert r["guid"] == guid, r
+print("ok")
+PYEOF
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 24: v2.2.0 view structure (migration_progress verdict row first,
+# pending table capped, audit view present) - static XML checks
+# ----------------------------------------------------------------------------
+test_v22_view_structure() {
+    command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
+    python3 - "$APP_DIR/default/data/ui/views/migration_progress.xml" <<'PYEOF' || return 1
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+rows = root.findall('row')
+assert rows, "no rows"
+# Row 1 must be the verdict row: single-value panels mentioning status/% complete.
+first_panels = rows[0].findall('panel')
+singles = [p for p in first_panels if p.find('single') is not None]
+assert len(singles) >= 5, "verdict row needs >=5 single-value panels"
+titles = ' '.join((p.findtext('title') or '') for p in first_panels)
+assert 'COMPLETE' in titles.upper() or 'complete' in titles, titles
+# Pending-buckets table: capped at 1000 with a visible truncation note.
+all_text = ET.tostring(root, encoding='unicode')
+assert 'head 1000' in all_text, "pending table must cap at head 1000"
+assert '1000' in titles or 'truncat' in (root.findtext('.') or '').lower() or 'SHOWING FIRST 1000' in all_text
+# Trend panels query the snapshot index/sourcetype.
+assert 'bucket_roller_snapshot' in all_text and 'bucket_roller:snapshot' in all_text
+# v1-compatible snippet kept.
+assert 'dbinspect' in all_text and 'indexer_count' in all_text
+print("ok")
+PYEOF
+    local audit="$APP_DIR/default/data/ui/views/audit.xml"
+    [[ -f "$audit" ]] || { printf '  audit.xml missing\n' >&2; return 1; }
+    python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$audit" || return 1
+    grep -q 'bucket_roller:cli' "$audit" || { printf '  audit view does not query the CLI sourcetype\n' >&2; return 1; }
+    grep -q -- '-7d' "$audit" || { printf '  audit view default window is not 7d\n' >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
 # Run all tests
 # ----------------------------------------------------------------------------
 FIXTURE="$(build_fixture)"
@@ -829,6 +1095,10 @@ run_test "18a. overlapping worker: no Splunk touch under lock"  test_worker_no_s
 run_test "18b. worker pickup race: vanished job skips (rc 3)"   test_worker_pickup_race
 run_test "19. CLI --index allowlist rejection"                  test_cli_index_allowlist
 run_test "20. filed done/ job has no hec_token"                 test_worker_blanks_hec_token
+run_test "21. HEC spool on failure + drain after start"         test_hec_spool_and_drain
+run_test "22. stopped-window events spooled, no retries"        test_hec_spool_stopped_window
+run_test "23. audit-rich event keys (run_start/guid_append/run_end)" test_audit_event_keys
+run_test "24. v2.2.0 view structure (verdict row, audit view)"  test_v22_view_structure
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
