@@ -54,15 +54,29 @@ worker state files) ends up `splunk:splunk`-owned — best effort, never fatal.
    **Survival across `splunk stop` (caveat):** setsid gives the worker its own
    session/process group, so signals aimed at splunkd's group miss it, and
    `splunk stop` only shuts down splunkd (Splunk admin manual). But under
-   systemd boot-start, Splunkd.service uses `KillMode=mixed`: once splunkd
-   exits, systemd SIGKILLs all remaining processes in the unit's cgroup — and
-   a CSC-spawned worker inherits splunkd's cgroup (setsid does not move
-   cgroups). If a migration outlives `TimeoutStopSec` (~360 s default), the
-   worker can die with splunkd. **Recovery:** the CLI's EXIT trap restarts
-   Splunk, the job file persists in `state/inprogress/`, and the state JSON
-   records progress — re-drain manually:
-   `$SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller-worker --once`.
-   This is a LIVE-VALIDATION item on your instance (see below).
+   systemd boot-start, Splunkd.service is believed to use `KillMode=mixed`
+   (inference — verify on your instance): once splunkd exits, systemd SIGKILLs
+   all remaining processes in the unit's cgroup, and a CSC-spawned worker
+   inherits splunkd's cgroup (setsid does not move cgroups). If a migration
+   outlives `TimeoutStopSec`, the worker can die with splunkd. The ~360 s
+   figure often quoted is **unverified** for your distro — systemd's own
+   default is 90 s unless overridden; check `systemctl cat Splunkd.service`.
+
+   **Recovery after such a kill (manual — nothing self-heals):** SIGKILL is
+   untrappable, so the CLI's EXIT trap (Splunk restart) does **not** fire in
+   this case — it only applies when the process survives (non-SIGKILL
+   deaths). And **no `<job_id>.state.json` exists** for a killed job (state
+   files are written only at job finalization). The job file persists in
+   `state/inprogress/` — requeue it and drain:
+
+   ```bash
+   mv $SPLUNK_HOME/etc/apps/bucket_roller/state/inprogress/<job>.json \
+      $SPLUNK_HOME/etc/apps/bucket_roller/state/queue/
+   $SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller-worker --once
+   ```
+
+   (or re-run the CLI directly with the job's indexes). This is a
+   LIVE-VALIDATION item on your instance (see below).
 
 ## Index + HEC token setup (manual, cluster-level)
 
@@ -229,7 +243,8 @@ fallback/legacy interface; the app starts migrations.
 > Splunkd version (setsid/nohup availability under the splunkd service
 > environment); (2) worker survival across the `splunk stop` phase on a
 > systemd-managed instance (KillMode=mixed cgroup cleanup — see the queue
-> bridge section; recovery = manual `bucket-roller-worker --once` re-drain);
+> bridge section; recovery = manual requeue `mv state/inprogress/<job>.json
+> state/queue/` then `bucket-roller-worker --once` — NOT a bare re-drain);
 > (3) a job enqueued DURING a long migration is drained by the spawned
 > worker's bounded lock-wait rather than orphaned.
 

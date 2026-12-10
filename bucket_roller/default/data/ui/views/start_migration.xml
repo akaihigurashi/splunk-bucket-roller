@@ -4,9 +4,10 @@
 
     PRIVACY/SECURITY NOTE: this view only ever writes a job file through the
     bucket_roller_queue search command (app bin/ script, runs as the splunk
-    user). There is NO network listener / HTTP service involved; the operator-
-    installed bucket-roller-worker (also splunk user) picks the job up from the
-    local queue directory.
+    user). There is NO network listener / HTTP service involved; the
+    auto-spawned bucket-roller-worker (also splunk user - detached one-shot,
+    nothing is installed on the host) picks the job up from the local queue
+    directory.
 
     SAFETY UI: a fat warning modal must be clicked away ("I understand the
     risks") before the Queue Migration CTA is enabled. The CTA is born

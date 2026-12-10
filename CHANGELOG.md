@@ -2,6 +2,15 @@
 
 ## v2.5.0
 
+- **Breaking:** the `/opt/splunk-bucket-roller` tool dir and `packaging/`
+  (systemd unit + cron) are **REMOVED** — there is no OS integration and no
+  install step anymore; the app folder is the whole product. Upgrading from
+  v2.4.x: copy the new app folder over the old one, move your
+  `conf/bucket-roller.conf` into `$SPLUNK_HOME/etc/apps/bucket_roller/conf/`,
+  stop/remove any old worker unit/cron, and optionally delete
+  `/opt/splunk-bucket-roller` (the run hints at it once; it never deletes
+  anything itself).
+
 ### Self-contained app — the app folder IS the product
 
 - **Deployment is ONE copy**: `sudo cp -r bucket_roller "$SPLUNK_HOME/etc/apps/"`

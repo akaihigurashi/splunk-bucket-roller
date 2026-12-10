@@ -709,11 +709,14 @@ test_lock_contention() {
 }
 
 # ----------------------------------------------------------------------------
-# Test 18a: overlapping worker - must NOT touch Splunk while another run holds
-# the migration lock (regression for the MAJOR-1 mid-rename safety break).
-# Deterministic function-level test: source the worker, hold the lock ourselves
-# (fd 9), stub the pickup (so process_job proceeds), and let the job's CLI run
-# fail on the held lock - exactly the "another run is mid-rename" situation.
+# Test 18a: overlapping worker - while another run holds the migration lock,
+# the worker must NEVER move a job and NEVER touch Splunk.
+# Deterministic function-level test: source the worker, hold the lock
+# ourselves (fd 9).
+#   (a) process_job: the v2.5.0 non-blocking pre-pickup probe must skip with
+#       rc 2 - the job stays in queue/ (never moved to inprogress/).
+#   (b) ensure_splunk_up: its own probe must refuse to start Splunk while
+#       the lock is held (the run owning it may be MID-RENAME).
 # ----------------------------------------------------------------------------
 test_worker_no_splunk_touch_under_lock() {
     local state="$TMPDIR_TEST/overlap-state" lock="$TMPDIR_TEST/overlap.lock" fx rc
@@ -728,10 +731,11 @@ test_worker_no_splunk_touch_under_lock() {
     printf '%s' '{"job_id":"overlap-1","created_at":1,"created_by":"x","requested_via":"cli","indexes":["main"],"options":{"dry_run":false,"roll_wait":10,"hec_url":"","hec_token":"","hec_index":"","log_file":"'"$TMPDIR_TEST"'/overlap-job.log","splunk_home":""},"status":"queued"}' \
         > "$state/queue/overlap-1.json"
 
+    # (a) pre-pickup probe: job must stay in queue/, rc 2.
     (
         # shellcheck source=/dev/null
         source "$APP_DIR/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
-        set +eu                                        # ...which we neutralize (drain_once calls under set +e too)
+        set +eu                                        # ...which we neutralize
         STATE_DIR="$state"
         WORKER_LOG="$state/worker.log"
         LOCK_FILE="$lock"
@@ -739,26 +743,38 @@ test_worker_no_splunk_touch_under_lock() {
         # WE are "the other run": hold the migration lock for this shell's life.
         exec 9>"$lock" || exit 1
         flock -n 9 || exit 1
-        # Stub the pickup (it would contend with our own held lock); the point
-        # of this test is the ensure_splunk_up probe, not pickup.
-        acquire_pickup_lock() { return 0; }
-        release_pickup_lock() { return 0; }
         process_job "$state/queue/overlap-1.json"
-        exit 0
+        rc=$?
+        exit "$rc"
     )
     rc=$?
-
-    # The job must be filed failed (its CLI run failed on the held lock).
-    local f
-    f="$(find "$state/failed" -name '*.json' ! -name '*.state.json' | head -1)"
-    [[ -n "$f" ]] || { printf '  job not filed in failed/ (rc=%d)\n' "$rc" >&2; return 1; }
-    # SAFETY: the worker must have REFUSED to touch Splunk (lock probe).
-    grep -q 'NOT touching Splunk' "$state/worker.log" \
-        || { printf '  worker did not log the lock-probe refusal\n' >&2; return 1; }
-    # ("verifying Splunk is up" IS logged before the probe - that's fine; the
-    # regression is a START ATTEMPT while the lock is held.)
+    assert_eq "$rc" "2" "lock held before pickup must skip with rc 2" || return 1
+    [[ -f "$state/queue/overlap-1.json" ]] || { printf '  job was MOVED while the lock was held\n' >&2; return 1; }
+    [[ -z "$(find "$state/inprogress" -name '*.json')" ]] || { printf '  job reached inprogress/ under a held lock\n' >&2; return 1; }
+    grep -q 'held by another run before pickup' "$state/worker.log" \
+        || { printf '  no pre-pickup probe log line\n' >&2; return 1; }
+    # SAFETY: no Splunk start attempt anywhere.
     grep -qE 'attempting start|Splunk started' "$state/worker.log" \
         && { printf '  worker attempted to start Splunk while the lock was held!\n' >&2; return 1; }
+
+    # (b) ensure_splunk_up's own probe must refuse under a held lock.
+    : > "$state/worker.log"
+    (
+        # shellcheck source=/dev/null
+        source "$APP_DIR/bin/bucket-roller-worker"
+        set +eu
+        STATE_DIR="$state"
+        WORKER_LOG="$state/worker.log"
+        LOCK_FILE="$lock"
+        SPLUNK_HOME="$fx"
+        exec 9>"$lock" || exit 1
+        flock -n 9 || exit 1
+        ensure_splunk_up "overlap-2" "$fx"
+    ) || { printf '  ensure_splunk_up must never fail under a held lock\n' >&2; return 1; }
+    grep -q 'NOT touching Splunk' "$state/worker.log" \
+        || { printf '  ensure_splunk_up did not log the lock-probe refusal\n' >&2; return 1; }
+    grep -qE 'attempting start|Splunk started' "$state/worker.log" \
+        && { printf '  ensure_splunk_up attempted a start while the lock was held!\n' >&2; return 1; }
     return 0
 }
 
@@ -779,6 +795,7 @@ test_worker_pickup_race() {
         set +eu                                        # ...which we neutralize (drain_once calls under set +e too)
         STATE_DIR="$state"
         WORKER_LOG="$state/worker.log"
+        LOCK_FILE="$TMPDIR_TEST/race.lock"             # keep the pre-pickup probe off the repo app dir
         # Simulate a concurrent worker: it takes the job while we reach the lock.
         acquire_pickup_lock() { rm -f "$state/queue/race-1.json"; return 0; }
         release_pickup_lock() { return 0; }
@@ -1606,6 +1623,7 @@ STUB_EOF
     [[ -s "$marker" ]] || { printf '  stub worker never spawned\n' >&2; return 1; }
     grep -q -- '--once' "$marker" || { printf '  spawn missing --once:\n%s\n' "$(cat "$marker")" >&2; return 1; }
     grep -q -- '--state-dir' "$marker" || { printf '  spawn missing --state-dir\n' >&2; return 1; }
+    grep -q -- '--lock-file' "$marker" || { printf '  spawn missing --lock-file:\n%s\n' "$(cat "$marker")" >&2; return 1; }
     [[ -f "$sandbox/log/worker.log" ]] || { printf '  worker.log redirect target missing under <app dir>/log/\n' >&2; return 1; }
 
     # BUCKET_ROLLER_NO_SPAWN=1 suppresses the spawn (job still enqueued).
@@ -1615,6 +1633,24 @@ STUB_EOF
         --state-dir "$state2" --log-file "$TMPDIR_TEST/spawn-job2.log" >/dev/null || return 1
     sleep 0.5
     [[ ! -s "$marker" ]] || { printf '  spawn happened despite BUCKET_ROLLER_NO_SPAWN=1\n' >&2; return 1; }
+
+    # Negative path (spawn-failure resilience): <app dir>/log/ is UNWRITABLE
+    # (a plain file blocks the redirect) - the failed spawn must NEVER fail
+    # the enqueue: exit 0, job safely in queue/, no worker ran.
+    rm -f "$sandbox/log/worker.log"
+    rm -rf "$sandbox/log"
+    touch "$sandbox/log"                       # log/ as a FILE: mkdir -p + redirect both fail
+    local state3="$TMPDIR_TEST/spawn-state3" job_id3 rc3
+    rm -rf "$state3"; : > "$marker"
+    job_id3="$(env -u BUCKET_ROLLER_NO_SPAWN SPAWN_MARKER="$marker" \
+        "$sandbox/bin/bucket-roller-enqueue" --index main --dry-run \
+        --state-dir "$state3" --log-file "$TMPDIR_TEST/spawn-job3.log" 2>/dev/null)"
+    rc3=$?
+    [[ $rc3 -eq 0 ]] || { printf '  enqueue exited %d on a failed spawn (want 0)\n' "$rc3" >&2; return 1; }
+    [[ -n "$job_id3" && -f "$state3/queue/${job_id3}.json" ]] \
+        || { printf '  job not safely enqueued when the spawn failed\n' >&2; return 1; }
+    sleep 0.5
+    [[ ! -s "$marker" ]] || { printf '  a worker ran despite the unwritable log dir\n' >&2; return 1; }
     rm -f "$sandbox/bin/bucket-roller-worker"
     return 0
 }
@@ -1764,6 +1800,67 @@ test_worker_once_lock_wait_e2e() {
 }
 
 # ----------------------------------------------------------------------------
+# Test 35: post-CLI lock-contention REQUEUE (v2.5.0 delta-fix, sub-second race).
+# A stub CLI exits nonzero AFTER taking the migration lock in the background -
+# exactly the "we lost the flock race" situation. The worker must REQUEUE the
+# job (inprogress -> queue/, rc 2 path) instead of mislabeling lock contention
+# as a migration failure (filed failed/). Bounded: the drain stops at the
+# lock-wait cap; the job is never lost and never filed failed/.
+# ----------------------------------------------------------------------------
+test_worker_contention_requeue() {
+    local state="$TMPDIR_TEST/contend-state" lock="$TMPDIR_TEST/contend.lock"
+    local fakebin="$TMPDIR_TEST/contend-bin" home="$TMPDIR_TEST/contend-home"
+    local marker="$TMPDIR_TEST/contend-held" i job_id rc
+    rm -rf "$state" "$lock" "$fakebin" "$home" "$marker"
+    mkdir -p "$state"/{queue,inprogress,done,failed} "$fakebin"
+
+    printf '%s' '{"job_id":"contend-1","created_at":1,"created_by":"x","requested_via":"cli","indexes":["main"],"options":{"dry_run":true,"roll_wait":10,"hec_url":"","hec_token":"","hec_index":"","log_file":"","splunk_home":""},"status":"queued"}' \
+        > "$state/queue/contend-1.json"
+
+    # Stub CLI: takes the migration lock in a background holder (marker-
+    # signalled), waits until the holder REALLY holds it, then exits 1 -
+    # simulating "our CLI lost the flock race and died".
+    cat > "$fakebin/cli" <<STUB_EOF
+#!/usr/bin/env bash
+rm -f "$marker"
+( exec 7>"$lock"; flock -x 7; : > "$marker"; sleep 2 ) &
+for i in 1 2 3 4 5 6 7 8 9 10; do [[ -e "$marker" ]] && break; sleep 0.05; done
+exit 1
+STUB_EOF
+    chmod +x "$fakebin/cli"
+
+    # Round 1: contention detected post-run -> job REQUEUED, not failed/.
+    # --lock-wait-max 1: give up right after this single contention round (no
+    # 5s retry sleep); the job stays requeued in queue/ for the clean drain.
+    BUCKET_ROLLER_HOME="$home" \
+        "$APP_DIR/bin/bucket-roller-worker" --once --quiet-secs 0 \
+        --lock-timeout 1 --lock-wait-max 1 \
+        --state-dir "$state" --lock-file "$lock" \
+        --cli-bin "$fakebin/cli" --splunk-home "$FIXTURE" >/dev/null 2>&1
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  worker exit %d (want 0)\n' "$rc" >&2; return 1; }
+    [[ -f "$state/queue/contend-1.json" ]] || { printf '  job NOT requeued to queue/ (lost?)\n' >&2; return 1; }
+    [[ -z "$(find "$state/inprogress" -name '*.json')" ]] || { printf '  job stuck in inprogress/\n' >&2; return 1; }
+    [[ -z "$(find "$state/failed" -name '*.json')" ]] || { printf '  lock contention MISLABELED as failed/\n' >&2; return 1; }
+    grep -q 'requeued to queue/ (lock contention, NOT a migration failure)' "$home/log/worker.log" \
+        || { printf '  no contention-requeue log line\n' >&2; return 1; }
+
+    # Wait out the stub's background holder, then a clean run drains the job.
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        [[ -e "$marker" ]] && { sleep 2; break; }
+        sleep 0.2
+    done
+    BUCKET_ROLLER_HOME="$home" \
+        "$APP_DIR/bin/bucket-roller-worker" --once --quiet-secs 0 \
+        --state-dir "$state" --lock-file "$lock" \
+        --cli-bin "$CLI" --splunk-home "$FIXTURE" >/dev/null 2>&1
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  clean re-drain exit %d\n' "$rc" >&2; return 1; }
+    [[ -f "$state/done/contend-1.json" ]] || { printf '  job not in done/ after clean re-drain\n' >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
 # Run all tests
 # ----------------------------------------------------------------------------
 FIXTURE="$(build_fixture)"
@@ -1807,6 +1904,7 @@ run_test "31. self-contained structure guard (app = product)"   test_selfcontain
 run_test "32. enqueue auto-spawn: detached one-shot worker"     test_enqueue_auto_spawn
 run_test "33. worker --once drain semantics (quiet/lock-cap)"   test_worker_once_drain_semantics
 run_test "34. worker --once lock-held e2e (bounded, no loss)"   test_worker_once_lock_wait_e2e
+run_test "35. post-CLI contention requeue (race fix, not failed/)" test_worker_contention_requeue
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

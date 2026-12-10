@@ -20,13 +20,23 @@
 # `splunk stop` only shuts down splunkd (Splunk admin manual: "Stop Splunk
 # Enterprise ... run splunk stop"). CAVEAT (labelled inference + live-
 # validation item, see docs/app.md): under systemd boot-start, Splunkd.service
-# uses KillMode=mixed - once the main process exits, systemd SIGKILLs ALL
+# is believed to use KillMode=mixed (inference - verify on your instance) -
+# once the main process exits, systemd SIGKILLs ALL
 # remaining processes in the unit's CGROUP, and a CSC-spawned worker INHERITS
 # splunkd's cgroup (setsid does not move cgroups). If migration + drain
-# outlive TimeoutStopSec (unit default ~360s), the worker CAN die with
-# splunkd. Recovery: the CLI's EXIT trap restarts Splunk, the job file
-# persists in inprogress/ and the state JSON records progress - re-drain
-# manually: $SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller-worker --once
+# outlive TimeoutStopSec (the ~360s figure is UNVERIFIED for a given distro -
+# systemd's own default is 90s unless overridden), the worker CAN die with
+# splunkd.
+#
+# RECOVERY after such a kill is MANUAL - nothing self-heals: SIGKILL is
+# untrappable, so the CLI's EXIT trap (Splunk restart) CANNOT fire here (it
+# only applies when the process SURVIVES, e.g. non-SIGKILL deaths), and NO
+# <job_id>.state.json exists for the killed job (state files are written
+# only at job finalization). The job file persists in inprogress/ - requeue
+# it and drain:
+#   mv <app>/state/inprogress/<job>.json <app>/state/queue/ \
+#     && $SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller-worker --once
+# (or re-run the CLI directly with the job's indexes).
 #
 # Modes:
 #   --once (default)  drain the queue until quiet, then exit (the
@@ -78,9 +88,10 @@
 set -Eeuo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
-# APP_ROOT (v2.4.0): ONE self-contained tool folder (bin/ conf/ log/ state/),
-# derived from this script's location; override with BUCKET_ROLLER_HOME.
-# Resolved identically by the CLI and enqueue (same snippet).
+# APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT - runtime files (conf/
+# log/ state/) live under it; APP_ROOT is derived from this script's own
+# location (bin/..); override with BUCKET_ROLLER_HOME. Resolved identically
+# by the CLI and enqueue (same snippet).
 APP_ROOT="${BUCKET_ROLLER_HOME:-}"
 if [[ -n "$APP_ROOT" ]]; then
     APP_ROOT="$(cd "$APP_ROOT" 2>/dev/null && pwd -P)" || APP_ROOT="$BUCKET_ROLLER_HOME"
@@ -328,14 +339,14 @@ acquire_pickup_lock() {
     fi
     # Usable dir but the lock is held: time out rather than silently switching
     # to a different (non-mutual-exclusive) file.
-    exec {LOCK_FD}>&- 2>/dev/null || true
+    exec {LOCK_FD}>&- || true
     return 1
 }
 
 release_pickup_lock() {
     if [[ "$LOCK_HELD" -eq 1 ]]; then
         flock -u "$LOCK_FD" 2>/dev/null || true
-        exec {LOCK_FD}>&- 2>/dev/null || true
+        exec {LOCK_FD}>&- || true
         LOCK_HELD=0
     fi
 }
@@ -420,6 +431,28 @@ process_job() {
 
     send_hec "$run_id" INFO job_start "$job_id" "$via" "job accepted; indexes=${idx_csv}" "${indexes[0]}"
 
+    # v2.5.0 delta-fix (sub-second two-worker race): NON-BLOCKING probe of
+    # the MIGRATION lock BEFORE pickup. If another run is mid-migration, do
+    # not move the job at all: return 2 - the job stays in queue/ and the
+    # bounded retry rounds (run_until_quiet) drain it later. NOTE: the probe
+    # must run BEFORE the pickup lock is taken: pickup and the migration
+    # lock are the SAME file and flock() conflicts per open-file-description,
+    # so a probe fd opened while WE hold pickup would always read as "held"
+    # (by ourselves). (Same probe-fd pattern as ensure_splunk_up below.)
+    local pre_probe_rc=0 pre_probe_fd
+    # shellcheck disable=SC2094  # intentional: read-write fd for the probe
+    # (no 2>/dev/null here: on an `exec` builtin a redirection is PERMANENT -
+    # it would kill the shell's stderr for the rest of the run.)
+    if exec {pre_probe_fd}>"$LOCK_FILE"; then
+        flock -n "$pre_probe_fd" 2>/dev/null || pre_probe_rc=1
+        exec {pre_probe_fd}>&- || true
+    fi
+    if [[ "$pre_probe_rc" -ne 0 ]]; then
+        HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+        worker_log WARN "job ${job_id}: migration lock (${LOCK_FILE}) held by another run before pickup; job stays in queue/ (a later drain round picks it up)"
+        return 2
+    fi
+
     # --- take the shared lock only for the queue->inprogress move ---
     if ! acquire_pickup_lock; then
         HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
@@ -465,6 +498,29 @@ process_job() {
     # restore HEC defaults
     HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
 
+    # v2.5.0 delta-fix (sub-second two-worker race, part 2): a NON-ZERO CLI
+    # exit while the migration lock is held by ANOTHER run means we LOST the
+    # flock race in the pickup-release -> CLI-flock window - that is lock
+    # contention, NOT a migration failure. Requeue the job (inprogress ->
+    # queue/) instead of mislabeling it failed/. Bounded: rc 2 makes
+    # drain_once stop the round and run_until_quiet's round cap prevents a
+    # hot loop; the pre-pickup probe above catches the common case earlier.
+    if [[ $rc -ne 0 ]]; then
+        local cont_probe_rc=0 cont_probe_fd
+        # shellcheck disable=SC2094  # intentional: read-write fd for the probe
+        # (no 2>/dev/null on the exec builtin: redirections there are PERMANENT.)
+        if exec {cont_probe_fd}>"$LOCK_FILE"; then
+            flock -n "$cont_probe_fd" 2>/dev/null || cont_probe_rc=1
+            exec {cont_probe_fd}>&- || true
+        fi
+        if [[ $cont_probe_rc -ne 0 ]]; then
+            mv "$job_file" "$STATE_DIR/queue/${job_id}.json" 2>/dev/null || true
+            worker_log WARN "job ${job_id}: CLI exited ${rc} while the migration lock is held by another run - requeued to queue/ (lock contention, NOT a migration failure)"
+            send_hec "$run_id" WARN job_step "$job_id" "$via" "lock contention detected post-run; job requeued to queue/"
+            return 2
+        fi
+    fi
+
     finished="$(date +%s)"
     if [[ "$rc" -eq 0 ]]; then
         message="migration completed successfully"
@@ -500,9 +556,9 @@ ensure_splunk_up() {
     # same lock file the CLI uses (non-blocking).
     local probe_rc=0 probe_fd
     # shellcheck disable=SC2094  # intentional: read-write fd for the probe
-    if exec {probe_fd}>"$LOCK_FILE" 2>/dev/null; then
+    if exec {probe_fd}>"$LOCK_FILE"; then
         flock -n "$probe_fd" 2>/dev/null || probe_rc=1
-        exec {probe_fd}>&- 2>/dev/null || true
+        exec {probe_fd}>&- || true
     fi
     if [[ "$probe_rc" -ne 0 ]]; then
         worker_log WARN "job ${job_id}: migration lock (${LOCK_FILE}) is held by another run - NOT touching Splunk (it may be mid-rename); the run owning the lock restores Splunk via its own EXIT trap"
@@ -593,9 +649,15 @@ drain_once() {
     LOCK_BLOCKED=0
     while job="$(next_job)"; do
         JOB_VIA_CUR="$(json_field "$job" requested_via)"
+        # NOTE the "|| job_rc=$?" form: process_job re-enables errexit after
+        # its CLI section (set +e / set -e around the invocation), so a plain
+        # `process_job; job_rc=$?` would let ERRExit fire on a non-zero
+        # RETURN and kill the whole drain before job_rc is captured (latent
+        # bug: a failed job used to abort the loop). The "||" list is
+        # errexit-exempt and captures the status.
         set +e
-        process_job "$job"
-        job_rc=$?
+        job_rc=0
+        process_job "$job" || job_rc=$?
         set -e
         case "$job_rc" in
             0) : ;;
@@ -675,7 +737,7 @@ main() {
             --lock-wait-max)   [[ $# -ge 2 ]] || { echo "ERROR: --lock-wait-max requires a value" >&2; exit 2; }; LOCK_WAIT_MAX="$2"; shift ;;
             --lock-wait-max=*) LOCK_WAIT_MAX="${1#*=}" ;;
             --print-app-dir|--print-tool-dir) printf '%s\n' "$APP_ROOT"; exit 0 ;;
-            -h|--help)         sed -n '2,77p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+            -h|--help)         sed -n '2,87p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
             *)                 echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
         esac
         shift
@@ -693,6 +755,13 @@ main() {
     [[ "$INTERVAL" =~ ^[0-9]+$ ]] || { echo "ERROR: --interval must be a non-negative integer" >&2; exit 2; }
     [[ "$QUIET_SECS" =~ ^[0-9]+$ ]] || { echo "ERROR: --quiet-secs must be a non-negative integer" >&2; exit 2; }
     [[ "$LOCK_WAIT_MAX" =~ ^[0-9]+$ ]] || { echo "ERROR: --lock-wait-max must be a non-negative integer" >&2; exit 2; }
+    # v2.5.0 delta-fix: an unwritable state tree fails the job moves later on
+    # (and the log dir may be unwritable too) - surface it ONCE at startup as
+    # a WARN with the escape hatch, then proceed best-effort (current
+    # behaviour otherwise).
+    if [[ ! -w "$STATE_DIR" || ! -w "$(dirname "$STATE_DIR")" ]]; then
+        worker_log WARN "state dir ${STATE_DIR} (or its parent) is not writable by $(id -un) - queue moves will fail; set BUCKET_ROLLER_STATE_DIR (or --state-dir) to a writable location, or fix ownership/permissions of the app folder"
+    fi
     ensure_state_dirs
 
     worker_log INFO "worker starting (mode=${MODE}, state_dir=${STATE_DIR}, cli=${CLI_BIN})"

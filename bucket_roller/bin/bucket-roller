@@ -899,7 +899,7 @@ acquire_lock() {
     if ! flock -n "$LOCK_FD"; then
         # Dir usable but the lock is held: fail fast (never silently drop
         # mutual exclusion with the run that holds it).
-        exec {LOCK_FD}>&- 2>/dev/null || true
+        exec {LOCK_FD}>&- || true
         log ERROR error "another bucket-roller run holds the lock (${LOCK_FILE}); exiting"
         EXIT_STATUS=1
         exit 1
@@ -912,7 +912,7 @@ acquire_lock() {
 release_lock() {
     if [[ "$LOCK_HELD" -eq 1 ]]; then
         flock -u "$LOCK_FD" 2>/dev/null || true
-        exec {LOCK_FD}>&- 2>/dev/null || true
+        exec {LOCK_FD}>&- || true
         LOCK_HELD=0
     fi
 }
