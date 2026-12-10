@@ -54,7 +54,7 @@
 | spath output=run_id path=event{}.run_id
 | spath output=action path=event{}.action
 | spath output=message path=event{}.message
-| rex field=message "outcome=(?&lt;outcome&gt;[a-z]+)"
+| eval outcome=mvindex(split(mvindex(split(message, "outcome="), 1), ";"), 0)
 | eval is_selected=if(action="index_selected", 1, null())
 | stats min(_time) as run_start max(_time) as run_last
       sum(is_selected) as index_select_events

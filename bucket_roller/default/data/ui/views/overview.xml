@@ -5,7 +5,14 @@
     The CLI sends the payload as a nested JSON "event" object. Bare "| spath"
     does NOT flatten nested objects on 9.2.x (live repro 2026-12-10), so every
     query below extracts explicit keys with "| spath output=<f> path=event{}.k"
-    (proven live on the lab build). (HEC metadata keys - time/host/source/
+    (proven live on the lab build). Two more 9.2.x quirks (live repro
+    2026-12-10): "| search isnotnull(f)" silently filters out EVERY row
+    ("where isnotnull(f)" / 'search f="*"' work), and named-capture rex
+    patterns written as XML entities (?&lt;f&gt;...) reach the search
+    engine UNDECODED on this build (regex compile error -> 0 rows). The
+    tiles below therefore use 'search f="*"' plus entity-free
+    split/mvindex eval extraction instead of rex named groups.
+    (HEC metadata keys - time/host/source/
     sourcetype/index - are documented in "Format events for HTTP Event
     Collector":
     https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector)
@@ -49,8 +56,8 @@
 | spath output=action path=event{}.action
 | spath output=message path=event{}.message
 | search action="run_end"
-| rex field=message "outcome=(?&lt;outcome&gt;[a-z]+)"
-| search isnotnull(outcome)
+| eval outcome=mvindex(split(mvindex(split(message, "outcome="), 1), ";"), 0)
+| search outcome="*"
 | sort -_time
 | head 1
 | table outcome message</query>
@@ -85,8 +92,8 @@
 | spath output=action path=event{}.action
 | spath output=message path=event{}.message
 | search action="run_end"
-| rex field=message "total_legacy_buckets=(?&lt;remaining&gt;\d+)"
-| search isnotnull(remaining)
+| eval remaining=mvindex(split(mvindex(split(message, "total_legacy_buckets="), 1), ";"), 0)
+| search remaining="*"
 | sort -_time
 | head 1
 | table remaining</query>
