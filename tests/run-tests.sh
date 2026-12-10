@@ -602,6 +602,189 @@ PYEOF
 }
 
 # ----------------------------------------------------------------------------
+# Test 17: lock contention - CLI fails fast, changes nothing (MINOR 7a)
+# ----------------------------------------------------------------------------
+test_lock_contention() {
+    local fx lock before after out rc i
+    # Fixture with a legacy bucket so `main` is listed as non-clustered.
+    fx="$TMPDIR_TEST/contend-fx"
+    rm -rf "$fx"
+    mkdir -p "$fx/etc" "$fx/var/lib/splunk/main/db"
+    printf 'guid = %s\n' "$FIXTURE_GUID" > "$fx/etc/instance.cfg"
+    mkdir -p "$fx/var/lib/splunk/main/db/db_1600000000_1599999600_1"
+
+    lock="$TMPDIR_TEST/contend.lock"
+    rm -f "$lock" "$lock.held"
+    # Hold the migration lock in the background. The holder RETRIES acquisition
+    # (a one-shot `flock -n` can lose the race against this test's own startup)
+    # and signals readiness via a marker file; the test then NEVER polls with
+    # flock itself (that is what raced with the holder in earlier revisions).
+    (
+        exec 9>"$lock"
+        while ! flock -n 9; do sleep 0.05; done
+        : > "$lock.held"
+        sleep 5
+    ) &
+    local holder=$!
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        [[ -e "$lock.held" ]] && break   # wait until the holder really holds it
+        sleep 0.2
+    done
+
+    before="$(find "$fx/var/lib/splunk" | sort)"
+    out="$("$CLI" --dry-run --yes --index main --splunk-home "$fx" \
+        --log-file "$TMPDIR_TEST/contend.log" --lock-file "$lock" 2>&1)"
+    rc=$?
+    wait "$holder" 2>/dev/null || true
+
+    [[ $rc -eq 1 ]] || { printf '  exit code %d (want 1)\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
+    printf '%s' "$out" | grep -q 'holds the lock' || { printf '  missing lock-held message\noutput:\n%s\n' "$out" >&2; return 1; }
+    after="$(find "$fx/var/lib/splunk" | sort)"
+    assert_eq "$after" "$before" "lock contention changed nothing" || return 1
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 18a: overlapping worker - must NOT touch Splunk while another run holds
+# the migration lock (regression for the MAJOR-1 mid-rename safety break).
+# Deterministic function-level test: source the worker, hold the lock ourselves
+# (fd 9), stub the pickup (so process_job proceeds), and let the job's CLI run
+# fail on the held lock - exactly the "another run is mid-rename" situation.
+# ----------------------------------------------------------------------------
+test_worker_no_splunk_touch_under_lock() {
+    local state="$TMPDIR_TEST/overlap-state" lock="$TMPDIR_TEST/overlap.lock" fx rc
+    rm -rf "$state"; rm -f "$lock"
+    mkdir -p "$state"/{queue,inprogress,done,failed}
+    # Minimal dedicated fixture (the CLI must fail on the lock before touching it).
+    fx="$TMPDIR_TEST/overlap-fx"
+    rm -rf "$fx"
+    mkdir -p "$fx/etc" "$fx/var/lib/splunk/main/db"
+    printf 'guid = %s\n' "$FIXTURE_GUID" > "$fx/etc/instance.cfg"
+
+    printf '%s' '{"job_id":"overlap-1","created_at":1,"created_by":"x","requested_via":"cli","indexes":["main"],"options":{"dry_run":false,"roll_wait":10,"hec_url":"","hec_token":"","hec_index":"","log_file":"'"$TMPDIR_TEST"'/overlap-job.log","splunk_home":""},"status":"queued"}' \
+        > "$state/queue/overlap-1.json"
+
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
+        set +eu                                        # ...which we neutralize (drain_once calls under set +e too)
+        STATE_DIR="$state"
+        WORKER_LOG="$state/worker.log"
+        LOCK_FILE="$lock"
+        SPLUNK_HOME="$fx"
+        # WE are "the other run": hold the migration lock for this shell's life.
+        exec 9>"$lock" || exit 1
+        flock -n 9 || exit 1
+        # Stub the pickup (it would contend with our own held lock); the point
+        # of this test is the ensure_splunk_up probe, not pickup.
+        acquire_pickup_lock() { return 0; }
+        release_pickup_lock() { return 0; }
+        process_job "$state/queue/overlap-1.json"
+        exit 0
+    )
+    rc=$?
+
+    # The job must be filed failed (its CLI run failed on the held lock).
+    local f
+    f="$(find "$state/failed" -name '*.json' ! -name '*.state.json' | head -1)"
+    [[ -n "$f" ]] || { printf '  job not filed in failed/ (rc=%d)\n' "$rc" >&2; return 1; }
+    # SAFETY: the worker must have REFUSED to touch Splunk (lock probe).
+    grep -q 'NOT touching Splunk' "$state/worker.log" \
+        || { printf '  worker did not log the lock-probe refusal\n' >&2; return 1; }
+    # ("verifying Splunk is up" IS logged before the probe - that's fine; the
+    # regression is a START ATTEMPT while the lock is held.)
+    grep -qE 'attempting start|Splunk started' "$state/worker.log" \
+        && { printf '  worker attempted to start Splunk while the lock was held!\n' >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 18b: worker pickup race - job file vanishes under the lock -> skip (rc 3),
+# never continue with a stale job file (deterministic via lock-override).
+# ----------------------------------------------------------------------------
+test_worker_pickup_race() {
+    local state="$TMPDIR_TEST/race-state" rc
+    rm -rf "$state"
+    mkdir -p "$state"/{queue,inprogress,done,failed}
+    printf '%s' '{"job_id":"race-1","created_at":1,"created_by":"x","requested_via":"cli","indexes":["main"],"options":{"dry_run":true,"roll_wait":10,"hec_url":"","hec_token":"","hec_index":"","log_file":"","splunk_home":""},"status":"queued"}' \
+        > "$state/queue/race-1.json"
+
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/bin/bucket-roller-worker"   # brings set -Eeuo pipefail...
+        set +eu                                        # ...which we neutralize (drain_once calls under set +e too)
+        STATE_DIR="$state"
+        WORKER_LOG="$state/worker.log"
+        # Simulate a concurrent worker: it takes the job while we reach the lock.
+        acquire_pickup_lock() { rm -f "$state/queue/race-1.json"; return 0; }
+        release_pickup_lock() { return 0; }
+        process_job "$state/queue/race-1.json"
+        rc=$?
+        exit "$rc"
+    )
+    rc=$?
+    assert_eq "$rc" "3" "vanished job must skip with rc 3" || return 1
+    [[ ! -e "$state/inprogress/race-1.json" ]] || { printf '  stale job continued into inprogress\n' >&2; return 1; }
+    grep -q 'vanished from queue' "$state/worker.log" || { printf '  no vanish log line\n' >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 19: CLI-level --index allowlist rejection (regression for MAJOR 2)
+# ----------------------------------------------------------------------------
+test_cli_index_allowlist() {
+    local fx bad out rc
+    fx="$(build_fixture)"
+    for bad in _internal audit _metrics _introspection _configtracker _telemetry \
+               "_secret" 'bad name' '../etc' 'x$(id)' 'a;b'; do
+        out="$("$CLI" --dry-run --yes --index "$bad" --splunk-home "$fx" \
+            --log-file "$TMPDIR_TEST/allowlist.log" --lock-file "$TMPDIR_TEST/allowlist.lock" 2>&1)"
+        rc=$?
+        [[ $rc -ne 0 ]] || { printf '  CLI ACCEPTED bad index: %s\noutput:\n%s\n' "$bad" "$out" >&2; return 1; }
+    done
+    # A valid name still passes the gate (dry-run end-to-end).
+    out="$("$CLI" --dry-run --yes --index main --splunk-home "$fx" \
+        --log-file "$TMPDIR_TEST/allowlist.log" --lock-file "$TMPDIR_TEST/allowlist.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  CLI rejected a valid index\noutput:\n%s\n' "$out" >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 20: filed done/ job JSON contains NO hec_token (regression for MAJOR 3)
+# ----------------------------------------------------------------------------
+test_worker_blanks_hec_token() {
+    local state="$TMPDIR_TEST/token-state" job_id
+    rm -rf "$state"
+    mkdir -p "$state"/{queue,inprogress,done,failed}
+
+    job_id="$("$REPO_ROOT/bin/bucket-roller-enqueue" \
+        --index main --dry-run --requested-via cli \
+        --hec-token "deadbeefdeadbeefdeadbeefdeadbeef" \
+        --state-dir "$state" --log-file "$TMPDIR_TEST/token-job.log")" || return 1
+    [[ -n "$job_id" ]] || return 1
+
+    # In-flight (queue/) file MAY carry the token - but it must be 0600.
+    local perms
+    perms="$(stat -c '%a' "$state/queue/${job_id}.json")"
+    assert_eq "$perms" "600" "queue job file perms" || return 1
+
+    "$REPO_ROOT/bin/bucket-roller-worker" --once \
+        --state-dir "$state" --lock-file "$TMPDIR_TEST/token.lock" \
+        --cli-bin "$CLI" --splunk-home "$FIXTURE" >/dev/null 2>&1 || return 1
+
+    local filed="$state/done/${job_id}.json"
+    [[ -f "$filed" ]] || { printf '  job not in done/\n' >&2; return 1; }
+    grep -q 'deadbeefdeadbeefdeadbeefdeadbeef' "$filed" \
+        && { printf '  filed job JSON still contains the HEC token!\n' >&2; return 1; }
+    grep -q '"hec_token":""' "$filed" || { printf '  hec_token not blanked to ""\n' >&2; return 1; }
+    # JSON must still be valid after blanking.
+    python3 -m json.tool "$filed" >/dev/null || { printf '  blanked job JSON invalid\n' >&2; return 1; }
+    return 0
+}
+
+# ----------------------------------------------------------------------------
 # Run all tests
 # ----------------------------------------------------------------------------
 FIXTURE="$(build_fixture)"
@@ -626,6 +809,11 @@ run_test "13. chown skipped in splunk mode (stray dirs WARN)"  test_chown_skippe
 run_test "14. EXIT trap restarts Splunk after failed run"      test_exit_trap_restarts_splunk
 run_test "15. brand assets present + executable bits"          test_brand_assets
 run_test "16. commands.conf/searchbnf.conf well-formed"        test_conf_wellformed
+run_test "17. lock contention: CLI fails fast, changes nothing" test_lock_contention
+run_test "18a. overlapping worker: no Splunk touch under lock"  test_worker_no_splunk_touch_under_lock
+run_test "18b. worker pickup race: vanished job skips (rc 3)"   test_worker_pickup_race
+run_test "19. CLI --index allowlist rejection"                  test_cli_index_allowlist
+run_test "20. filed done/ job has no hec_token"                 test_worker_blanks_hec_token
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

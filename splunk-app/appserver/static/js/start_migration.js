@@ -1,10 +1,13 @@
 /* Bucket Roller - "Start Migration" view logic (Calaguard app).
  *
  * Loaded by start_migration.xml. Wires:
+ *   - fat warning modal (blocking; must be clicked away before the CTA works)
+ *   - Splunk base dir input ($SPLUNK_HOME, default /opt/splunk)
  *   - index multi-select populated from a `| dbinspect` search
  *   - dry-run checkbox
  *   - ONE accent-red CTA ("Queue Migration") that dispatches
- *     `| bucket_roller_queue -index ... [-dry_run true]` via splunkjs/mvc
+ *     `| bucket_roller_queue -index ... [-dry_run true] [-splunk_home ...]`
+ *     via splunkjs/mvc
  *   - job status panel reading recent bucket_roller:cli events for the job_id
  *
  * NOTE: this integration cannot be runtime-tested outside a live Splunk Web
@@ -42,11 +45,33 @@
       .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
+  // --- fat warning modal: blocking, must be clicked away (independent of
+  // splunkjs - pure DOM, so it also works in the degraded no-framework path) ---
+  function initModal() {
+    var tries = 0;
+    (function poll() {
+      var overlay = document.getElementById("br-modal-overlay");
+      var dismiss = document.getElementById("br-modal-dismiss");
+      var btn = document.getElementById("br-queue-btn");
+      if (overlay && dismiss) {
+        overlay.style.display = "flex";          // show the blocking modal
+        dismiss.addEventListener("click", function () {
+          overlay.style.display = "none";        // clicked away
+          if (btn) btn.disabled = false;         // CTA only enabled after ack
+        });
+        return;
+      }
+      if (tries++ > 100) return;                 // markup missing; stay quiet
+      window.setTimeout(poll, 100);
+    })();
+  }
+
   function init(root) {
     var mvc = window.splunkjs.mvc;
     var sel = root.querySelector("#br-index-select");
     var dryRun = root.querySelector("#br-dry-run");
     var btn = root.querySelector("#br-queue-btn");
+    var splunkHome = root.querySelector("#br-splunk-home");
     var statusBox = root.querySelector("#br-status");
     var resultsBox = root.querySelector("#br-job-results");
 
@@ -88,10 +113,17 @@
 
     // --- THE one CTA: queue the migration -----------------------------------
     btn.addEventListener("click", function () {
+      // The modal keeps this disabled until acked; double-check anyway.
+      if (btn.disabled) return;
       var selected = Array.prototype.slice.call(sel.selectedOptions).map(function (o) { return o.value; })
         .filter(function (v) { return v; });
       if (!selected.length) {
         setStatus("warn", "(!)", "Select at least one index first.");
+        return;
+      }
+      var home = splunkHome ? String(splunkHome.value || "").trim() : "";
+      if (!home) {
+        setStatus("warn", "(!)", "Splunk base dir is required (e.g. /opt/splunk).");
         return;
       }
       btn.disabled = true;
@@ -101,6 +133,7 @@
         return '-index "' + n.replace(/(["\\$`])/g, "\\$1") + '"';
       });
       if (dryRun.checked) parts.push("-dry_run true");
+      parts.push('-splunk_home "' + home.replace(/(["\\$`])/g, "\\$1") + '"');
       var spl = "| bucket_roller_queue " + parts.join(" ");
 
       var q = new mvc.SearchManager({
@@ -135,7 +168,7 @@
             "the allowlist, or the worker/state dir is not writable by the splunk user).");
           return;
         }
-        setStatus("ok", "(ok)", "Job queued: " + jobId + ". The root worker picks it up within its poll interval.");
+        setStatus("ok", "(ok)", "Job queued: " + jobId + ". The worker (splunk user) picks it up within its poll interval.");
         resultsBox.innerHTML =
           '<p class="br-mono">job_id: ' + esc(jobId) + "</p>" +
           '<p><a href="' + window.location.origin + '/app/bucket_roller/run_history">Run History</a> · ' +
@@ -182,5 +215,6 @@
     }
   }
 
+  initModal();
   ready(function (root) { init(root); });
 })();

@@ -35,6 +35,13 @@ sudo install -d -o splunk -g splunk -m 0750 /var/lib/bucket-roller
 # alternative (shared group): sudo install -d -m 2770 -g splunk /var/lib/bucket-roller
 ```
 
+**Token hygiene:** job files may carry `options.hec_token` until the worker
+processes them (files are written 0600; the worker blanks the token before
+filing into `done/`+`failed/`). Prefer 0700 over 0750 for the state dir if
+other local users exist. The search command deliberately has no `-hec_token`
+option (search history would capture it) — tokens reach the worker via env /
+config file only.
+
 ## Install the CLI + worker on the instance
 
 ```bash

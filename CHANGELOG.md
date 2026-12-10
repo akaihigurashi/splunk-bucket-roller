@@ -1,5 +1,54 @@
 # Changelog
 
+## v2.1.0
+
+### Features
+
+- **Replication progress tracking** (`migration_progress.xml`): live
+  per-index replication summary + chart + per-bucket detail (peers holding
+  each bucket vs an `expected_peers` form input, standalone = 1), on top of
+  the existing migration-% panels; historical-tracking snippet documented.
+- **Choose the Splunk base dir per job**: `splunk_home` job option end to
+  end — `bucket-roller-enqueue --splunk-home`, CSC `-splunk_home`, Start
+  Migration UI field (default `/opt/splunk`), worker passes it to the CLI
+  (job value wins over the worker default) and uses it for the Splunk-up
+  check. The CLI fails fast with guidance when the base dir/data dir does
+  not exist.
+- **Fat warning modal** in the Start Migration UI: blocking dialog listing
+  the dangers (Splunk stopped during renames, `mv` on live data, no undo,
+  backup first, one instance at a time, dry-run first) that must be clicked
+  away ("I understand the risks") before the Queue Migration CTA is enabled;
+  plus a persistent warning strip (icon + word) that survives JS failure.
+
+### Security & robustness hardening (fix pass)
+
+- **CLI index allowlist**: every selected index is validated (charset, no
+  `_` prefix, no system indexes) — `--index`/env/config previously bypassed
+  the interactive listing's exclusions and could inject into the `su -c`
+  string, traverse paths, or target a system index.
+- **Overlapping-worker safety**: the worker re-checks the job file under the
+  pickup lock (concurrent pickup -> skip, never run a stale job) and probes
+  the migration lock before touching Splunk after a failed job — a run that
+  is mid-rename is never sabotaged by a second worker starting Splunk.
+- **HEC token hygiene**: the CSC no longer accepts `-hec_token` (search
+  history would capture it); enqueue charset-validates tokens and writes job
+  files 0600; the worker blanks `options.hec_token` before filing jobs into
+  `done/`+`failed/`; Authorization headers now go through `curl --config`
+  (stdin) so tokens are not visible in `ps` argv (CLI + worker).
+- **Trap-path HEC fast-fail**: inside `on_error`/`on_exit`, HEC delivery is
+  a single 3s attempt with no retries/sleeps — logging can no longer delay
+  the exit (and the Splunk restart) by ~40s per event.
+- **GUID validation**: a corrupted `instance.cfg` guid that is not a valid
+  UUID fails loudly instead of suffixing garbage onto every bucket.
+- **Monitor one-liner guard**: with `TOTAL_LEGACY=0` the printed paste-line
+  would divide by zero; it now prints "nothing to monitor" instead.
+- **Arg parsing hardening**: `setup_hec.sh` and the worker reject value-less
+  options with a clean usage error (no unbound-variable crash); the HEC port
+  hint replaces only a trailing `:8089`; CSC success output no longer prints
+  a duplicate header row (commands.conf `outputheaders` owns it).
+- **Portability**: empty-array expansions use the `${arr[@]+"${arr[@]}"}`
+  idiom (bash < 4.4 safe); bash 4.4+ documented as the supported baseline.
+
 ## v2.0.0
 
 Full rewrite of the v1 bash utility ("Splunk Hot-to-Warm & GUID Append

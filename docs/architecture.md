@@ -83,10 +83,23 @@ files — see README "Privileges" for the exact check commands).
 
 - Job schema: `{job_id, created_at, created_by, requested_via: "app"|"cli",
   indexes[], options{dry_run, roll_wait, hec_url, hec_token, hec_index,
-  log_file}, status}`; `job_id = <epoch>-<pid>-<random hex>` (no uuidgen).
+  log_file, splunk_home}, status}`; `job_id = <epoch>-<pid>-<random hex>`
+  (no uuidgen). `splunk_home` lets the UI/CLI choose the Splunk base dir per
+  job (empty = worker default).
 - The worker **re-validates** every job (allowlist: no `_`-prefixed names, no
-  system indexes, charset `^[A-Za-z0-9_.\-]+$`) — the queue is never trusted
-  blindly. Nothing is eval'd; values are JSON-escaped / passed as argv arrays.
+  system indexes, charset `^[A-Za-z0-9_.\-]+$`; `splunk_home`/`hec_token`
+  charset-checked too) — the queue is never trusted blindly. Nothing is
+  eval'd; values are JSON-escaped / passed as argv arrays.
+- **Token hygiene:** `options.hec_token` may exist in `queue/` files until
+  processed (job files are written 0600; keep the state dir 0700/0750
+  splunk-owned). The worker BLANKS it before filing into `done/`+`failed/`.
+  The CSC deliberately has no `-hec_token` (search history would capture it);
+  tokens reach the worker via env/config only.
+- **Overlapping-worker safety:** the worker re-checks the job file under the
+  pickup lock (a concurrent worker may have taken it -> skip), and on a
+  failed job it probes the migration lock before touching Splunk — if
+  another run holds it (possibly mid-rename), Splunk is left alone; that run
+  restores it via its own EXIT trap.
 - The worker takes the **same flock** as the CLI, but only for the
   queue->inprogress move (the CLI takes the lock itself for the migration).
 - The worker is a separate process from splunkd: it **survives `splunk stop`**.
@@ -112,8 +125,8 @@ One JSON object per log event:
     "bucket": "<bucket dir name or empty>",
     "guid": "<instance guid or empty>",
     "message": "human-readable text",
-    "job_id": "<queue job id (worker job events only, else empty)>",
-    "requested_via": "app|cli (worker job events only, else empty)"
+    "job_id": "<queue job id - worker job events only; CLI events omit this key entirely>",
+    "requested_via": "app|cli - worker job events only; CLI events omit this key entirely"
   }
 }
 ```

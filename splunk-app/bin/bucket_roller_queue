@@ -8,10 +8,12 @@
 #
 # It NEVER runs root and never touches Splunk internals - it only writes a
 # job file into the state/queue directory that the operator-installed
-# bucket-roller-worker (root) picks up. No network listeners are involved.
+# bucket-roller-worker (also running as the splunk user) picks up. No network
+# listeners are involved.
 #
 # SPL usage:
 #   | bucket_roller_queue -index main -index web [-dry_run true] [-roll_wait 15]
+#                          [-splunk_home /opt/splunk]
 #
 # Output (report-style rows, see commands.conf outputheaders):
 #   job_id <TAB> status
@@ -52,8 +54,10 @@ enqueue="$(find_enqueue)" || {
 declare -a IDX_ARGS=()
 DRY_RUN=""
 ROLL_WAIT=""
+SPLUNK_HOME_OPT=""
 HEC_URL="${BUCKET_ROLLER_HEC_URL:-}"
-HEC_TOKEN="${BUCKET_ROLLER_HEC_TOKEN:-}"
+# NOTE: no -hec_token option on purpose. A token typed into a search would
+# land in Splunk search history; tokens come from the worker's env/config only.
 HEC_INDEX="${BUCKET_ROLLER_HEC_INDEX:-}"
 STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-}"
 
@@ -65,10 +69,10 @@ while [[ $# -gt 0 ]]; do
         -dry_run=*)  DRY_RUN="${1#*=}" ;;
         -roll_wait)  [[ $# -ge 2 ]] || { echo "ERROR: -roll_wait requires a value" >&2; exit 1; }; ROLL_WAIT="$2"; shift ;;
         -roll_wait=*) ROLL_WAIT="${1#*=}" ;;
+        -splunk_home)  [[ $# -ge 2 ]] || { echo "ERROR: -splunk_home requires a value" >&2; exit 1; }; SPLUNK_HOME_OPT="$2"; shift ;;
+        -splunk_home=*) SPLUNK_HOME_OPT="${1#*=}" ;;
         -hec_url)    [[ $# -ge 2 ]] || { echo "ERROR: -hec_url requires a value" >&2; exit 1; }; HEC_URL="$2"; shift ;;
         -hec_url=*)  HEC_URL="${1#*=}" ;;
-        -hec_token)  [[ $# -ge 2 ]] || { echo "ERROR: -hec_token requires a value" >&2; exit 1; }; HEC_TOKEN="$2"; shift ;;
-        -hec_token=*) HEC_TOKEN="${1#*=}" ;;
         -hec_index)  [[ $# -ge 2 ]] || { echo "ERROR: -hec_index requires a value" >&2; exit 1; }; HEC_INDEX="$2"; shift ;;
         -hec_index=*) HEC_INDEX="${1#*=}" ;;
         -state_dir)  [[ $# -ge 2 ]] || { echo "ERROR: -state_dir requires a value" >&2; exit 1; }; STATE_DIR="$2"; shift ;;
@@ -84,8 +88,8 @@ done
 args=("${IDX_ARGS[@]+"${IDX_ARGS[@]}"}" --requested-via app)
 [[ "$DRY_RUN" == "true" || "$DRY_RUN" == "1" ]] && args+=(--dry-run)
 [[ -n "$ROLL_WAIT" ]] && args+=(--roll-wait "$ROLL_WAIT")
+[[ -n "$SPLUNK_HOME_OPT" ]] && args+=(--splunk-home "$SPLUNK_HOME_OPT")
 [[ -n "$HEC_URL" ]] && args+=(--hec-url "$HEC_URL")
-[[ -n "$HEC_TOKEN" ]] && args+=(--hec-token "$HEC_TOKEN")
 [[ -n "$HEC_INDEX" ]] && args+=(--hec-index "$HEC_INDEX")
 [[ -n "$STATE_DIR" ]] && args+=(--state-dir "$STATE_DIR")
 
@@ -96,7 +100,8 @@ if [[ ${#IDX_ARGS[@]} -eq 0 ]]; then
 fi
 
 if job_id="$("$enqueue" "${args[@]}")"; then
-    printf 'job_id\tstatus\n'
+    # No header row here on purpose: commands.conf `outputheaders = job_id,
+    # status` supplies the header; printing one as well would duplicate it.
     printf '%s\tqueued\n' "$job_id"
 else
     printf 'bucket_roller_queue\tenqueue_failed\n'

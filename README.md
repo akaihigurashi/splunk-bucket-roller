@@ -85,8 +85,9 @@ another user → `sudo bucket-roller --as-root ...` (see `--help`).
 
 ## Requirements
 
-- bash, coreutils, findutils, grep/sed/awk; `flock` (util-linux) for the
-  concurrency lock.
+- bash 4.4+ (the scripts use defensive empty-array idioms so older bash may
+  work, but 4.4+ is the supported baseline), coreutils, findutils, grep/sed/awk;
+  `flock` (util-linux) for the concurrency lock.
 - Run as the **`splunk` user** on the target instance (standard case, no sudo).
 - `curl` — **optional**, only for HEC event logging (feature below). Everything
   else works without it.

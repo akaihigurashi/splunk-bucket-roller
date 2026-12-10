@@ -18,7 +18,7 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 
 # UUID shape used by Splunk for clustered bucket names.
 # Confirmed naming convention (hot_v1_<localid> for hot, db_/rb_<times>_<localid>[_<guid>]
@@ -74,6 +74,7 @@ LOCK_HELD=0
 LOCK_FD=""
 EXIT_STATUS=0
 RUN_END_LOGGED=0
+IN_TRAP=0   # set inside trap handlers: shrinks HEC retries so exit stays fast
 TOTAL_LEGACY=0
 # Safety tracking: if a run stops Splunk it MUST end with Splunk started,
 # even on the failure paths (see on_exit).
@@ -101,6 +102,7 @@ apply_color_mode
 # ----------------------------------------------------------------------------
 on_error() {
     local line="$1" cmd="$2"
+    IN_TRAP=1           # trap path: HEC delivery must not delay the exit
     trap - ERR   # prevent recursive error handling
     log ERROR error "command failed at line ${line}: ${cmd}"
     log ERROR error "aborting; see ${LOG_FILE} for details"
@@ -109,6 +111,7 @@ on_error() {
 
 on_exit() {
     local status=$?
+    IN_TRAP=1           # trap path: HEC delivery must not delay the restart
     set +e          # failure paths inside the handler must not re-trigger traps
     trap - ERR
     release_lock
@@ -219,6 +222,27 @@ build_hec_json() {
         "$(json_escape "$msg")"
 }
 
+# hec_cfg_escape S -> escape backslash/quote for a curl --config quoted string.
+hec_cfg_escape() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    printf '%s' "$s"
+}
+
+# hec_curl_post PAYLOAD URL TIMEOUT_S -> 0 on success.
+# The Authorization header goes through curl's --config (stdin), so the token
+# is NOT visible in the process argv (ps) to local users.
+hec_curl_post() {
+    local payload="$1" url="$2" timeout_s="$3"
+    {
+        printf 'header = "Authorization: Splunk %s"\n' "$(hec_cfg_escape "$HEC_TOKEN")"
+        printf 'header = "Content-Type: application/json"\n'
+    } | curl -fsS -m "$timeout_s" --config - \
+        -d "$payload" \
+        "$url" >/dev/null 2>&1
+}
+
 # hec_send_event LEVEL ACTION INDEX BUCKET GUID MESSAGE
 # Best-effort: 3 attempts with short backoff, then WARN and continue.
 # Never fails the migration because logging is down.
@@ -240,18 +264,23 @@ hec_send_event() {
     payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg")"
     url="${HEC_URL%/}/services/collector/event"
 
+    # Inside trap handlers (on_error/on_exit): ONE quick attempt, no retries or
+    # sleeps - the file log is already written, and HEC must never delay the
+    # exit (and the Splunk restart in on_exit).
+    local max_attempts=3 timeout_s=10
+    if [[ "$IN_TRAP" -eq 1 ]]; then
+        max_attempts=1
+        timeout_s=3
+    fi
+
     delay=1
-    for attempt in 1 2 3; do
-        if curl -fsS -m 10 \
-            -H "Authorization: Splunk ${HEC_TOKEN}" \
-            -H 'Content-Type: application/json' \
-            -d "$payload" \
-            "$url" >/dev/null 2>&1; then
+    for (( attempt=1; attempt<=max_attempts; attempt++ )); do
+        if hec_curl_post "$payload" "$url" "$timeout_s"; then
             return 0
         fi
-        if [[ "$attempt" -lt 3 ]]; then sleep "$delay"; delay=$((delay * 2)); fi
+        if [[ "$attempt" -lt "$max_attempts" ]]; then sleep "$delay"; delay=$((delay * 2)); fi
     done
-    log WARN hec_error "HEC delivery failed after 3 attempts (action=${action}); local log remains source of truth"
+    log WARN hec_error "HEC delivery failed after ${max_attempts} attempt(s) (action=${action}); local log remains source of truth"
 }
 
 # ----------------------------------------------------------------------------
@@ -357,8 +386,15 @@ splunk_start_now() {
 
 # Get the instance GUID from $SPLUNK_HOME/etc/instance.cfg
 get_guid() {
-    grep -E '^[[:space:]]*guid[[:space:]]*=' "$SPLUNK_HOME/etc/instance.cfg" \
-        | awk -F= '{print $2}' | tr -d '[:space:]'
+    local g
+    g="$(grep -E '^[[:space:]]*guid[[:space:]]*=' "$SPLUNK_HOME/etc/instance.cfg" \
+        | awk -F= '{print $2}' | tr -d '[:space:]')"
+    # Validate: a corrupted instance.cfg must never suffix garbage onto buckets.
+    if [[ -n "$g" ]] && [[ ! "$g" =~ ^(${UUID_RE})$ ]]; then
+        echo "ERROR: guid in ${SPLUNK_HOME}/etc/instance.cfg is not a valid UUID: '${g}' (corrupted config?)" >&2
+        return 1
+    fi
+    printf '%s\n' "$g"
 }
 
 # list_nonclustered_indexes [exclude ...]
@@ -629,6 +665,29 @@ release_lock() {
 }
 
 # ----------------------------------------------------------------------------
+# Index allowlist policy (identical to bin/bucket-roller-enqueue / worker)
+# ----------------------------------------------------------------------------
+# The CLI validates every selected index name too: --index/env/config bypass
+# the interactive listing (and its always-exclude list), so an unchecked name
+# could inject into the su -c string, traverse paths, or target a system index.
+SYSTEM_INDEXES=(_internaldb audit _metrics _introspection _configtracker _telemetry)
+INDEX_NAME_RE='^[A-Za-z0-9_.\-]+$'
+
+# validate_index NAME -> 0 if allowed, else error message on stderr + 1
+validate_index() {
+    local name="$1" sys
+    if [[ ! "$name" =~ $INDEX_NAME_RE ]]; then
+        printf 'rejected index name: %s (only letters, digits, underscore, dot, hyphen allowed)\n' "$name" >&2
+        return 1
+    fi
+    [[ "$name" != _* ]] || { printf 'rejected index name: %s (names starting with "_" are not allowed)\n' "$name" >&2; return 1; }
+    for sys in "${SYSTEM_INDEXES[@]}"; do
+        [[ "$name" == "$sys" ]] && { printf 'rejected index name: %s (system index)\n' "$name" >&2; return 1; }
+    done
+    return 0
+}
+
+# ----------------------------------------------------------------------------
 # Capability check (replaces the old blanket root requirement)
 # ----------------------------------------------------------------------------
 # Privilege model: the standard case runs as the `splunk` user with NO sudo -
@@ -838,7 +897,8 @@ resolve_options() {
 
 # effective exclusion list = always-exclude + user excludes
 effective_excludes() {
-    printf '%s\n' "${ALWAYS_EXCLUDE_DEFAULT[@]}" "${USER_EXCLUDES[@]}"
+    # shellcheck disable=SC2086  # idiom: empty-array-safe expansion (bash < 4.4)
+    printf '%s\n' ${ALWAYS_EXCLUDE_DEFAULT[@]+"${ALWAYS_EXCLUDE_DEFAULT[@]}"} ${USER_EXCLUDES[@]+"${USER_EXCLUDES[@]}"}
 }
 
 # ----------------------------------------------------------------------------
@@ -881,7 +941,7 @@ Options:
                            enables the chown safety net. Requires sudo.
       --splunk-service UNIT  systemd unit for --as-root (default: Splunk).
       -m, --multi              Multi-select mode in the interactive index loop.
-      --no-color           Disable colored console output (also honors $NO_COLOR).
+      --no-color           Disable colored console output (also honors \$NO_COLOR).
   -h, --help               Show this help.
   -V, --version            Show version.
 
@@ -962,9 +1022,11 @@ interactive_select() {
 
     while :; do
         echo -e "${GREEN}Non-clustered indexes:${NC}"
-        mapfile -t idx_list < <(list_nonclustered_indexes "${excludes[@]}" "${SELECTED_INDEXES[@]}")
+        # shellcheck disable=SC2086  # idiom: empty-array-safe expansion (bash < 4.4)
+        mapfile -t idx_list < <(list_nonclustered_indexes ${excludes[@]+"${excludes[@]}"} ${SELECTED_INDEXES[@]+"${SELECTED_INDEXES[@]}"})
         if [[ ${#idx_list[@]} -eq 0 ]]; then
-            mapfile -t idx_list < <(list_nonclustered_indexes_cold "${excludes[@]}" "${SELECTED_INDEXES[@]}")
+            # shellcheck disable=SC2086  # idiom: empty-array-safe expansion (bash < 4.4)
+            mapfile -t idx_list < <(list_nonclustered_indexes_cold ${excludes[@]+"${excludes[@]}"} ${SELECTED_INDEXES[@]+"${SELECTED_INDEXES[@]}"})
             if [[ ${#idx_list[@]} -eq 0 ]]; then
                 echo -e "${YELLOW}No more non-clustered indexes found.${NC}"
                 break
@@ -1016,19 +1078,26 @@ interactive_select() {
 print_monitor_cmd() {
     local total="$1" guid="$2"
     local joined
-    joined="$(printf '%s ' "${RUN_INDEX_PATHS[@]}")"
+    # shellcheck disable=SC2086  # intentional: newline-separated paths -> space-joined
+    joined="$(printf '%s ' ${RUN_INDEX_PATHS[@]+"${RUN_INDEX_PATHS[@]}"})"
     echo "$joined"
     echo "Total legacy buckets before migration: $total"
     echo
-    echo "To monitor replicated buckets with GUID $guid, run this command on a cluster peer:"
-    echo
-    echo "=============================================="
-    # The line below is printed verbatim for the operator to paste into a shell;
-    # the \r and \n must stay literal, so plain echo (no escape expansion) is correct.
-    # shellcheck disable=SC2028
-    echo "TARGET=$total; BARLEN=20; while true; do COUNT=\$(sudo find $joined -maxdepth 1 -type d -name '*$guid' 2>/dev/null | wc -l); FILLED=\$(( COUNT * BARLEN / TARGET )); EMPTY=\$(( BARLEN - FILLED )); BAR=\"\$(printf '%0.s#' \$(seq 1 \$FILLED))\$(printf '%0.s-' \$(seq 1 \$EMPTY))\"; PERCENT=\$(( 100 * COUNT / TARGET )); printf \"\rReplicated: %d/%d [%s] %d%%\" \"\$COUNT\" \"\$TARGET\" \"\$BAR\" \"\$PERCENT\"; [ \"\$COUNT\" -ge \"\$TARGET\" ] && echo -e \"\nDone!\" && break; sleep 5; done"
-    echo "=============================================="
-    echo
+    if [[ "$total" -eq 0 ]]; then
+        # Nothing was renamed: pasting the one-liner would divide by zero.
+        echo "No legacy buckets were migrated - nothing to monitor."
+        echo
+    else
+        echo "To monitor replicated buckets with GUID $guid, run this command on a cluster peer:"
+        echo
+        echo "=============================================="
+        # The line below is printed verbatim for the operator to paste into a shell;
+        # the \r and \n must stay literal, so plain echo (no escape expansion) is correct.
+        # shellcheck disable=SC2028
+        echo "TARGET=$total; BARLEN=20; while true; do COUNT=\$(sudo find $joined -maxdepth 1 -type d -name '*$guid' 2>/dev/null | wc -l); FILLED=\$(( COUNT * BARLEN / TARGET )); EMPTY=\$(( BARLEN - FILLED )); BAR=\"\$(printf '%0.s#' \$(seq 1 \$FILLED))\$(printf '%0.s-' \$(seq 1 \$EMPTY))\"; PERCENT=\$(( 100 * COUNT / TARGET )); printf \"\rReplicated: %d/%d [%s] %d%%\" \"\$COUNT\" \"\$TARGET\" \"\$BAR\" \"\$PERCENT\"; [ \"\$COUNT\" -ge \"\$TARGET\" ] && echo -e \"\nDone!\" && break; sleep 5; done"
+        echo "=============================================="
+        echo
+    fi
     echo "Alternatively run following SPL on the Search Head to track non-replicated buckets:"
     echo
     echo "=============================================="
@@ -1064,6 +1133,15 @@ main() {
     fi
     load_config "$CONFIG_FILE"
     resolve_options
+
+    # The Splunk base dir must actually exist - a typo in --splunk-home would
+    # otherwise fail obscurely deep in the run. Fail fast with guidance.
+    if [[ ! -d "$SPLUNK_HOME" || ! -d "$SPLUNK_DB" ]]; then
+        echo "ERROR: Splunk base dir not found: '$SPLUNK_HOME' (data dir expected: $SPLUNK_DB)" >&2
+        echo "Choose the correct Splunk base dir via --splunk-home, BUCKET_ROLLER_SPLUNK_HOME," >&2
+        echo "or splunk_home= in the config file (default: /opt/splunk)." >&2
+        exit 1
+    fi
 
     # Privilege model: no blanket root check. After index selection we verify
     # capabilities (rename perms + who owns Splunkd); see check_capabilities().
@@ -1119,6 +1197,17 @@ main() {
     local idx
     for idx in "${SELECTED_INDEXES[@]}"; do
         log INFO index_selected "selected index: ${idx}" "$idx"
+    done
+
+    # Allowlist validation (same policy as enqueue/worker): --index/env/config
+    # bypass the interactive listing and its exclusions, so reject anything
+    # that is not a safe, non-system index name BEFORE any side effect.
+    for idx in "${SELECTED_INDEXES[@]}"; do
+        if ! validate_index "$idx"; then
+            echo "ERROR: index name rejected by the allowlist policy (see above)" >&2
+            EXIT_STATUS=2
+            exit 2
+        fi
     done
 
     # Capability check (rename perms, Splunkd ownership, root-path validity).

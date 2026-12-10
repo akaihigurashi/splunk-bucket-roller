@@ -172,10 +172,16 @@ each instance, configure `/etc/bucket-roller.conf`, plus the safety reminders
     and <https://help.splunk.com/en/splunk-enterprise/administer/admin-manual/10.6/configuration-file-reference/10.6.0-configuration-file-reference/commands.conf>
   - searchbnf.conf: <https://help.splunk.com/en/splunk-enterprise/administer/admin-manual/9.1/configuration-file-reference/9.1.0-configuration-file-reference/searchbnf.conf>
   - custom search commands (developer guide): <https://dev.splunk.com/enterprise/docs/devtools/customsearchcommands>
-- Usage: `| bucket_roller_queue -index main [-index web] [-dry_run true] [-roll_wait 15]`.
-  It parses `-index` (repeatable) / `-dry_run` / `-roll_wait` and delegates to
-  `bin/bucket-roller-enqueue` (ONE enqueue implementation — validation, job
-  schema, queue writing). Output rows: `job_id <TAB> status`.
+- Usage: `| bucket_roller_queue -index main [-index web] [-dry_run true] [-roll_wait 15] [-splunk_home /opt/splunk]`.
+  It parses `-index` (repeatable) / `-dry_run` / `-roll_wait` / `-splunk_home`
+  and delegates to `bin/bucket-roller-enqueue` (ONE enqueue implementation —
+  validation, job schema, queue writing). Output rows: `job_id <TAB> status`
+  (header comes from commands.conf `outputheaders`).
+- **No `-hec_token` option, by design:** a token typed into a search would
+  land in Splunk search history; HEC tokens come from the worker's env/config
+  only. Job files in `queue/` may carry `options.hec_token` until processed
+  (the worker blanks it before filing into `done/`+`failed/`); keep the state
+  dir 0700/0750 splunk-owned (job files are written 0600).
 - It never runs root and never touches Splunk internals: it only writes a job
   file into the state/queue directory (`--state-dir` / `BUCKET_ROLLER_STATE_DIR`,
   default `/var/lib/bucket-roller`; subdirs `queue/ inprogress/ done/ failed/`).

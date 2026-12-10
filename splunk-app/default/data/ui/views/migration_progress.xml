@@ -1,17 +1,26 @@
-<form version="1.1" label="Bucket Roller Migration Progress" restartKeyNone="true">
+<form version="1.1" label="Bucket Roller Migration &amp; Replication Progress" restartKeyNone="true">
   <!--
-    Per-index migration progress via dbinspect.
+    Migration + replication progress tracking (dbinspect-based).
+
     dbinspect returns per-bucket fields including bucketId, path, index, state and
     splunk_server (confirmed in the dbinspect search reference:
     https://docs.splunk.com/Documentation/Splunk/9.4.2/SearchReference/Dbinspect).
     A bucket is "migrated" when its directory path ends with the instance GUID
     suffix _<uuid> (same predicate as the CLI's is_legacy_bucket helper).
-    NOTE: dbinspect reports on buckets as Splunk sees them; run it after the CLI
-    has restarted Splunk for current numbers.
+
+    Replication: on an indexer cluster every bucket should be present on all
+    peers; dc(splunk_server) per bucketId counts how many copies exist. Compare
+    against the expected peer count (form input; standalone = 1, a 2-peer
+    cluster = 2). NOTE: dbinspect reports what Splunk currently sees; numbers
+    update after the CLI has restarted Splunk and peers have replicated.
   -->
+  <input type="text" token="expected_peers">
+    <label>Expected peer count (cluster peers holding each bucket; standalone = 1)</label>
+    <default>2</default>
+  </input>
   <row>
     <panel>
-      <title>Migration progress by index</title>
+      <title>Migration progress by index (% of buckets GUID-suffixed)</title>
       <chart>
         <search>
           <query>| dbinspect
@@ -31,14 +40,16 @@
   </row>
   <row>
     <panel>
-      <title>Per-index numbers</title>
+      <title>Replication summary by index (buckets vs expected peer count)</title>
       <table>
         <search>
           <query>| dbinspect
 | eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
-| stats sum(migrated) as migrated, count as total by index
-| eval pct=round(migrated*100/total, 1)
-| sort -pct</query>
+| stats dc(splunk_server) as peers max(migrated) as migrated first(index) as index by bucketId
+| eval replicated=if(peers>=$expected_peers$, 1, 0)
+| stats count as total_buckets sum(migrated) as migrated sum(replicated) as replicated by index
+| eval pct_migrated=round(migrated*100/total_buckets, 1), pct_replicated=round(replicated*100/total_buckets, 1)
+| sort index</query>
           <earliest>-15m</earliest>
           <latest>now</latest>
           <refresh>60s</refresh>
@@ -49,12 +60,58 @@
   </row>
   <row>
     <panel>
-      <title>Cluster-peer replication monitor (from the CLI's final output)</title>
+      <title>Replication summary chart</title>
+      <chart>
+        <search>
+          <query>| dbinspect
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats dc(splunk_server) as peers max(migrated) as migrated first(index) as index by bucketId
+| eval replicated=if(peers>=$expected_peers$, 1, 0)
+| stats count as total_buckets sum(migrated) as migrated sum(replicated) as replicated by index
+| sort index</query>
+          <earliest>-15m</earliest>
+          <latest>now</latest>
+          <refresh>60s</refresh>
+        </search>
+        <option name="charting.chart">bar</option>
+        <option name="charting.seriesColors">[#3a1030,#d8232a]</option>
+        <option name="drilldown">none</option>
+      </chart>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Per-bucket replication detail (top 500)</title>
+      <table>
+        <search>
+          <query>| dbinspect
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats dc(splunk_server) as peers max(migrated) as migrated first(index) as index values(splunk_server) as servers by bucketId
+| eval expected=$expected_peers$
+| eval status=case(migrated=0, "not migrated", peers>=expected, "replicated", 1=1, "partial ("+tostring(peers)+"/"+tostring(expected)+")")
+| sort -migrated, status
+| head 500</query>
+          <earliest>-15m</earliest>
+          <latest>now</latest>
+          <refresh>60s</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Historical tracking (optional scheduled search)</title>
       <html>
-        <p>After a migration run, the CLI prints a progress one-liner to run on a cluster
-        peer, plus this SPL for the search head to track non-replicated buckets
-        (v1 snippet, kept for compatibility):</p>
-        <pre>| dbinspect index=&lt;index&gt;
+        <p>The panels above are instantaneous (dbinspect reflects the current state). For a
+        <strong>history</strong> of replication progress, schedule a summary search (e.g. every
+        5 minutes) and chart the stored results over time — e.g. with
+        <code class="br-mono">| outputcsv bucket_roller_replication.csv</code> or an index
+        summary, then timechart the counts. This is an inference-based suggestion, not a
+        shipped feature.</p>
+        <p>After a migration run the CLI also prints a progress one-liner for a cluster peer
+        and this v1-compatible snippet for non-replicated buckets:</p>
+        <pre class="br-mono">| dbinspect index=&lt;index&gt;
 | stats dc(splunk_server) AS indexer_count values(splunk_server) AS indexers values(index) AS indexes values(path) AS paths BY bucketId
 | where indexer_count = 2</pre>
       </html>

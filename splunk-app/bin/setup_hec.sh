@@ -44,10 +44,10 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -u|--uri)         MGMT_URI="$2"; shift ;;
-        -c|--credentials) CREDENTIALS="$2"; shift ;;
-        -i|--index)       HEC_INDEX="$2"; shift ;;
-        -n|--token-name)  TOKEN_NAME="$2"; shift ;;
+        -u|--uri)         [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }; MGMT_URI="$2"; shift ;;
+        -c|--credentials) [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }; CREDENTIALS="$2"; shift ;;
+        -i|--index)       [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }; HEC_INDEX="$2"; shift ;;
+        -n|--token-name)  [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }; TOKEN_NAME="$2"; shift ;;
         -k|--insecure)    INSECURE="-k" ;;
         -h|--help)        usage; exit 0 ;;
         *) echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
@@ -152,5 +152,11 @@ echo "HEC token created for index '${HEC_INDEX}':"
 echo "  ${token_value}"
 echo
 echo "Configure the CLI with:"
-echo "  --hec-url ${MGMT_URI/8089/8088} --hec-token ${token_value} --hec-index ${HEC_INDEX}"
+# HEC hint: replace ONLY a trailing :8089 (a host containing "8089" elsewhere
+# in the URI must not be mangled).
+hec_url_hint="$MGMT_URI"
+case "$hec_url_hint" in
+    *:8089) hec_url_hint="${hec_url_hint%:8089}:8088" ;;
+esac
+echo "  --hec-url ${hec_url_hint} --hec-token ${token_value} --hec-index ${HEC_INDEX}"
 echo "(HEC listens on port 8088 by default, not 8089 - adjust if your HEC port differs.)"
