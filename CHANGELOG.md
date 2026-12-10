@@ -1,5 +1,37 @@
 # Changelog
 
+## v2.6.1
+
+Fix round after v2.6.0, every item live-verified on Splunk 9.2.1 (akasplunk):
+
+- **run_splunk:** the helper invokes the resolved `$SPLUNK_BIN` (was a bare
+  name that broke on instances whose binary path differs from PATH).
+- **Overview tiles (tile-0):** HEC events carry a NESTED `event` object and
+  bare `| spath` does not flatten it on 9.2.x - all dashboard queries now
+  extract explicit keys (`| spath output=f path=event{}.k`); `run_end` now
+  always carries `total_legacy_buckets` (dry-run and test-mode included) so
+  the latest-run tile always has a number. Two more 9.2.1 pipeline quirks
+  fixed: `| search isnotnull(f)` silently filters every row, and named-group
+  rex patterns written as XML entities reach the engine UNDECODED - tiles use
+  `search f="*"` plus entity-free split/mvindex extraction instead.
+- **Test-mode reliability:** ingestion verified via indexed `testdata` count,
+  roll-hot-buckets retried up to 3x with waits, and a final zero still ends
+  with a clear ERROR (state dump + manual trigger command) - never silent-zero.
+- **Splunk base-dir auto-detection:** `resolve_splunk_home` order explicit
+  flag > env > app-relative layout > splunkd /proc exe > defaults; setup
+  command gains `-action detect`; the view base-dir field is optional.
+- **count_hot_buckets:** glob loop is pipefail-safe; recounts after the
+  indexing lag window.
+- **Command registration:** custom commands NEVER registered while their
+  names contained an underscore (9.2.1: `brqprobe` runs, `br_qprobe2` ->
+  UNKNOWN_OP) and app command registration requires `metadata/default.meta`.
+  Commands renamed `brqueue` / `brsetup`; default.meta shipped.
+- **Renderer crash fix:** Simple-XML `<fieldset>`/`<input>` form controls make
+  the 9.2.1 client renderer throw "Already have instance with id: submit"
+  mid-materialization (permanent "Loading..."). All views are fieldset-free;
+  Start Migration interim-reverted to the pre-54f4bf6 markup.
+- **appLogo 404:** ships `static/appLogo.png` (bundled-app location pattern).
+
 ## v2.6.0
 
 Feature release: Calaguard UI restyle + tagline removal, motion/graphics,

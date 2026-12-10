@@ -1370,8 +1370,12 @@ test_rename_guard_and_structure() {
     # One clearly-named deployment folder: app.conf + default/ + bin/.
     [[ -f "$APP_DIR/default/app.conf" ]] || { printf '  bucket_roller/default/app.conf missing\n' >&2; return 1; }
     [[ -d "$APP_DIR/default" && -d "$APP_DIR/bin" ]] || { printf '  bucket_roller/ structure incomplete\n' >&2; return 1; }
-    grep -q '^version = 2.6.0$' "$APP_DIR/default/app.conf" || { printf '  app.conf not bumped to 2.6.0\n' >&2; return 1; }
-    grep -q '^SCRIPT_VERSION="2.6.0"$' "$CLI" || { printf '  SCRIPT_VERSION not bumped to 2.6.0\n' >&2; return 1; }
+    # version drift is guarded cross-file by test 47; here only self-consistency
+    local v_appconf v_script
+    v_appconf="$(grep '^version = ' "$APP_DIR/default/app.conf" | sed 's/version = //')"
+    v_script="$(grep '^SCRIPT_VERSION=' "$CLI" | sed 's/SCRIPT_VERSION="//; s/"//')"
+    [[ -n "$v_appconf" && "$v_appconf" == "$v_script" ]] \
+        || { printf '  app.conf version (%s) != SCRIPT_VERSION (%s)\n' "$v_appconf" "$v_script" >&2; return 1; }
     return 0
 }
 
@@ -2470,6 +2474,31 @@ test_tile_field_contract() {
 }
 
 run_test "46. tile-SPL / event-builder field contract (event{} keys)" test_tile_field_contract
+
+# ----------------------------------------------------------------------------
+# Test 47: version consistency drift-guard (STANDING RULE 2026-12-10: every
+# commit ships a version bump). app.conf version == CLI SCRIPT_VERSION ==
+# every br-nav-version pill == CHANGELOG top section. One grep-level contract
+# so the four can never drift apart again.
+# ----------------------------------------------------------------------------
+test_version_consistency() {
+    local v_appconf v_script v_pills v_top
+    v_appconf="$(grep '^version = ' "$APP_DIR/default/app.conf" | sed 's/version = //')"
+    v_script="$(grep '^SCRIPT_VERSION=' "$CLI" | sed 's/SCRIPT_VERSION="//; s/"//')"
+    v_top="$(grep -m1 '^## v' "$REPO_ROOT/CHANGELOG.md" | sed 's/^## v//')"
+    v_pills="$(grep -oh 'br-nav-version">v[0-9.]*' "$APP_DIR"/default/data/ui/views/*.xml \
+        | sed 's/br-nav-version">v//' | sort -u | tr '\n' ' ')"
+    [[ -n "$v_appconf" ]] || { printf '  app.conf has no version\n' >&2; return 1; }
+    [[ "$v_script" == "$v_appconf" ]] \
+        || { printf '  SCRIPT_VERSION %s != app.conf %s\n' "$v_script" "$v_appconf" >&2; return 1; }
+    [[ "$v_top" == "$v_appconf" ]] \
+        || { printf '  CHANGELOG top v%s != app.conf %s\n' "$v_top" "$v_appconf" >&2; return 1; }
+    [[ "$v_pills" == "$v_appconf " ]] \
+        || { printf '  nav pills {%s} != app.conf %s\n' "$v_pills" "$v_appconf" >&2; return 1; }
+    return 0
+}
+
+run_test "47. version consistency (app.conf == SCRIPT_VERSION == nav pills == CHANGELOG)" test_version_consistency
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
