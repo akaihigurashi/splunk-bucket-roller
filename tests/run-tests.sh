@@ -2647,10 +2647,16 @@ test_version_consistency() {
         || { printf '  CHANGELOG top v%s != app.conf %s\n' "$v_top" "$v_appconf" >&2; return 1; }
     [[ "$v_pills" == "$v_appconf " ]] \
         || { printf '  nav pills {%s} != app.conf %s\n' "$v_pills" "$v_appconf" >&2; return 1; }
+    # v2.9.0: the webapp carries its own version constant (nav env span);
+    # it must not drift from the app version either.
+    local v_webapp
+    v_webapp="$(grep -m1 '^window.BR_VERSION = ' "$REPO_ROOT/webapp/js/version.js" | sed 's/window.BR_VERSION = "//; s/";$//')"
+    [[ "$v_webapp" == "$v_appconf" ]] \
+        || { printf '  webapp BR_VERSION %s != app.conf %s\n' "$v_webapp" "$v_appconf" >&2; return 1; }
     return 0
 }
 
-run_test "47. version consistency (app.conf == SCRIPT_VERSION == nav pills == CHANGELOG)" test_version_consistency
+run_test "47. version consistency (app.conf == SCRIPT_VERSION == nav pills == CHANGELOG == webapp)" test_version_consistency
 
 # ----------------------------------------------------------------------------
 # Test 48: shared cluster-membership detection lib (v2.7.1) - the four stub
@@ -2749,6 +2755,48 @@ test_enqueue_cluster_guard() {
 }
 
 run_test "49. enqueue cluster guard: REAL refused on standalone (no override); dry-run/test-mode/clustered pass" test_enqueue_cluster_guard
+
+# ----------------------------------------------------------------------------
+# Test 50: webapp mirror sync (v2.9.0) - the repo-root webapp/ is the SINGLE
+# source; bucket_roller/appserver/static/webapp/ is its committed mirror,
+# produced only by tools/sync-webapp.sh. The two trees must be byte-identical
+# (diff -r), and the shell must wire all six screens. Runs from a git-archive
+# export like every other test: both trees are committed.
+# ----------------------------------------------------------------------------
+test_webapp_mirror_sync() {
+    local src="$REPO_ROOT/webapp" mirror="$APP_DIR/appserver/static/webapp" f
+    [[ -f "$src/index.html" ]] || { printf '  webapp/index.html missing\n' >&2; return 1; }
+    [[ -d "$mirror" ]] || { printf '  webapp mirror missing - run tools/sync-webapp.sh\n' >&2; return 1; }
+    diff -r "$src" "$mirror" >/dev/null 2>&1 \
+        || { printf '  webapp/ mirror out of sync - run tools/sync-webapp.sh and commit\n' >&2; return 1; }
+    for f in overview migration progress history audit setup; do
+        [[ -f "$src/js/screens/$f.js" ]] || { printf '  screen %s.js missing\n' "$f" >&2; return 1; }
+        grep -q "js/screens/$f.js" "$src/index.html" \
+            || { printf '  index.html does not load screen %s\n' "$f" >&2; return 1; }
+    done
+    grep -q '^window.BR_VERSION = ' "$src/js/version.js" \
+        || { printf '  webapp/js/version.js lost the BR_VERSION constant\n' >&2; return 1; }
+    # Cache-bust guard: Splunk serves app static with ~1-year cache-control, so
+    # every asset reference in index.html AND the view anchors must carry
+    # ?v=<version> or a released update stays stale in browsers forever.
+    local vq n2=0 v
+    vq="$(grep -m1 '^window.BR_VERSION = ' "$src/js/version.js" | sed 's/window.BR_VERSION = "//; s/";$//')"
+    grep -q "js/app.js?v=$vq" "$src/index.html" \
+        || { printf '  index.html asset refs not cache-busted to v%s\n' "$vq" >&2; return 1; }
+    for v in "$APP_DIR"/default/data/ui/views/*.xml; do
+        grep -q "webapp/index.html?v=$vq" "$v" && n2=$((n2 + 1))
+    done
+    [[ "$n2" -eq 6 ]] || { printf '  only %d/6 view anchors cache-busted to v%s\n' "$n2" "$vq" >&2; return 1; }
+    # the six Simple-XML views must carry the static webapp anchor (dual UI)
+    local v n=0
+    for v in "$APP_DIR"/default/data/ui/views/*.xml; do
+        grep -q 'href="/static/app/bucket_roller/webapp/index.html?v=' "$v" && n=$((n + 1))
+    done
+    [[ "$n" -eq 6 ]] || { printf '  only %d/6 views carry the open-webapp anchor\n' "$n" >&2; return 1; }
+    return 0
+}
+
+run_test "50. webapp mirror in sync (webapp/ == static/webapp/) + six screens + view anchors" test_webapp_mirror_sync
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

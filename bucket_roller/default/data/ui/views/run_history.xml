@@ -22,7 +22,8 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v2.8.1</span>
+            <span class="br-nav-version">v2.9.0</span>
+            <a class="br-nav-home" href="/static/app/bucket_roller/webapp/index.html?v=2.9.0">open webapp</a>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>

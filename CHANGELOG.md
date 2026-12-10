@@ -1,5 +1,36 @@
 # Changelog
 
+## v2.9.0
+
+Webapp foundation (dual UI - the Simple-XML views stay; this is additive):
+
+- **`webapp/` at the repo root** - vanilla HTML/CSS/JS, no frameworks, no build
+  step: `index.html` shell with hash routing (`#/overview`, `#/migration`,
+  `#/progress`, `#/history`, `#/audit`, `#/setup`) over the SIX approved
+  screens (overview void-swarm art + five boxed ops screens), ported from the
+  signed-off mockups (`scene.css`/`app.css`/`scene.js` + per-screen modules in
+  `js/screens/`). Mock data only in this round; the real data layer lands in
+  v2.9.x. Fonts + logos copied from the Calaguard brand kit (SIL OFL / brand).
+- **`tools/sync-webapp.sh`** mirrors `webapp/` ->
+  `bucket_roller/appserver/static/webapp/` (the mirror ships inside the app
+  package); harness test 50 fails if the trees drift. Harness test 47 now also
+  pins `webapp/js/version.js` BR_VERSION to app.conf.
+- **Dual-UI nav:** all six Simple-XML views carry a static `open webapp`
+  anchor in their nav band (plain `<a>`, no renderer-breaking controls); the
+  webapp nav links back to `splunk home`.
+- **Cache-bust + i18n stub (empirical on 9.2.1):** Splunk serves app static
+  with ~1-year cache-control, so every asset reference in `index.html` AND the
+  six view anchors carry `?v=<version>` (harness test 50 guards sync); and
+  Splunk's static server injects an `i18n_register()` preamble into served
+  `.js` files - harmless inside dashboards (the function exists there) but
+  fatal on a standalone page, so `index.html` stubs it before loading the
+  scripts.
+- Shell deviations from the mockups (noted for the record): the SPA keeps the
+  fixed nav on the overview art route too (the mockup art page has none) and
+  nudges its art header below it; `scene.js` gained `unmount()` for per-route
+  scene swaps; setup action buttons print the equivalent SPL instead of
+  simulating results (side effects stay CLI-only).
+
 ## v2.8.1
 
 Layout fixes (steer 2026-12-10: migration_progress tile row collapse +

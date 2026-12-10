@@ -151,6 +151,17 @@ env vars, or `--hec-url`/`--hec-token` for a DIFFERENT remote collector.
 > removed from the UI for now per user decision 2026-12-10 (the Setup view
 > no longer offers `create_hec`; the command still works from a search).
 
+## Webapp (dual UI, v2.9.0)
+
+The app ships TWO UIs: the classic Simple-XML views (above) and a static
+webapp (`bucket_roller/appserver/static/webapp/index.html`, opened from the
+`open webapp` anchor in every view's nav band). The webapp is vanilla
+HTML/CSS/JS with hash routing over six screens (overview art + five boxed ops
+screens); its source lives in the repo at `webapp/` and is mirrored into the
+app by `tools/sync-webapp.sh` (harness test 50 enforces sync). v2.9.0 is
+mock-data only; the real data layer (same-origin REST handler over the local
+log/state) lands in v2.9.x. The Simple-XML views keep working untouched.
+
 ## Views
 
 All views are classic SimpleXML dashboards reading

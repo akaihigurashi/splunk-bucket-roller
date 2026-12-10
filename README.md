@@ -9,6 +9,13 @@ Splunk index buckets to **indexer-cluster-compatible naming** by appending the
 instance GUID to bucket directories. Runs as the `splunk` user — **no sudo
 required in the standard case**.
 
+## Dual UI (v2.9.0)
+
+Besides the Simple-XML dashboards, the app ships a static webapp
+(`webapp/` in the repo, mirrored to `appserver/static/webapp/` by
+`tools/sync-webapp.sh`) — vanilla HTML/CSS/JS, hash-routed six screens, opened
+via the `open webapp` anchor in every view's nav band. See docs/app.md.
+
 ## What & why
 
 On an indexer cluster, every bucket directory carries the originating peer's

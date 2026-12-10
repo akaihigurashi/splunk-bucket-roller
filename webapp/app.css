@@ -1,0 +1,97 @@
+/* calaguard · bucket roller — app chrome over the swarm scene (app.css) */
+body{overflow-x:hidden;overflow-y:auto} /* boxed screens scroll like the shipped app */
+#nav{position:fixed;left:0;right:0;top:0;height:64px;z-index:20;display:flex;align-items:center;gap:26px;
+  padding:0 32px;background:rgba(16,8,15,.78);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border-bottom:1px solid rgba(194,179,191,.12)}
+#nav img{height:28px}
+#nav a{font-family:var(--mono);font-size:12px;color:var(--dim);text-decoration:none;letter-spacing:.05em;padding:6px 2px;position:relative}
+#nav a:hover{color:var(--muted)}
+#nav a.on{color:var(--ink)}
+#nav a.on::after{content:"";position:absolute;left:0;right:0;bottom:-2px;height:2px;border-radius:2px;
+  background:linear-gradient(90deg,var(--ember),transparent)}
+#nav .env{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--dim);letter-spacing:.08em}
+
+.wrap{position:relative;z-index:10;padding:92px 48px 44px;min-height:100%;display:flex;flex-direction:column;gap:24px}
+.cols{display:grid;gap:24px;align-items:start}
+.col{display:flex;flex-direction:column;gap:24px}
+
+.panel{background:linear-gradient(180deg,rgba(58,16,48,.78),rgba(20,8,18,.84));
+  border:1px solid rgba(194,179,191,.14);border-radius:20px;
+  box-shadow:0 24px 60px rgba(6,2,6,.5),inset 0 1px 0 rgba(255,255,255,.06);
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+  padding:24px 28px;animation:rise .7s cubic-bezier(.2,.8,.3,1) backwards}
+@keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+.panel.red{border-color:rgba(216,35,42,.35);
+  background:linear-gradient(180deg,rgba(216,35,42,.16),rgba(216,35,42,.04) 46%,transparent 70%),
+             linear-gradient(180deg,rgba(58,16,48,.78),rgba(21,8,19,.84))}
+.ph{display:flex;align-items:baseline;gap:12px;margin-bottom:16px}
+.ph h2{font-size:15px;font-weight:600;letter-spacing:-.01em}
+.ph .sub{font-family:var(--mono);font-size:10px;color:var(--dim);letter-spacing:.08em;text-transform:uppercase}
+.ph .right{margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted)}
+
+.btn{display:inline-flex;align-items:center;gap:8px;font-family:var(--sans);font-weight:600;font-size:14px;
+  border-radius:12px;padding:11px 20px;border:1px solid transparent;cursor:pointer;text-decoration:none}
+.btn.ember{background:linear-gradient(180deg,#e0602f,#c9202a);color:#fff;
+  box-shadow:0 10px 30px rgba(216,35,42,.35),inset 0 1px 0 rgba(255,255,255,.25)}
+.btn.ghost{background:rgba(250,248,247,.04);border-color:rgba(194,179,191,.22);color:var(--muted)}
+.btn[disabled]{opacity:.38;box-shadow:none;cursor:default;filter:saturate(.4)}
+.chip{display:inline-block;font-family:var(--mono);font-size:10px;letter-spacing:.08em;border-radius:999px;
+  padding:3px 10px;background:rgba(205,184,200,.12);color:var(--brand-text)}
+.chip.ok{background:rgba(250,248,247,.1);color:var(--ink)}
+.chip.warn{background:rgba(255,138,61,.14);color:var(--ember)}
+.chip.err{background:rgba(216,35,42,.14);color:#e0666b}
+.pill{font-family:var(--mono);font-size:11px;color:var(--dim);border:1px solid rgba(194,179,191,.18);
+  border-radius:999px;padding:5px 14px;background:transparent;cursor:pointer}
+.pill.on{color:var(--ink);border-color:rgba(205,184,200,.45);background:rgba(205,184,200,.08)}
+
+.mono{font-family:var(--mono)}
+.dim{color:var(--dim)} .mut{color:var(--muted)} .ink{color:var(--ink)}
+
+.kv{display:flex;justify-content:space-between;gap:16px;padding:8px 0;border-bottom:1px solid rgba(194,179,191,.07);
+  font-family:var(--mono);font-size:12px}
+.kv:last-child{border-bottom:none}
+.kv .k{color:var(--dim);letter-spacing:.05em}
+.kv .v{color:var(--ink);text-align:right}
+.kv .v.warnv{color:var(--ember)} .kv .v.errv{color:#e0666b}
+.hint{font-family:var(--mono);font-size:11px;color:var(--dim);line-height:19px;letter-spacing:.03em;margin-top:12px}
+.opts h4{font-size:10px;letter-spacing:.09em;text-transform:uppercase;color:var(--dim);margin:14px 0 5px;font-weight:600}
+.opts ul{list-style:none;font-family:var(--mono);font-size:12px;color:var(--muted);line-height:23px}
+.opts code{color:var(--brand-text)}
+pre.blk{font-family:var(--mono);font-size:12px;line-height:22px;color:var(--muted);
+  background:rgba(8,3,7,.65);border:1px solid rgba(194,179,191,.1);border-radius:10px;
+  padding:12px 16px;overflow:auto;margin:10px 0}
+.hero{padding:2px 4px}
+.hero h1{font-size:26px;font-weight:700;letter-spacing:-.02em}
+.hero p{font-size:13.5px;color:var(--muted);margin-top:8px;line-height:22px;max-width:88ch}
+.warnstrip{display:flex;gap:14px;align-items:flex-start;padding:16px 22px}
+.warnstrip .ic{font-family:var(--mono);color:var(--ember);font-size:14px;line-height:24px;flex:none}
+.warnstrip p{font-size:13px;line-height:23px;color:var(--muted);max-width:104ch}
+.warnstrip b{color:var(--ink)}
+.foot{font-family:var(--mono);font-size:10px;color:var(--dim);letter-spacing:.06em;padding:2px 4px 0}
+.foot a{color:var(--dim);text-decoration:none;border-bottom:1px solid rgba(194,179,191,.2)}
+#nav a.homelink{margin-left:-14px}
+
+table.runs{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:12px}
+table.runs th{font-size:10px;letter-spacing:.09em;color:var(--dim);text-transform:uppercase;text-align:left;
+  padding:8px 10px;border-bottom:1px solid rgba(194,179,191,.12);font-weight:400;position:sticky;top:0;
+  background:rgba(30,12,27,.92);backdrop-filter:blur(8px)}
+table.runs td{padding:9px 10px;color:var(--muted);border-bottom:1px solid rgba(194,179,191,.06);white-space:nowrap}
+table.runs td.id{color:var(--ink)}
+.scroll{overflow:auto;scrollbar-width:thin;scrollbar-color:rgba(194,179,191,.3) transparent}
+.scroll::-webkit-scrollbar{width:8px}
+.scroll::-webkit-scrollbar-thumb{background:rgba(194,179,191,.22);border-radius:4px}
+
+#console{font-family:var(--mono);font-size:12.5px;line-height:25px}
+#console .line{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0;animation:lin .5s ease forwards}
+#console .t{color:var(--dim)}
+#console .lv{display:inline-block;width:5ch}
+#console .lv.info{color:var(--brand-text)}
+#console .lv.ok{color:var(--ink)}
+#console .lv.warn{color:var(--ember)}
+#console .lv.err{color:#e0666b}
+#console .r{color:var(--muted)}
+@keyframes lin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+}

@@ -1,0 +1,110 @@
+/* calaguard · bucket roller — shared PS2-swarm void scene (scene.css) */
+@font-face { font-family:"Archivo"; src:url("fonts/archivo-latin-400-normal.woff2") format("woff2"); font-weight:400; }
+@font-face { font-family:"Archivo"; src:url("fonts/archivo-latin-600-normal.woff2") format("woff2"); font-weight:600; }
+@font-face { font-family:"Archivo"; src:url("fonts/archivo-latin-700-normal.woff2") format("woff2"); font-weight:700; }
+@font-face { font-family:"JetBrains Mono"; src:url("fonts/jetbrains-mono-latin-400-normal.woff2") format("woff2"); font-weight:400; }
+
+:root{
+  --bg:#0d060c; --ink:#faf8f7; --muted:#c2b3bf; --dim:#8d7a89;
+  --brand:#4d2a45; --aub:#3a1030; --brand-text:#cdb8c8; --accent:#d8232a; --ember:#ff8a3d;
+  --f-top1:#ffffff; --f-top2:#f0ebee; --f-front1:#e9e3e7; --f-front2:#c8bdc5;
+  --f-left:#a08d9b; --f-right:#82707f; --f-back:#4d2a45; --f-bot:#3a1030;
+  --sans:"Archivo","Helvetica Neue",Arial,sans-serif; --mono:"JetBrains Mono",ui-monospace,Menlo,monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font-family:var(--sans);overflow:hidden;-webkit-font-smoothing:antialiased}
+
+/* ---------- central nebula (wispy layered glows, no disc edge) ---------- */
+.neb{position:fixed;left:50%;top:46%;width:980px;height:720px;margin:-360px -490px;pointer-events:none;z-index:0}
+.neb span{position:absolute;border-radius:50%;filter:blur(85px);will-change:transform,opacity}
+.neb .n1{inset:4% 8%;background:radial-gradient(ellipse 62% 56% at 48% 50%,rgba(84,48,102,.34) 0%,rgba(58,16,48,.15) 46%,transparent 66%);animation:nb1 13s ease-in-out infinite}
+.neb .n2{inset:14% 24% 8% 16%;background:radial-gradient(ellipse 58% 52% at 44% 56%,rgba(77,42,69,.4) 0%,rgba(43,18,52,.16) 48%,transparent 64%);animation:nb2 16s ease-in-out infinite}
+.neb .n3{inset:26% 32% 22% 28%;background:radial-gradient(ellipse 60% 55% at 54% 46%,rgba(112,70,126,.26) 0%,transparent 58%);animation:nb3 9s ease-in-out infinite}
+.neb .n4{inset:8% 42% 30% 6%;background:radial-gradient(ellipse 55% 60% at 50% 50%,rgba(58,16,48,.32) 0%,transparent 60%);animation:nb2 18s ease-in-out -7s infinite reverse}
+.neb .n5{inset:32% 8% 14% 34%;background:radial-gradient(ellipse 58% 54% at 46% 52%,rgba(92,56,110,.22) 0%,transparent 58%);animation:nb3 12s ease-in-out -4s infinite}
+@keyframes nb1{0%,100%{opacity:.8;transform:scale(1) rotate(0deg)}50%{opacity:1;transform:scale(1.08) rotate(4deg)}}
+@keyframes nb2{0%,100%{opacity:.65;transform:scale(1.05) translateX(-16px)}50%{opacity:.95;transform:scale(.96) translateX(16px)}}
+@keyframes nb3{0%,100%{opacity:.5;transform:scale(.94)}50%{opacity:.85;transform:scale(1.1)}}
+
+/* ---------- 3D swarm ---------- */
+#stage{position:fixed;inset:0;z-index:1;perspective:1000px;perspective-origin:50% 46%;pointer-events:none}
+#swirl{position:absolute;inset:0;transform-style:preserve-3d;animation:swirl 170s ease-in-out infinite alternate}
+@keyframes swirl{from{transform:rotateZ(-2.2deg)}to{transform:rotateZ(2.2deg)}}
+#cam{position:absolute;inset:0;transform-style:preserve-3d;animation:push 46s linear infinite}
+@keyframes push{from{transform:translateZ(-2500px)}to{transform:translateZ(0px)}}
+
+.slot{position:absolute;left:50%;top:46%;transform-style:preserve-3d}
+.cube{position:relative;transform-style:preserve-3d;will-change:transform}
+.cube i{position:absolute;animation:eg 8s ease-in-out infinite;animation-delay:var(--ed,0s)}
+@keyframes eg{0%,100%{filter:brightness(1)}50%{filter:brightness(1.13)}}
+.cube .ft{width:var(--w);height:var(--d);left:0;top:calc((var(--h) - var(--d))/2);
+  background:linear-gradient(180deg,var(--f-top1),var(--f-top2));transform:rotateX(90deg) translateZ(calc(var(--h)/2))}
+.cube .fb{inset:0;background:var(--f-back);transform:rotateY(180deg) translateZ(calc(var(--d)/2))}
+.cube .ff{inset:0;background:linear-gradient(180deg,var(--f-front1),var(--f-front2));transform:translateZ(calc(var(--d)/2))}
+.cube .fl{width:var(--d);height:var(--h);left:calc((var(--w) - var(--d))/2);top:0;
+  background:var(--f-left);transform:rotateY(-90deg) translateZ(calc(var(--w)/2))}
+.cube .fr{width:var(--d);height:var(--h);left:calc((var(--w) - var(--d))/2);top:0;
+  background:linear-gradient(180deg,var(--f-left),var(--f-right));transform:rotateY(90deg) translateZ(calc(var(--w)/2))}
+.cube .fd{width:var(--w);height:var(--d);left:0;top:calc((var(--h) - var(--d))/2);
+  background:var(--f-bot);transform:rotateX(-90deg) translateZ(calc(var(--h)/2))}
+.cube.mig .ft{background:linear-gradient(180deg,#ffffff,#f4eff2)}
+.cube.mig .ff{background:linear-gradient(180deg,#ece6ea,#cfc4cc)}
+.cube.mig .fl{background:#a99aa6}
+.cube.mig .fr{background:linear-gradient(180deg,#a99aa6,#8d7a89)}
+/* migrating ember monolith: warm bridge from Swiss red toward amber */
+.cube.migw .ft{background:linear-gradient(180deg,#ffd9b8,#ff9d55)}
+.cube.migw .ff{background:linear-gradient(180deg,#ff8a3d,#d8232a)}
+.cube.migw .fb{background:#7a2430}
+.cube.migw .fl{background:linear-gradient(180deg,#c74a33,#8f2b2e)}
+.cube.migw .fr{background:linear-gradient(180deg,#e0603a,#a53230)}
+.cube.migw .fd{background:#5e1f26}
+.travelbloom{position:absolute;left:-95px;top:-120px;width:210px;height:250px;border-radius:50%;
+  background:radial-gradient(circle,rgba(255,138,61,.38),rgba(216,35,42,.1) 55%,transparent 72%);
+  filter:blur(26px);animation:emberpulse 3.6s ease-in-out infinite}
+@keyframes emberpulse{0%,100%{opacity:.9;transform:scale(1)}50%{opacity:.5;transform:scale(1.14)}}
+/* slow tumble */
+@keyframes rotA{from{transform:rotateX(-16deg) rotateY(0deg)}to{transform:rotateX(-16deg) rotateY(360deg)}}
+@keyframes rotB{from{transform:rotateX(12deg) rotateY(360deg)}to{transform:rotateX(12deg) rotateY(0deg)}}
+
+/* ---------- comet trails ---------- */
+#trails{position:fixed;inset:0;z-index:2;width:100%;height:100%;pointer-events:none}
+#trails .trail{fill:none;stroke-linecap:round}
+#trails circle.head{filter:drop-shadow(0 0 5px rgba(205,184,200,.8))}
+#eglow{animation:eglowpulse 3.6s ease-in-out infinite}
+@keyframes eglowpulse{0%,100%{opacity:1}50%{opacity:.55}}
+
+/* ---------- UI layer (recedes) ---------- */
+header{position:fixed;left:56px;top:44px;z-index:6;display:flex;align-items:center;gap:20px}
+header img{height:32px}
+header .lbl{font-family:var(--mono);font-size:12px;color:var(--dim);letter-spacing:.08em}
+
+.st{position:fixed;z-index:5;pointer-events:none}
+.st .num{font-weight:700;letter-spacing:-.03em;line-height:.85;font-variant-numeric:tabular-nums}
+.st .cap{font-family:var(--mono);font-size:11px;color:var(--dim);letter-spacing:.09em;text-transform:uppercase;margin-top:8px}
+.s1{left:56px;top:150px}.s1 .num{font-size:84px}
+.s2{right:64px;top:120px;text-align:right}.s2 .num{font-size:52px}
+.s3{right:80px;top:44%;text-align:right;display:flex;align-items:center;gap:16px}
+.s3 svg{width:50px;height:50px;flex:none}
+.s3 .num{font-size:38px}
+.s4{left:56px;top:47%}.s4 .num{font-size:30px;color:var(--muted)}
+.ring-track{stroke:rgba(194,179,191,.18)}
+.ring-val{stroke:var(--brand-text);stroke-linecap:round;stroke-dasharray:132;stroke-dashoffset:132;
+  animation:sweep 1.8s cubic-bezier(.25,.8,.3,1) .5s forwards,breathe 4.5s ease-in-out 2.4s infinite;
+  filter:drop-shadow(0 0 5px rgba(205,184,200,.5))}
+@keyframes sweep{to{stroke-dashoffset:122.5}}
+@keyframes breathe{0%,100%{opacity:1}50%{opacity:.7}}
+
+.dlab{position:fixed;z-index:5;font-family:var(--mono);font-size:10px;color:var(--dim);letter-spacing:.08em;pointer-events:none}
+
+#audit{position:fixed;left:56px;bottom:26px;z-index:6;width:74ch}
+#audit .line{font-family:var(--mono);font-size:12px;line-height:22px;color:var(--muted);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;opacity:0;animation:lin .6s ease forwards}
+#audit .line .t{color:var(--dim)} #audit .line .r{color:var(--brand-text)}
+@keyframes lin{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}
+
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+  #audit .line{opacity:1}
+  .ring-val{stroke-dashoffset:122.5}
+}
