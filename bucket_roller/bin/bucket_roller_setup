@@ -17,12 +17,18 @@
 #                    the CLI/worker auto-discover its token for remote
 #                    forwarding. NOT required for the default on-instance
 #                    ingestion (`splunk add oneshot`).
+#   detect          resolve + validate the Splunk base dir (v2.6.0)
+#   cluster_check   v2.7.1: indexer-cluster membership verdict for the views
+#                    (row: cluster_check,<clustered|standalone|unknown>,<detail>)
+#                    - feeds the Start Migration guard banner. Same shared lib
+#                    as the CLI/queue path (bin/br-cluster-guard.sh).
 #
 # SPL usage:
 #   | brsetup                      (status)
 #   | brsetup -action create_indexes
 #   | brsetup -action create_hec
 #   | brsetup -action status
+#   | brsetup -action cluster_check
 #
 # The Setup view's buttons call the same actions (browser-session REST or
 # this command via search); the SPL snippet on the view is the no-JS path.
@@ -82,9 +88,21 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$action" in
-    status|create_indexes|create_hec|detect) ;;
-    *) row error bad_action "unknown action '$action' (want: status, create_indexes, create_hec, detect)"; exit 2 ;;
+    status|create_indexes|create_hec|detect|cluster_check) ;;
+    *) row error bad_action "unknown action '$action' (want: status, create_indexes, create_hec, detect, cluster_check)"; exit 2 ;;
 esac
+
+# --- cluster_check: indexer-cluster membership verdict for the views -------
+# v2.7.1: the Start Migration banner shows the live verdict. CSV-safe detail
+# (NO commas - br_cluster_detail uses semicolons by contract). Lazily sourced
+# so every other action pays nothing.
+if [[ "$action" == "cluster_check" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/br-cluster-guard.sh"
+    _cmode="$(br_detect_cluster_mode)"
+    row cluster_check "$_cmode" "$(br_cluster_detail "$_cmode")"
+    exit 0
+fi
 
 # --- detect: resolved Splunk base dir + detection source (v2.6.0 fast-ship) --
 if [[ "$action" == "detect" ]]; then

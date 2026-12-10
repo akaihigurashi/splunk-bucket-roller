@@ -30,6 +30,17 @@ trap 'rm -rf "$TMPDIR_TEST"' EXIT
 # worker explicitly; test 32 covers the spawn itself with a stubbed worker).
 export BUCKET_ROLLER_NO_SPAWN=1
 
+# v2.7.1: DEFAULT cluster-membership stub, harness-wide. The new cluster
+# guard (CLI real-run refusal + enqueue real-job refusal) probes REST for
+# indexer-cluster membership; on a dev box WITHOUT Splunk that probe is
+# inconclusive ("unknown") and every REAL-path test would be refused. The
+# stub says "clustered" so existing tests keep their meaning. Tests that
+# exercise the guard itself (48/49) override the file locally.
+BUCKET_ROLLER_CLUSTER_PROBE_FILE="$TMPDIR_TEST/cluster-stub.json"
+printf '{"cluster_name":"harness-stub","master_guid":"00000000-0000-0000-0000-000000000001"}' \
+    > "$BUCKET_ROLLER_CLUSTER_PROBE_FILE"
+export BUCKET_ROLLER_CLUSTER_PROBE_FILE
+
 # v2.6.0 fast-ship: VALID fake Splunk base dir harness-wide - the worker
 # omits --splunk-home for empty job options (CLI auto-detects on-instance),
 # so tests exercising that path need a valid env-tier candidate on any box.
@@ -270,6 +281,7 @@ test_shellcheck() {
     command -v shellcheck >/dev/null 2>&1 || { printf '  shellcheck not installed\n' >&2; return 1; }
     local scripts=(
         "$CLI"
+        "$APP_DIR/bin/br-cluster-guard.sh"
         "$APP_DIR/bin/bucket-roller-enqueue"
         "$APP_DIR/bin/bucket-roller-worker"
         "$APP_DIR/bin/bucket_roller_queue"
@@ -630,7 +642,7 @@ test_conf_wellformed() {
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
     assert_eq "$confs" "app.conf commands.conf savedsearches.conf searchbnf.conf " "shipped conf files" || return 1
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib)" || return 1
     python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
               "$APP_DIR/default/savedsearches.conf" <<'PYEOF'
 import sys
@@ -1581,7 +1593,7 @@ SPLUNK_EOF
 test_selfcontained_structure() {
     local bins f hits paktok
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.6.3: five bash executables + two Python CSC launchers, nothing else)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib, nothing else)" || return 1
     for f in bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue brqueue.py brsetup.py; do
         [[ -x "$APP_DIR/bin/$f" ]] || { printf '  not executable: %s\n' "$f" >&2; return 1; }
     done
@@ -1618,6 +1630,9 @@ test_enqueue_auto_spawn() {
     rm -rf "$sandbox" "$state" "$state2"; mkdir -p "$sandbox/bin" "$state"
 
     cp "$APP_DIR/bin/bucket-roller-enqueue" "$sandbox/bin/bucket-roller-enqueue"
+    # v2.7.1: the sandboxed enqueue sources the shared cluster-guard lib from
+    # its OWN bin/ - copy it along.
+    cp "$APP_DIR/bin/br-cluster-guard.sh" "$sandbox/bin/br-cluster-guard.sh"
     cat > "$sandbox/bin/bucket-roller-worker" <<'STUB_EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${SPAWN_MARKER:?spawn marker not set}"
@@ -2479,6 +2494,20 @@ s = re.sub(r"//[^\n]*", "", s)
 sys.stdout.write(s)' "$APP_DIR/appserver/static/js/setup.js" \
         | grep -qiE "$hector" \
         && { printf '  setup.js still ships HEC wiring\n' >&2; return 1; }
+    # v2.7.1: cluster-guard surface - BIG banner + live brsetup cluster_check
+    # verdict table in Start Migration; skipped-indexes audit panel in Run
+    # History (run_end message token, honest pre-v2.7.1 fallback marker).
+    local rh="$APP_DIR/default/data/ui/views/run_history.xml"
+    grep -qF 'br-cluster-banner' "$sm" \
+        || { printf '  start_migration lost the cluster-guard banner\n' >&2; return 1; }
+    grep -qF '| brsetup -action cluster_check' "$sm" \
+        || { printf '  start_migration lost the live cluster_check verdict table\n' >&2; return 1; }
+    grep -qF -e '--i-know-standalone' "$sm" \
+        || { printf '  start_migration banner does not name the escape hatch\n' >&2; return 1; }
+    grep -qF 'skipped_indexes' "$rh" \
+        || { printf '  run_history lost the skipped-indexes panel\n' >&2; return 1; }
+    grep -qF 'not recorded - pre-v2.7.1' "$rh" \
+        || { printf '  run_history skipped panel lacks the honest fallback marker\n' >&2; return 1; }
     return 0
 }
 
@@ -2545,6 +2574,104 @@ test_version_consistency() {
 }
 
 run_test "47. version consistency (app.conf == SCRIPT_VERSION == nav pills == CHANGELOG)" test_version_consistency
+
+# ----------------------------------------------------------------------------
+# Test 48: shared cluster-membership detection lib (v2.7.1) - the four stub
+# modes (license-gate standalone, REST identity clustered, config-file
+# clustered, unknown fail-safe) + CSV-safe detail lines + actionable refusal
+# text. Pure function level: BUCKET_ROLLER_CLUSTER_PROBE_FILE short-circuits
+# the REST probe, so no Splunk and no network are needed.
+# ----------------------------------------------------------------------------
+test_cluster_guard_lib() {
+    local lib="$APP_DIR/bin/br-cluster-guard.sh" stubs="$TMPDIR_TEST/cluster-lib" mode detail
+    rm -rf "$stubs"; mkdir -p "$stubs/home/etc/system/local"
+
+    # 1. standalone: the clustering license-gate ERROR is the definitive
+    #    negative (clustering cannot run without a clustering license).
+    printf '{"messages":[{"type":"ERROR","text":"Requires one of the following license features: MultisiteClustering, UnisiteClustering."}]}' \
+        > "$stubs/standalone.json"
+    mode="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$stubs/standalone.json" bash -c "source '$lib'; br_detect_cluster_mode")"
+    assert_eq "$mode" "standalone" "license-gate probe => standalone" || return 1
+
+    # 2. clustered: cluster identity in the REST response.
+    printf '{"cluster_name":"lab","master_guid":"abc-def"}' > "$stubs/clustered.json"
+    mode="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$stubs/clustered.json" bash -c "source '$lib'; br_detect_cluster_mode")"
+    assert_eq "$mode" "clustered" "cluster_name probe => clustered" || return 1
+
+    # 3. unknown: no signal either way (fail-safe).
+    printf '{}' > "$stubs/unknown.json"
+    mode="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$stubs/unknown.json" bash -c "source '$lib'; br_detect_cluster_mode")"
+    assert_eq "$mode" "unknown" "empty probe => unknown" || return 1
+
+    # 4. config-file positive: [clustering] with an operative key when REST
+    #    is inconclusive.
+    printf '[clustering]\nmode = manager\n' > "$stubs/home/etc/system/local/server.conf"
+    mode="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$stubs/unknown.json" BUCKET_ROLLER_SPLUNK_HOME="$stubs/home" bash -c "source '$lib'; br_detect_cluster_mode")"
+    assert_eq "$mode" "clustered" "server.conf [clustering] mode= => clustered" || return 1
+
+    # 5. detail lines are CSV-safe (NO commas - brsetup emits CSV) + non-empty.
+    for mode in clustered standalone unknown; do
+        detail="$(bash -c "source '$lib'; br_cluster_detail '$mode'")"
+        [[ "$detail" != *,* ]] || { printf '  detail for %s contains a comma (CSV-unsafe)\n' "$mode" >&2; return 1; }
+        [[ -n "$detail" ]] || { printf '  detail for %s is empty\n' "$mode" >&2; return 1; }
+    done
+
+    # 6. refusal text is actionable: names the escape hatch + unaffected paths.
+    detail="$(bash -c "source '$lib'; br_cluster_refusal standalone")"
+    [[ "$detail" == *"--i-know-standalone"* ]] || { printf '  refusal lacks the escape hatch\n' >&2; return 1; }
+    [[ "$detail" == *"test mode"* && "$detail" == *"dry-run"* ]] \
+        || { printf '  refusal does not name the unaffected paths\n' >&2; return 1; }
+    return 0
+}
+
+run_test "48. cluster-guard lib: detection stubs + CSV-safe detail + refusal text" test_cluster_guard_lib
+
+# ----------------------------------------------------------------------------
+# Test 49: enqueue cluster guard (v2.7.1) - REAL jobs REFUSED on
+# non-clustered instances with NO override in the queue path (the UI stays
+# clean); dry-run + test mode unaffected; clustered passes. Stub-driven: no
+# Splunk needed. The harness-wide default stub (clustered) is overridden
+# per-call here.
+# ----------------------------------------------------------------------------
+test_enqueue_cluster_guard() {
+    local state="$TMPDIR_TEST/enq-cluster" stubs="$TMPDIR_TEST/cluster-enq" err out rc n
+    rm -rf "$state" "$stubs"; mkdir -p "$state/queue" "$stubs"
+    printf '{"messages":[{"type":"ERROR","text":"Requires one of the following license features: MultisiteClustering."}]}' \
+        > "$stubs/standalone.json"
+    printf '{"cluster_name":"lab"}' > "$stubs/clustered.json"
+
+    # 1. REAL job on standalone => refused: non-zero, actionable message,
+    #    and NOTHING written to the queue.
+    rc=0
+    err="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$stubs/standalone.json" \
+        "$APP_DIR/bin/bucket-roller-enqueue" --index main --state-dir "$state" 2>&1 >/dev/null)" || rc=$?
+    [[ $rc -ne 0 ]] || { printf '  standalone REAL enqueue was NOT refused\n' >&2; return 1; }
+    [[ "$err" == *"cluster guard"* && "$err" == *"--i-know-standalone"* ]] \
+        || { printf '  refusal message lacks guard/escape-hatch text\n' >&2; return 1; }
+    n="$(find "$state/queue" -name '*.json' | wc -l)"
+    assert_eq "$n" "0" "no job file queued for a refused REAL job" || return 1
+
+    # 2. dry-run on standalone => allowed (a preview changes nothing).
+    rc=0
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$stubs/standalone.json" \
+        "$APP_DIR/bin/bucket-roller-enqueue" --index main --dry-run --state-dir "$state" 2>/dev/null)" || rc=$?
+    [[ $rc -eq 0 && -n "$out" ]] || { printf '  standalone dry-run enqueue failed (rc=%d)\n' "$rc" >&2; return 1; }
+
+    # 3. test mode on standalone => allowed (rehearsal never renames live data).
+    rc=0
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$stubs/standalone.json" \
+        "$APP_DIR/bin/bucket-roller-enqueue" --index main --test-mode --state-dir "$state" 2>/dev/null)" || rc=$?
+    [[ $rc -eq 0 && -n "$out" ]] || { printf '  standalone test-mode enqueue failed (rc=%d)\n' "$rc" >&2; return 1; }
+
+    # 4. REAL job on clustered => allowed.
+    rc=0
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$stubs/clustered.json" \
+        "$APP_DIR/bin/bucket-roller-enqueue" --index main --state-dir "$state" 2>/dev/null)" || rc=$?
+    [[ $rc -eq 0 && -n "$out" ]] || { printf '  clustered REAL enqueue failed (rc=%d)\n' "$rc" >&2; return 1; }
+    return 0
+}
+
+run_test "49. enqueue cluster guard: REAL refused on standalone (no override); dry-run/test-mode/clustered pass" test_enqueue_cluster_guard
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

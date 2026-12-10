@@ -52,7 +52,7 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v2.7.0</span>
+            <span class="br-nav-version">v2.7.1</span>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
@@ -69,6 +69,42 @@
           <div class="br-hero-accent"></div>
         </div>
       </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <html>
+        <!-- v2.7.1 cluster guard banner: BIG, brand-red, always visible. Feeds
+             the dark overhaul (2.7.2) - refusal messaging must stay loud. -->
+        <div class="br-cluster-banner" role="alert">
+          <div class="br-cluster-banner-icon" aria-hidden="true">(!)</div>
+          <div class="br-cluster-banner-body">
+            <strong>Cluster guard:</strong> REAL migrations are REFUSED on instances
+            that are not part of an indexer cluster. The GUID suffix exists to give
+            cluster peers a replication target - without peers there is nothing to
+            replicate to. Dry runs and test mode are unaffected. Documented
+            CLI-only escape hatch: <code class="br-mono">--i-know-standalone</code>
+            (the queue path has no override - see the live verdict below).
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>This instance: cluster membership (live verdict)</title>
+      <table>
+        <search>
+          <query>| brsetup -action cluster_check</query>
+          <earliest>0</earliest>
+          <latest></latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+        <format type="color" field="result">
+          <colorPalette type="map">{"clustered":#1D7348,"standalone":#D8232A,"unknown":#D8232A}</colorPalette>
+        </format>
+      </table>
     </panel>
   </row>
   <row>
@@ -111,7 +147,10 @@
         9.2.1 renders per-row links inert; the queue action is the single link
         in step 2). System indexes (<code class="br-mono">^_*</code>) are never
         listed. dbinspect reports loaded buckets; the CLI's filesystem scan
-        (db/ + colddb/) is authoritative for what a run would do.</p>
+        (db/ + colddb/) is authoritative for what a run would do. Selected
+        indexes with zero legacy buckets are reported in the run_end audit as
+        <code class="br-mono">skipped_indexes=&lt;index&gt;:nothing_to_migrate</code>
+        (visible on <a href="/app/bucket_roller/run_history">run history</a>).</p>
       </html>
     </panel>
   </row>

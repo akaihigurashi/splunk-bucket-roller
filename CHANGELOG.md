@@ -1,5 +1,43 @@
 # Changelog
 
+## v2.7.1
+
+Cluster guard + skipped-indexes audit (steer 2026-12-10; the lab instance is
+standalone, so the guard is exercised for real there):
+
+- **Shared detection lib `bin/br-cluster-guard.sh`** (sourced by CLI, enqueue
+  and `brsetup -action cluster_check` - one implementation, no disagreement
+  possible): REST `/services/cluster/master/info` probe (clustering
+  license-gate ERROR = definitive standalone; `cluster_name`/`master_guid` =
+  clustered) + `server.conf [clustering]` operative-key positive; anything
+  else = `unknown`, which FAILS SAFE. Stub hook
+  `BUCKET_ROLLER_CLUSTER_PROBE_FILE` for harness tests 48/49.
+- **CLI:** REAL runs are refused on non-clustered/unknown instances BEFORE
+  any side effect (exit 1, actionable message); dry runs continue with a
+  WARN; test mode is unaffected (it exits before the guard). Documented
+  CLI-only escape hatch `--i-know-standalone` (flag-only - no env var, no UI
+  path; logged loudly). Usage + docs/app.md document the policy.
+- **Queue path:** enqueue refuses REAL jobs on non-clustered instances with
+  NO override (the UI stays clean); dry-run/test-mode jobs queue normally.
+- **brsetup:** new `cluster_check` action - CSV row
+  `cluster_check,<mode>,<detail>` (detail semicolon-safe, no commas) feeding
+  the Start Migration verdict table.
+- **Views:** Start Migration gains the BIG brand-red cluster-guard banner +
+  live verdict table (`<format type="color">`: clustered green,
+  standalone/unknown red); Run History gains a **skipped-indexes panel**
+  (run_end `skipped_indexes=` token; honest "(not recorded - pre-v2.7.1)"
+  fallback). The run_end audit message now carries
+  `skipped_indexes=<idx:nothing_to_migrate,...|none>` (additive token after
+  `skipped=`; overview.xml rex + run_history outcome extraction unaffected -
+  verified against both SPL strings); test-mode run_end carries
+  `skipped_indexes=none`.
+- Harness: default clustered probe stub exported harness-wide (existing
+  REAL-path tests keep their meaning on dev boxes without Splunk); lib added
+  to the test-7 shellcheck list + test-16/31 bin whitelists; test 44 gains
+  banner/cluster_check/skipped-panel assertions; NEW test 48 (lib detection
+  stubs + CSV-safe detail + refusal text) and test 49 (enqueue refusal /
+  dry-run / test-mode / clustered pass).
+
 ## v2.7.0
 
 Start Migration interaction rework + HEC out of the UI (steers 2026-12-10;

@@ -56,6 +56,12 @@ else
     APP_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || APP_ROOT="$(dirname "$SCRIPT_PATH")/.."
 fi
 
+# v2.7.1: shared cluster-membership detection (SOURCED, never executed).
+# Same lib as the CLI + brsetup cluster_check, so queue and dashboards never
+# disagree on cluster membership.
+# shellcheck disable=SC1091
+source "$(dirname "$SCRIPT_PATH")/br-cluster-guard.sh"
+
 STATE_DIR_DEFAULT="$APP_ROOT/state"
 STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$STATE_DIR_DEFAULT}"
 
@@ -262,6 +268,22 @@ main() {
     for idx in "${JOB_INDEXES[@]}"; do
         validate_index "$idx" || exit 2
     done
+
+    # v2.7.1 cluster guard: queued REAL jobs are refused on non-clustered (or
+    # unknown) instances BEFORE any state-dir side effect. NO override exists
+    # in the queue path - the UI must stay clean; a standalone REAL run can
+    # only go through the documented CLI escape hatch (--i-know-standalone).
+    # Dry runs and test mode are unaffected (they never rename live data).
+    if [[ $JOB_DRY_RUN -eq 0 && $JOB_TEST_MODE -eq 0 ]]; then
+        local cluster_mode
+        cluster_mode="$(br_detect_cluster_mode)"
+        if [[ "$cluster_mode" != "clustered" ]]; then
+            echo "ERROR: cluster guard - refusing to queue a REAL migration job: $(br_cluster_detail "$cluster_mode")" >&2
+            echo "The queue path has no override. For a documented standalone exception use the CLI directly:" >&2
+            echo "  bucket-roller --i-know-standalone ..." >&2
+            exit 1
+        fi
+    fi
 
     # Create state dirs (best effort); fail clearly if queue/ is not writable.
     local d

@@ -81,6 +81,28 @@ worker state files) ends up `splunk:splunk`-owned — best effort, never fatal.
    is covered by the worker's `ensure_splunk_up` net — all flagged
    LIVE-VALIDATION on your instance (see below).
 
+## Cluster guard (v2.7.1)
+
+A GUID-suffix migration exists to give **indexer-cluster peers** a replication
+target — on a non-clustered instance there is nothing to replicate to. The
+guard therefore refuses **REAL** runs (dry run off) unless the instance is
+detected as clustered:
+
+- Detection (shared lib `bin/br-cluster-guard.sh`, sourced by CLI + queue +
+  `brsetup -action cluster_check`): REST `/services/cluster/master/info` —
+  the clustering license-gate ERROR is a definitive standalone signal; a
+  cluster identity (`cluster_name`/`master_guid`) is the positive signal;
+  `server.conf [clustering]` with an operative key counts too. Anything else
+  = `unknown`, which **fails safe** (refused like standalone).
+- **Unaffected:** test mode (rehearsal) and `--dry-run` previews (the CLI
+  WARNs), plus the whole queue path for dry-run/test-mode jobs.
+- **The queue path refuses REAL jobs with NO override** — the UI stays clean.
+- **Documented CLI-only escape hatch:** `--i-know-standalone` (no env var, no
+  UI path; logged loudly on every use).
+- The Start Migration view carries the policy as a big brand-red banner plus
+  a live verdict table (`| brsetup -action cluster_check`:
+  clustered = green, standalone/unknown = red).
+
 ## Index + optional HEC setup (UI-only, zero file edits)
 
 The app ships **no index definitions** — create them from the app itself
@@ -162,6 +184,9 @@ working.
   column chart.
 - **Runs grouped by run_id** — per-run table: first/last event time,
   index-selection count, outcome. This is the run_id correlation view.
+- **Skipped indexes per run (v2.7.1)** — the `skipped_indexes=` token from
+  every `run_end` audit event (reason vocabulary: `nothing_to_migrate`);
+  pre-v2.7.1 events show an honest "(not recorded)" marker.
 
 ### Migration Progress (`migration_progress.xml`)
 
@@ -249,6 +274,10 @@ fallback/legacy interface; the app starts migrations.
   opening the Search app preloaded with `| brqueue -index -dry_run true`;
   the operator types/pastes one index name after `-index`, reviews, presses
   Run. The view links to Run History / Migration Progress.
+- **Cluster guard surface (v2.7.1):** big brand-red policy banner + live
+  `| brsetup -action cluster_check` verdict table (green clustered / red
+  standalone-unknown) + a note that zero-legacy indexes are reported as
+  `skipped_indexes=<index>:nothing_to_migrate` in the run_end audit.
 - Branding: Calaguard logo header, ridge-contour hero band (decoration only,
   never behind running text), snow ground / granite ink / aubergine headers,
   Archivo UI + JetBrains Mono for SPL blocks, hairline cards.

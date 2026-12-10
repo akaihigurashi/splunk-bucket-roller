@@ -521,6 +521,37 @@ body.dashboard-dashboardpage,
 .br-opts li { margin: 4px 0; font-size: 13.5px; line-height: 1.45; }
 .br-opts .br-icon { font-weight: 700; font-family: var(--font-mono); color: var(--warning); }
 
+/* ---- v2.7.1 cluster guard banner (BIG brand-red refusal messaging; feeds
+   the 2.7.2 dark overhaul - keep the surface token-based) ------------------ */
+.br-cluster-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  background: var(--accent);
+  color: var(--snow);
+  border-radius: var(--radius-sm);
+  padding: var(--space-4) var(--space-6);
+  margin-bottom: var(--space-4);
+  font-size: 15px;
+  line-height: 1.5;
+}
+.br-cluster-banner strong { font-family: var(--font-display); font-weight: 700; }
+.br-cluster-banner-icon {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 18px;
+  line-height: 1.35;
+  flex: 0 0 auto;
+}
+.br-cluster-banner .br-mono {
+  color: var(--snow);
+  /* the base .br-mono chip carries a light surface - on the red banner that
+     would be snow-on-light (invisible); darken the chip instead */
+  background: rgba(0, 0, 0, 0.28);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+
 /* ---- reduced motion: silence every animation/transition ----------------- */
 @media (prefers-reduced-motion: reduce) {
   .br-header::before, .br-hero::before, .br-hero-accent, .br-nav::before,

@@ -18,7 +18,7 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="2.7.0"
+SCRIPT_VERSION="2.7.1"
 
 # APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT. Everything the tool
 # writes lives under the app folder - layout:
@@ -38,6 +38,12 @@ if [[ -n "$APP_ROOT" ]]; then
 else
     APP_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || APP_ROOT="$(dirname "$SCRIPT_PATH")/.."
 fi
+
+# v2.7.1: shared cluster-membership detection (SOURCED, never executed
+# directly). Same lib feeds enqueue + the brsetup cluster_check action, so
+# the CLI, the queue path and the views can never disagree on the answer.
+# shellcheck disable=SC1091
+source "$(dirname "$SCRIPT_PATH")/br-cluster-guard.sh"
 
 # UUID shape used by Splunk for clustered bucket names.
 # Confirmed naming convention (hot_v1_<localid> for hot, db_/rb_<times>_<localid>[_<guid>]
@@ -135,6 +141,9 @@ SPOOL_CAP_WARNED=0
 RENAMED_TOTAL=0       # buckets actually renamed this run (run_end audit totals)
 SKIPPED_TOTAL=0       # legacy buckets NOT renamed (run_end audit totals)
 HEC_EVENT_EXTRA=""    # pending extra event keys - JSON fragment, see hec_extra()
+# v2.7.1 cluster guard: 1 only via the documented CLI-only escape hatch
+# --i-know-standalone (no env var: the hatch stays an explicit, logged choice).
+I_KNOW_STANDALONE=0
 # Safety tracking: if a run stops Splunk it MUST end with Splunk started,
 # even on the failure paths (see on_exit).
 SPLUNK_STOPPED=0
@@ -1376,6 +1385,9 @@ resolve_options() {
     elif truthy "${CFG_YES:-}"; then ASSUME_YES=1
     fi
 
+    # v2.7.1: the escape hatch is flag-only (no env/config path on purpose).
+    if [[ -n "${FLAG_I_KNOW_STANDALONE:-}" ]]; then I_KNOW_STANDALONE=1; fi
+
     if [[ -n "${FLAG_MULTI:-}" ]]; then MULTI_MODE=1
     elif truthy "${BUCKET_ROLLER_MULTI:-}"; then MULTI_MODE=1
     elif truthy "${CFG_MULTI:-}"; then MULTI_MODE=1
@@ -1503,6 +1515,12 @@ Options:
                            Restart=always, or stray root-owned bucket files).
                            Uses systemctl stop/start on the service unit and
                            enables the chown safety net. Requires sudo.
+      --i-know-standalone  v2.7.1 cluster-guard escape hatch (CLI ONLY, no UI
+                           path, no env var): proceed with a REAL migration
+                           on a NON-clustered (or undeterminable) instance,
+                           against the guard policy that reserves REAL runs
+                           for indexer clusters. Logged loudly on every use.
+                           Dry runs and test mode are unaffected either way.
       --splunk-service UNIT  systemd unit for --as-root (default: Splunk).
       --test-mode          SEED synthetic legacy buckets into an explicitly
                             selected, EXISTING index (ingest via on-instance
@@ -1546,6 +1564,13 @@ Safety: a run STOPS SPLUNK on the instance during renames and ALWAYS restarts
 it afterwards - even if the run fails. Take a backup/snapshot first and run
 one instance at a time. Use --dry-run first.
 
+Cluster guard (v2.7.1): a REAL migration is REFUSED on instances that are
+not part of an indexer cluster (detection: REST cluster probe + server.conf;
+"unknown" fails safe). Rationale: the GUID-suffix exists to give cluster
+peers a replication target - without peers there is nothing to replicate to.
+Test mode and dry runs are unaffected; the queue path refuses REAL jobs with
+no override; the documented CLI-only escape hatch is --i-know-standalone.
+
 © 2026 Calaguard · Apache-2.0.
 EOF
 }
@@ -1558,6 +1583,7 @@ parse_args() {
     FLAG_REQUESTED_VIA="" FLAG_JOB_ID="" FLAG_HEC_SPOOL_DIR=""
     FLAG_HEC_SPOOL_DIR_GIVEN=""
     FLAG_TEST_MODE="" FLAG_TEST_BUCKETS="" FLAG_TEST_EVENTS=""
+    FLAG_I_KNOW_STANDALONE=""
     CONFIG_FILE_GIVEN=""
     declare -ga FLAG_INDEX_LIST=() FLAG_EXCLUDE_LIST=()
 
@@ -1594,6 +1620,7 @@ parse_args() {
             --hec-spool-dir)   [[ $# -ge 2 ]] || { echo "ERROR: --hec-spool-dir requires a value" >&2; exit 2; }; FLAG_HEC_SPOOL_DIR="$2"; FLAG_HEC_SPOOL_DIR_GIVEN=1; shift ;;
             --hec-spool-dir=*) FLAG_HEC_SPOOL_DIR="${1#*=}"; FLAG_HEC_SPOOL_DIR_GIVEN=1 ;;
             --as-root)         FLAG_AS_ROOT=1 ;;
+            --i-know-standalone) FLAG_I_KNOW_STANDALONE=1 ;;
             --test-mode)      FLAG_TEST_MODE=1 ;;
             --test-buckets)   [[ $# -ge 2 ]] || { echo "ERROR: --test-buckets requires a value" >&2; exit 2; }; FLAG_TEST_BUCKETS="$2"; shift ;;
             --test-buckets=*) FLAG_TEST_BUCKETS="${1#*=}" ;;
@@ -2002,7 +2029,7 @@ run_test_mode() {
         [[ "$seed_n" =~ ^[0-9]+$ ]] || seed_n=0
         seed_total=$((seed_total + seed_n))
     done
-    log INFO run_end "test-mode rehearsal complete; total_legacy_buckets=${seed_total}; outcome=success; renamed=0; skipped=0; note=synthetic legacy buckets created (the real migration will rename them)"
+    log INFO run_end "test-mode rehearsal complete; total_legacy_buckets=${seed_total}; outcome=success; renamed=0; skipped=0; skipped_indexes=none; note=synthetic legacy buckets created (the real migration will rename them)"
     RUN_END_LOGGED=1   # the summary above is the run_end for this mode
     HEC_EVENT_EXTRA=""
 }
@@ -2123,10 +2150,39 @@ main() {
     done
 
     # v2.4.0 test mode: seeding-only branch - it never reaches the migration
-    # phases below (no stop/start, no renames, no index creation).
+    # phases below (no stop/start, no renames, no index creation). The cluster
+    # guard below therefore NEVER sees test mode (by design: rehearsal is
+    # unaffected on standalone instances).
     if [[ $TEST_MODE -eq 1 ]]; then
         run_test_mode
         exit 0
+    fi
+
+    # v2.7.1 cluster guard: a GUID-suffix migration exists to give indexer
+    # CLUSTER peers a replication target; on a non-clustered (or unknown)
+    # instance there is nothing to replicate to, so REAL runs are REFUSED
+    # here - before ANY side effect (no rolling, no promotion, no stop).
+    # Dry-run previews stay allowed (with a WARN); test mode exited above;
+    # the documented CLI-only escape hatch is --i-know-standalone (logged
+    # loudly). The queue path (bucket-roller-enqueue) refuses REAL jobs with
+    # NO override at all - the UI stays clean.
+    local cluster_mode cluster_detail
+    cluster_mode="$(br_detect_cluster_mode)"
+    cluster_detail="$(br_cluster_detail "$cluster_mode")"
+    log INFO cluster_check "cluster membership: ${cluster_mode} - ${cluster_detail}"
+    if [[ "$cluster_mode" != "clustered" ]]; then
+        if [[ $DRY_RUN -eq 1 ]]; then
+            log WARN cluster_guard "[dry-run] ${cluster_detail}"
+        elif [[ $I_KNOW_STANDALONE -eq 1 ]]; then
+            log WARN cluster_guard "ESCAPE HATCH --i-know-standalone: REAL run proceeding on a NON-clustered instance against the guard policy - ${cluster_detail}"
+            echo -e "${YELLOW}WARNING: --i-know-standalone - proceeding WITHOUT indexer-cluster membership;${NC}" >&2
+            echo -e "${YELLOW}the guard policy reserves REAL migrations for clustered instances.${NC}" >&2
+        else
+            br_cluster_refusal "$cluster_mode" >&2
+            log ERROR cluster_guard "REAL run refused: ${cluster_detail}"
+            EXIT_STATUS=1
+            exit 1
+        fi
     fi
 
     # Capability check (rename perms, Splunkd ownership, root-path validity).
@@ -2218,11 +2274,27 @@ main() {
         SKIPPED_TOTAL=$((TOTAL_LEGACY - RENAMED_TOTAL))
         if [[ "$SKIPPED_TOTAL" -lt 0 ]]; then SKIPPED_TOTAL=0; fi
     fi
+    # v2.7.1: skipped-INDEXES audit list (complements the skipped-BUCKET count
+    # above). Reason vocabulary: nothing_to_migrate = the selected index had
+    # zero legacy buckets (phase-1 count). Additive event token placed AFTER
+    # skipped= and BEFORE the replication note - overview.xml's rex splits on
+    # total_legacy_buckets= and run_history's on outcome=, both unaffected.
+    local skipped_parts=() skipped_idx
+    for skipped_idx in "${SELECTED_INDEXES[@]}"; do
+        if [[ "${INDEX_LEGACY_COUNTS[$skipped_idx]:-0}" -eq 0 ]]; then
+            skipped_parts+=("${skipped_idx}:nothing_to_migrate")
+        fi
+    done
+    local SKIPPED_INDEXES_LIST="none"
+    if [[ ${#skipped_parts[@]} -gt 0 ]]; then
+        local IFS=,
+        SKIPPED_INDEXES_LIST="${skipped_parts[*]}"
+    fi
     HEC_EVENT_EXTRA=""
     hec_extra legacy_counted "$TOTAL_LEGACY"
     hec_extra renamed "$RENAMED_TOTAL"
     hec_extra skipped "$SKIPPED_TOTAL"
-    log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}"
+    log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}"
     HEC_EVENT_EXTRA=""
     RUN_END_LOGGED=1
     echo -e "${GREEN}${BOLD}All done!${NC} 🚀"
