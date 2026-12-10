@@ -61,7 +61,20 @@
         });
         return;
       }
-      if (tries++ > 100) return;                 // markup missing; stay quiet
+      if (tries++ > 100) {
+        // Markup missing (view degraded): say so loudly (icon + word, never
+        // color alone) and point at the plain-SPL fallback. The CTA stays
+        // disabled - the ack cannot be given through a modal that never rendered.
+        var statusBox = document.getElementById("br-status");
+        if (statusBox) {
+          statusBox.className = "br-status br-warn";
+          statusBox.innerHTML =
+            '<span class="br-icon">(!)</span><span>The warning dialog could not be ' +
+            "loaded, so queueing here stays disabled. Use the plain search instead: " +
+            '<code class="br-mono">| bucket_roller_queue -index &lt;name&gt; [-dry_run true]</code>."';
+        }
+        return;
+      }
       window.setTimeout(poll, 100);
     })();
   }

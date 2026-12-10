@@ -6,14 +6,17 @@
 
 - **Replication progress tracking** (`migration_progress.xml`): live
   per-index replication summary + chart + per-bucket detail (peers holding
-  each bucket vs an `expected_peers` form input, standalone = 1), on top of
-  the existing migration-% panels; historical-tracking snippet documented.
+  each bucket vs an `expected_peers` form input — default 1 for standalone,
+  label points cluster deployments at their peer count), on top of the
+  existing migration-% panels; historical-tracking snippet documented.
 - **Choose the Splunk base dir per job**: `splunk_home` job option end to
   end — `bucket-roller-enqueue --splunk-home`, CSC `-splunk_home`, Start
   Migration UI field (default `/opt/splunk`), worker passes it to the CLI
   (job value wins over the worker default) and uses it for the Splunk-up
   check. The CLI fails fast with guidance when the base dir/data dir does
-  not exist.
+  not exist. Path policy: charset allowlist WITHOUT `~` (it is never
+  expanded here), and `..` path components rejected component-wise in both
+  enqueue and worker re-validation.
 - **Fat warning modal** in the Start Migration UI: blocking dialog listing
   the dangers (Splunk stopped during renames, `mv` on live data, no undo,
   backup first, one instance at a time, dry-run first) that must be clicked
@@ -48,6 +51,25 @@
   a duplicate header row (commands.conf `outputheaders` owns it).
 - **Portability**: empty-array expansions use the `${arr[@]+"${arr[@]}"}`
   idiom (bash < 4.4 safe); bash 4.4+ documented as the supported baseline.
+
+### Delta-review fixes (second round, on the unrequested additions)
+
+- **Warning modal actually renders**: the modal markup was a bare `<div>`
+  direct child of `<form>`; SimpleXML only renders content inside
+  row/panel/html, so it would have been dropped and the CTA (born disabled)
+  would never arm. Now wrapped in `<row><panel><html>`; ids/handlers
+  unchanged.
+- **initModal degraded path is loud**: if the modal markup never appears
+  (poll exhaustion), a br-status warn (icon + word) explains the UI cannot
+  arm and points at the plain-SPL fallback `| bucket_roller_queue …`; the
+  CTA stays disabled.
+- **splunk_home traversal defense in depth**: `..` components rejected
+  component-wise (enqueue + worker re-validation); `~` dropped from the
+  charset (never expanded in this context). Covered by extended tests 10/12.
+- **Replication chart colors**: three series now map to three Brand Book
+  tokens — granite-600 `#5f5360` (total), aubergine-800 `#3a1030`
+  (migrated), red-600 `#d8232a` reserved for the single key series
+  (replicated); `expected_peers` default corrected to 1 (standalone-first).
 
 ## v2.0.0
 

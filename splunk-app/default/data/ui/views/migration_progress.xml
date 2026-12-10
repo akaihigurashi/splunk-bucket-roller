@@ -15,8 +15,8 @@
     update after the CLI has restarted Splunk and peers have replicated.
   -->
   <input type="text" token="expected_peers">
-    <label>Expected peer count (cluster peers holding each bucket; standalone = 1)</label>
-    <default>2</default>
+    <label>Expected peer count — standalone: leave at 1 · indexer cluster: set to the number of cluster peers (e.g. 2)</label>
+    <default>1</default>
   </input>
   <row>
     <panel>
@@ -74,7 +74,11 @@
           <refresh>60s</refresh>
         </search>
         <option name="charting.chart">bar</option>
-        <option name="charting.seriesColors">[#3a1030,#d8232a]</option>
+        <!-- 3 series (total_buckets, migrated, replicated) -> 3 brand tokens.
+             Brand Book: red-600 is accent-only (key numbers) - it stays on the
+             single key series (replicated); the rest are aubergine-800 /
+             granite-600. -->
+        <option name="charting.seriesColors">[#5f5360,#3a1030,#d8232a]</option>
         <option name="drilldown">none</option>
       </chart>
     </panel>

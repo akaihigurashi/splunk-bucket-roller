@@ -347,12 +347,23 @@ test_enqueue_rejects_bad_names() {
             return 1
         fi
     done
+    # splunk_home path policy: '~' is never expanded (rejected) and '..' path
+    # COMPONENTS are rejected component-wise (not merely as a substring).
+    local badhome
+    # shellcheck disable=SC2088  # the quoted '~' is intentional: we test that
+    #                            # a LITERAL tilde is rejected (never expanded).
+    for badhome in '~/splunk' '/opt/splunk/../etc' '../escape' 'a/..' '..' '/opt/..'; do
+        if "$REPO_ROOT/bin/bucket-roller-enqueue" --index main --splunk-home "$badhome" --state-dir "$state" >/dev/null 2>&1; then
+            printf '  enqueue ACCEPTED bad splunk_home: %s\n' "$badhome" >&2
+            return 1
+        fi
+    done
     # nothing may have been written
     local n
     n="$(find "$state/queue" -name '*.json' | wc -l)"
     assert_eq "$n" "0" "no job file written for rejected names" || return 1
-    # a valid name in the same state dir still works
-    "$REPO_ROOT/bin/bucket-roller-enqueue" --index main --state-dir "$state" >/dev/null || return 1
+    # a valid name (and a valid splunk_home) in the same state dir still works
+    "$REPO_ROOT/bin/bucket-roller-enqueue" --index main --splunk-home /opt/splunk --state-dir "$state" >/dev/null || return 1
     return 0
 }
 
@@ -429,6 +440,10 @@ test_worker_revalidates_indexes() {
     # Malformed job: no indexes at all
     printf '%s' '{"job_id":"tampered-empty","created_at":1,"created_by":"x","requested_via":"cli","indexes":[],"options":{"dry_run":true,"roll_wait":10,"hec_url":"","hec_token":"","hec_index":"","log_file":""},"status":"queued"}' \
         > "$state/queue/tampered-empty.json"
+    # Tampered job: splunk_home with a '..' path component (charset-valid but
+    # traversal-shaped) -> must be filed failed WITHOUT invoking the CLI.
+    printf '%s' '{"job_id":"tampered-dotdot","created_at":1,"created_by":"x","requested_via":"cli","indexes":["main"],"options":{"dry_run":true,"roll_wait":10,"hec_url":"","hec_token":"","hec_index":"","log_file":"","splunk_home":"/opt/splunk/../etc"},"status":"queued"}' \
+        > "$state/queue/tampered-dotdot.json"
 
     "$REPO_ROOT/bin/bucket-roller-worker" --once \
         --state-dir "$state" \
@@ -437,7 +452,7 @@ test_worker_revalidates_indexes() {
         --splunk-home "$FIXTURE" >/dev/null 2>&1 || {
             printf '  worker exited nonzero on tampered jobs\n' >&2; return 1; }
 
-    for i in tampered-system tampered-underscore tampered-empty; do
+    for i in tampered-system tampered-underscore tampered-empty tampered-dotdot; do
         [[ -f "$state/failed/${i}.json" ]] || { printf '  %s not filed in failed/\n' "$i" >&2; return 1; }
         [[ -f "$state/failed/${i}.state.json" ]] || { printf '  %s state file missing\n' "$i" >&2; return 1; }
     done

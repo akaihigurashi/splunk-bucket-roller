@@ -68,7 +68,18 @@ HEC_INDEX="${BUCKET_ROLLER_HEC_INDEX:-bucket_roller}"
 SYSTEM_INDEXES=(_internaldb audit _metrics _introspection _configtracker _telemetry)
 INDEX_NAME_RE='^[A-Za-z0-9_.\-]+$'
 # Splunk base dir paths - identical policy to bin/bucket-roller-enqueue.
-SPLUNK_HOME_PATH_RE='^[A-Za-z0-9_./~+@\-]+$'
+SPLUNK_HOME_PATH_RE='^[A-Za-z0-9_./+@\-]+$'
+# splunk_home_has_dotdot PATH -> 0 if any '/'-delimited component is ".."
+# (component-wise: "/a..b" or "..x" are NOT traversal; "a/../b" and bare ".." are).
+splunk_home_has_dotdot() {
+    local rest="$1/" comp
+    while [[ "$rest" == */* ]]; do
+        comp="${rest%%/*}"
+        [[ "$comp" == ".." ]] && return 0
+        rest="${rest#*/}"
+    done
+    return 1
+}
 
 WORKER_LOG="$STATE_DIR/worker.log"   # re-resolved after --state-dir parsing
 LOCK_HELD=0
@@ -290,7 +301,7 @@ process_job() {
     job_splunk_home="$(json_field "$job_file" splunk_home)"
     splunk_home="$SPLUNK_HOME"
     if [[ -n "$job_splunk_home" ]]; then
-        if [[ "$job_splunk_home" =~ $SPLUNK_HOME_PATH_RE ]]; then
+        if [[ "$job_splunk_home" =~ $SPLUNK_HOME_PATH_RE ]] && ! splunk_home_has_dotdot "$job_splunk_home"; then
             splunk_home="$job_splunk_home"
         else
             message="invalid splunk_home in job options: '$job_splunk_home'"

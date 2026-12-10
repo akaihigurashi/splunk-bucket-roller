@@ -50,9 +50,21 @@ JOB_HEC_INDEX="bucket_roller"
 JOB_LOG_FILE=""
 JOB_SPLUNK_HOME=""
 JOB_REQUESTED_VIA="cli"   # "app" when invoked from the Splunk UI bridge
-# Splunk base dir paths: letters/digits/dot/slash/underscore/tilde/+/@/- only
-# (no spaces, quotes, newlines - job files travel through SPL and JSON).
-SPLUNK_HOME_PATH_RE='^[A-Za-z0-9_./~+@\-]+$'
+# Splunk base dir paths: letters/digits/dot/slash/underscore/+/@/- only
+# (no spaces, quotes, newlines - job files travel through SPL and JSON;
+# no '~' - it is never expanded in this context, so allowing it is a lie).
+SPLUNK_HOME_PATH_RE='^[A-Za-z0-9_./+@\-]+$'
+# splunk_home_has_dotdot PATH -> 0 if any '/'-delimited component is ".."
+# (component-wise: "/a..b" or "..x" are NOT traversal; "a/../b" and bare ".." are).
+splunk_home_has_dotdot() {
+    local rest="$1/" comp
+    while [[ "$rest" == */* ]]; do
+        comp="${rest%%/*}"
+        [[ "$comp" == ".." ]] && return 0
+        rest="${rest#*/}"
+    done
+    return 1
+}
 # HEC tokens: real tokens are hex/uuid/base64-ish. Restricting the charset
 # keeps json_escape from ever producing \" inside the token, which makes the
 # worker's pre-filing token blanking (sed) safe.
@@ -151,9 +163,13 @@ main() {
     [[ "$JOB_REQUESTED_VIA" == "app" || "$JOB_REQUESTED_VIA" == "cli" ]] || { echo "ERROR: --requested-via must be 'app' or 'cli'" >&2; exit 2; }
     if [[ -n "$JOB_SPLUNK_HOME" ]]; then
         [[ "$JOB_SPLUNK_HOME" =~ $SPLUNK_HOME_PATH_RE ]] || {
-            echo "ERROR: --splunk-home must be a simple path (letters/digits/dot/slash/underscore/tilde/+/@/-), got '$JOB_SPLUNK_HOME'" >&2
+            echo "ERROR: --splunk-home must be a simple path (letters/digits/dot/slash/underscore/+/@/-; no '~', no '..' components), got '$JOB_SPLUNK_HOME'" >&2
             exit 2
         }
+        if splunk_home_has_dotdot "$JOB_SPLUNK_HOME"; then
+            echo "ERROR: --splunk-home must not contain '..' path components, got '$JOB_SPLUNK_HOME'" >&2
+            exit 2
+        fi
     fi
     if [[ -n "$JOB_HEC_TOKEN" ]]; then
         # Never echo the token itself in the error message.
