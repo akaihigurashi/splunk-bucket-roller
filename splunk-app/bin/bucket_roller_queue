@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# bucket_roller_queue - custom Splunk search command: queue a bucket migration.
+#
+# Splunk executes app bin/ scripts as the `splunk` user with the command's
+# arguments as argv. This script is a thin adapter: it parses the SPL-style
+# options and delegates to bin/bucket-roller-enqueue so there is exactly ONE
+# enqueue implementation (validation, job schema, queue writing).
+#
+# It NEVER runs root and never touches Splunk internals - it only writes a
+# job file into the state/queue directory that the operator-installed
+# bucket-roller-worker (root) picks up. No network listeners are involved.
+#
+# SPL usage:
+#   | bucket_roller_queue -index main -index web [-dry_run true] [-roll_wait 15]
+#
+# Output (report-style rows, see commands.conf outputheaders):
+#   job_id <TAB> status
+#
+# Stanza shape verified against the commands.conf / searchbnf.conf references:
+#   https://docs.splunk.com/Documentation/Splunk/8.2.12/Admin/Commandsconf
+#   https://help.splunk.com/en/splunk-enterprise/administer/admin-manual/9.1/configuration-file-reference/9.1.0-configuration-file-reference/searchbnf.conf
+#   https://dev.splunk.com/enterprise/docs/devtools/customsearchcommands
+
+set -Eeuo pipefail
+
+# Locate the enqueue script:
+#   1. $BUCKET_ROLLER_ENQUEUE_BIN (explicit override)
+#   2. sibling copy inside this app's bin/ (if the operator put one there)
+#   3. /opt/splunk-bucket-roller/bin/bucket-roller-enqueue (packaged layout)
+#   4. <repo-layout> ../../bin relative to this script (dev checkout:
+#      splunk-app/bin/../../bin == repo bin/)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+find_enqueue() {
+    local c
+    for c in \
+        "${BUCKET_ROLLER_ENQUEUE_BIN:-}" \
+        "$SCRIPT_DIR/bucket-roller-enqueue" \
+        "/opt/splunk-bucket-roller/bin/bucket-roller-enqueue" \
+        "$SCRIPT_DIR/../../bin/bucket-roller-enqueue"; do
+        [[ -n "$c" && -x "$c" ]] && { printf '%s\n' "$c"; return 0; }
+    done
+    return 1
+}
+
+enqueue="$(find_enqueue)" || {
+    printf 'bucket_roller_queue\tenqueue_not_found\n'
+    printf 'ERROR: bucket-roller-enqueue not found; set BUCKET_ROLLER_ENQUEUE_BIN or install /opt/splunk-bucket-roller\n' >&2
+    exit 1
+}
+
+# --- parse SPL-style options (argv; everything is passed through as data) ---
+declare -a IDX_ARGS=()
+DRY_RUN=""
+ROLL_WAIT=""
+HEC_URL="${BUCKET_ROLLER_HEC_URL:-}"
+HEC_TOKEN="${BUCKET_ROLLER_HEC_TOKEN:-}"
+HEC_INDEX="${BUCKET_ROLLER_HEC_INDEX:-}"
+STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -index)      [[ $# -ge 2 ]] || { echo "ERROR: -index requires a value" >&2; exit 1; }; IDX_ARGS+=(--index "$2"); shift ;;
+        -index=*)    IDX_ARGS+=(--index "${1#*=}") ;;
+        -dry_run)    [[ $# -ge 2 ]] || { echo "ERROR: -dry_run requires a value" >&2; exit 1; }; DRY_RUN="$2"; shift ;;
+        -dry_run=*)  DRY_RUN="${1#*=}" ;;
+        -roll_wait)  [[ $# -ge 2 ]] || { echo "ERROR: -roll_wait requires a value" >&2; exit 1; }; ROLL_WAIT="$2"; shift ;;
+        -roll_wait=*) ROLL_WAIT="${1#*=}" ;;
+        -hec_url)    [[ $# -ge 2 ]] || { echo "ERROR: -hec_url requires a value" >&2; exit 1; }; HEC_URL="$2"; shift ;;
+        -hec_url=*)  HEC_URL="${1#*=}" ;;
+        -hec_token)  [[ $# -ge 2 ]] || { echo "ERROR: -hec_token requires a value" >&2; exit 1; }; HEC_TOKEN="$2"; shift ;;
+        -hec_token=*) HEC_TOKEN="${1#*=}" ;;
+        -hec_index)  [[ $# -ge 2 ]] || { echo "ERROR: -hec_index requires a value" >&2; exit 1; }; HEC_INDEX="$2"; shift ;;
+        -hec_index=*) HEC_INDEX="${1#*=}" ;;
+        -state_dir)  [[ $# -ge 2 ]] || { echo "ERROR: -state_dir requires a value" >&2; exit 1; }; STATE_DIR="$2"; shift ;;
+        -state_dir=*) STATE_DIR="${1#*=}" ;;
+        *)           printf 'bucket_roller_queue\tunknown_option\n'
+                     printf 'ERROR: unknown option %s\n' "$1" >&2
+                     exit 1 ;;
+    esac
+    shift
+done
+
+# --- build the enqueue invocation (argv array; no eval) ---
+args=("${IDX_ARGS[@]+"${IDX_ARGS[@]}"}" --requested-via app)
+[[ "$DRY_RUN" == "true" || "$DRY_RUN" == "1" ]] && args+=(--dry-run)
+[[ -n "$ROLL_WAIT" ]] && args+=(--roll-wait "$ROLL_WAIT")
+[[ -n "$HEC_URL" ]] && args+=(--hec-url "$HEC_URL")
+[[ -n "$HEC_TOKEN" ]] && args+=(--hec-token "$HEC_TOKEN")
+[[ -n "$HEC_INDEX" ]] && args+=(--hec-index "$HEC_INDEX")
+[[ -n "$STATE_DIR" ]] && args+=(--state-dir "$STATE_DIR")
+
+if [[ ${#IDX_ARGS[@]} -eq 0 ]]; then
+    printf 'bucket_roller_queue\tmissing_index\n'
+    printf 'ERROR: at least one -index is required\n' >&2
+    exit 1
+fi
+
+if job_id="$("$enqueue" "${args[@]}")"; then
+    printf 'job_id\tstatus\n'
+    printf '%s\tqueued\n' "$job_id"
+else
+    printf 'bucket_roller_queue\tenqueue_failed\n'
+    printf 'ERROR: enqueue failed (see stderr above)\n' >&2
+    exit 1
+fi

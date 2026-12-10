@@ -1,0 +1,25 @@
+calaguard — third-party notices
+===============================
+
+Brand
+-----
+The "calaguard" name, wordmark, logos (including the ring/mountains mark and
+the ridge-contour pattern), and associated brand assets in this repository
+(brand/, splunk-app/appserver/static/img/) are © Calaguard. All rights
+reserved, except as noted below. Trademark use is not granted by the software
+license below; brand assets are provided for use with this project only.
+
+Fonts
+-----
+The bundled font files (brand/Fonts/, splunk-app/appserver/static/fonts/:
+Archivo and JetBrains Mono, latin subsets, woff2) are licensed under the SIL
+Open Font License 1.1 — see brand/Fonts/LICENSE.txt (identical copy next to
+the files in splunk-app/appserver/static/fonts/LICENSE.txt).
+
+Code
+----
+All code in this repository (bin/, splunk-app/bin/, tests/, packaging/) is
+licensed under the Apache License, Version 2.0 — see LICENSE.
+
+Copyright 2026 Calaguard.
+Informationssicherheit aus Graubünden. / Information security from the Swiss Alps.

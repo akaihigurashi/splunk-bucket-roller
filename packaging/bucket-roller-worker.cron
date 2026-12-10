@@ -1,0 +1,21 @@
+# Bucket Roller worker - cron fallback (when systemd is not an option).
+#
+# The worker runs as the `splunk` user in the standard case (NO root). Pick ONE
+# of the two options below; both drain the queue once per minute with --once.
+#
+# Option A (preferred): the splunk user's own crontab.
+#   sudo crontab -u splunk -e
+# and add:
+#   * * * * * /opt/splunk-bucket-roller/bin/bucket-roller-worker --once --state-dir /var/lib/bucket-roller
+#
+# Option B: a system cron line (/etc/cron.d/bucket-roller-worker) that drops to
+# the splunk user via su:
+#   * * * * * root su -s /bin/sh splunk -c '/opt/splunk-bucket-roller/bin/bucket-roller-worker --once --state-dir /var/lib/bucket-roller'
+#
+# Notes:
+# - The worker is separate from splunkd, so it SURVIVES the `splunk stop`
+#   phase of a migration and keeps the queue draining.
+# - Queue-dir ownership: the splunk user must own/write /var/lib/bucket-roller
+#   (see packaging/README.md).
+# - --once drains all currently-pending jobs and exits; the per-minute cadence
+#   is the poll interval.

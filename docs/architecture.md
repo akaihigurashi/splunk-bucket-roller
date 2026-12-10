@@ -1,0 +1,210 @@
+# Architecture
+
+## Privilege model
+
+Standard case: **everything runs as the `splunk` user, no sudo.** Splunk owns
+its instance, can stop/start it, and bucket renames preserve splunk ownership.
+Root is only used via the CLI's optional `--as-root` edge-case path (root-
+managed systemd unit, aggressive `Restart=always`, stray root-owned bucket
+files — see README "Privileges" for the exact check commands).
+
+- app (`splunk-app/`) + `bucket_roller_queue` search command + `bin/bucket-roller-enqueue`:
+  unprivileged (splunk), write job files only.
+- `bin/bucket-roller-worker`: unprivileged (splunk; systemd `User=splunk` or
+  cron fallback), drains the queue, invokes the CLI.
+- `bin/bucket-roller` (CLI): splunk user by default; `check_capabilities`
+  verifies rename permissions + Splunkd ownership instead of a blanket root
+  check; `--as-root` is the optional root path (systemctl stop/start, runtime
+  `Restart=` masking + restore, chown safety net).
+
+## Data flow (text diagram)
+
+```
+                 bucket-roller (splunk user on the standalone Splunk instance;
+                 |              --as-root optional edge-case path)
+    +------------+-----------------------------------------------------------+
+    |             v                                                      |
+    |  1. parse args / config / env  (flag > env > config > default)     |
+    |  2. log file, RUN_ID (uuidgen | fallback)                         |
+    |  3. flock(lock file) -- held? --> fail fast                        |
+    |  4. confirm ("type yes" | --yes)                                   |
+    |  5. index selection (--index | interactive loop, -m multi)         |
+    |     always-exclude: _internaldb audit _metrics _introspection      |
+    |                    _configtracker _telemetry (+ --exclude)         |
+    |     check_capabilities: rename perms on db/colddb + Splunkd owner  |
+    |  6. per index:                                                     |
+    |     a. roll hot buckets: splunk _internal call                     |
+    |        /data/indexes/<idx>/roll-hot-buckets -method POST           |
+    |        then poll <= --roll-wait for hot_v1_* to disappear          |
+    |        (timeout -> WARN + proceed)                                 |
+    |     b. promote cold: legacy db_/rb_/tb_ dirs colddb/ --mv--> db/   |
+    |     c. count legacy buckets (shared is_legacy_bucket predicate)    |
+    |  7. splunk stop (splunk user; --as-root: systemctl stop)           |
+    |  8. guid = grep guid= etc/instance.cfg                             |
+    |  9. per index: rename db_/rb_/tb_ dirs lacking _<guid> --> +_<guid>|
+    |     chown only on --as-root AND stray non-splunk dirs detected;    |
+    |     standard mode: WARN + skip (renames keep splunk ownership)     |
+    | 10. splunk start (--as-root: restore Restart= then systemctl start)|
+    | 11. print monitor one-liner + dbinspect SPL; run_end summary       |
+    +-------------------------------------------------------------------+
+         | every step also writes:
+         +---> console   [ts] [LEVEL] msg   (colors on TTY only)
+         +---> log file  [ts] [LEVEL] msg   (plain; SOURCE OF TRUTH)
+         +---> HEC (optional, best-effort):
+              POST <hec-url>/services/collector/event
+              Authorization: Splunk <token>
+              3 tries, backoff 1s/2s, then WARN + continue
+
+    SAFETY NET: the EXIT trap tracks SPLUNK_STOPPED/SPLUNK_STARTED - any exit
+    path after a stop ends with splunk start (systemctl start under --as-root);
+    if even that fails, the log says exactly how to start Splunk manually.
+
+    --dry-run short-circuits 6a/6b/7/9/10/11 side effects: only the plan is
+    printed; nothing on disk changes and Splunk is never stopped.
+```
+
+## Queue + worker bridge (Splunk app)
+
+```
+ splunk user (unprivileged)                    splunk user (unprivileged worker)
+ +------------------------------+              +---------------------------------+
+ | Start Migration view (SWF)   |              | bucket-roller-worker            |
+ |   | bucket_roller_queue ...  |   queue/     |   --daemon / --once             |
+ | bucket_roller_queue (CSC)    |--job JSON-->|   1. re-validate job file        |
+ | bucket-roller-enqueue        |              |   2. flock -> queue->inprogress |
+ |   (ONE enqueue implementation)|             |   3. invoke CLI (--yes, options)|
+ +------------------------------+              |   4. done/|failed/ + state file |
+                                               |      + HEC job_start/job_step/  |
+ state dir (--state-dir,                        |        job_end (job_id +        |
+ default /var/lib/bucket-roller):               |        requested_via)           |
+   queue/ inprogress/ done/ failed/             +---------------------------------+
+   worker.log  .  <job_id>.state.json
+```
+
+- Job schema: `{job_id, created_at, created_by, requested_via: "app"|"cli",
+  indexes[], options{dry_run, roll_wait, hec_url, hec_token, hec_index,
+  log_file}, status}`; `job_id = <epoch>-<pid>-<random hex>` (no uuidgen).
+- The worker **re-validates** every job (allowlist: no `_`-prefixed names, no
+  system indexes, charset `^[A-Za-z0-9_.\-]+$`) — the queue is never trusted
+  blindly. Nothing is eval'd; values are JSON-escaped / passed as argv arrays.
+- The worker takes the **same flock** as the CLI, but only for the
+  queue->inprogress move (the CLI takes the lock itself for the migration).
+- The worker is a separate process from splunkd: it **survives `splunk stop`**.
+- **No network listener / HTTP service / tunnel / port-forward** anywhere —
+  everything is file-based on localhost.
+
+## Event schema (HEC)
+
+One JSON object per log event:
+
+```json
+{
+  "time": 1733800000,
+  "host": "indexer-01",
+  "index": "bucket_roller",
+  "source": "bucket-roller",
+  "sourcetype": "bucket_roller:cli",
+  "event": {
+    "run_id": "8f1c...uuid...",
+    "level": "INFO|WARN|ERROR",
+    "action": "run_start|index_selected|roll_hot_buckets|promote_cold|legacy_count|splunk_stop|splunk_start|guid_append|chown|run_end|error|job_start|job_step|job_end",
+    "index": "<index name or empty>",
+    "bucket": "<bucket dir name or empty>",
+    "guid": "<instance guid or empty>",
+    "message": "human-readable text",
+    "job_id": "<queue job id (worker job events only, else empty)>",
+    "requested_via": "app|cli (worker job events only, else empty)"
+  }
+}
+```
+
+Notes:
+
+- Top-level metadata keys (`time`, `host`, `source`, `sourcetype`, `index`)
+  are documented HEC event metadata; `index` routes the event into the named
+  index **if it is within the token's allowed indexes** (see
+  <https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector>).
+  `splunk-app/bin/setup_hec.sh` scopes the token to the logging index, so the
+  default works without extra configuration.
+- `event` is a JSON object; the dashboards extract its keys with `| spath`
+  (search-time), so no index-time props/transforms are required.
+- All string values are JSON-escaped by `json_escape` (backslash, quote, tab,
+  CR, LF); index/bucket names cannot inject structure into the payload.
+- Events are emitted for: `run_start`, each `index_selected`, every major
+  action (`roll_hot_buckets`, `promote_cold`, per-index and total
+  `legacy_count`, `splunk_stop`, `guid_append` per rename, `chown`,
+  `splunk_start`), a final per-run summary `run_end` (outcome + totals), and
+  every `error`.
+- The **worker** additionally emits `job_start` / `job_step` / `job_end`
+  carrying `job_id` + `requested_via` (keeping `run_id` correlation) for each
+  queued job, including a final ERROR `job_end` on failure.
+
+## run_id correlation
+
+- Generated once per run: `uuidgen` when available, else
+  `<epoch>-<pid>-<random>-<4 hex bytes>` fallback.
+- Printed at start (`run id: ...`) and attached to **every** event of the run,
+  so a single Splunk search (`run_id=<id>`) reconstructs the full timeline;
+  the Run History dashboard groups events by `run_id`.
+
+## Failure modes
+
+| Failure | Behavior |
+|---|---|
+| HEC unreachable / Splunk down | 3 delivery attempts with backoff, then WARN event locally and **continue**. The migration never fails because logging is down; the local log file remains the source of truth. |
+| `curl` not installed | HEC silently skipped (transport is optional); console + file logging unaffected. |
+| Lock held by another run | Fail fast before confirmation, clear message, exit 1. |
+| Capability check fails (no rename perms, or `--as-root` without actual root) | ERROR event + guidance (run as splunk user / use `sudo --as-root`), exit 1 — before any side effects. |
+| GUID missing from instance.cfg | ERROR event + exit 1. The EXIT safety net restarts Splunk (it is stopped before the GUID is read, v1 order preserved), so no renames have occurred yet and the instance comes back up automatically. |
+| Command fails mid-run | ERR trap logs ERROR with line + command; EXIT trap **restarts Splunk if a stop happened without a start**, releases the lock, and logs the final summary; exit status propagated. The worker additionally verifies Splunk is up on failed non-dry-run jobs and starts it if not. |
+| Hot buckets still present after `--roll-wait` | WARN + proceed (Splunk rolls them on its own schedule; a later run picks them up because the legacy predicate skips suffixed dirs). |
+| Stray non-splunk-owned bucket dirs | Standard mode: WARN naming the dirs + skip (renames preserve splunk ownership; migration continues). `--as-root`: chown safety net fixes them. A failed chown never fails the migration. |
+
+Note on the GUID-failure row: v1 stopped Splunk before reading the GUID too;
+v2 keeps that order but fails loudly — and the EXIT trap now restores the
+service automatically (manual fallback:
+`su - splunk /opt/splunk/bin/splunk start`, or `systemctl start` under
+`--as-root`). No renames have occurred yet.
+
+## Concurrency
+
+`flock` (non-blocking) on `--lock-file` (default `/run/lock/bucket-roller.lock`,
+fallback `/var/lock/bucket-roller.lock` when the primary directory is not
+writable — the fallback is only used when the primary *directory* is
+unusable, never when the primary lock is merely held, so mutual exclusion is
+never silently dropped). The fd is held for the whole CLI run and released in
+the EXIT trap. The worker uses the **same lock file** but holds it only for
+the queue→inprogress move (with a bounded `--lock-timeout` wait), so worker
+pickup and manual CLI runs serialize without blocking the migration itself.
+
+## Security posture
+
+- **Unprivileged by default:** app, search command, enqueue, worker, and CLI
+  all run as the splunk user. Root exists only as the optional `--as-root`
+  CLI path for documented edge cases.
+- **No network exposure:** app → queue → worker is file-based on localhost.
+  No listener, no HTTP service, no tunnel/port-forward anywhere in the design.
+- **Input handling:** index names validated against an allowlist (charset +
+  no `_` prefix + no system indexes) at enqueue time and **re-validated by the
+  worker**; all values JSON-escaped; argv arrays instead of shell strings;
+  nothing is ever eval'd. Config parsing is safe key=value.
+- **Defense in depth on failure:** CLI EXIT-trap restart guarantee + worker
+  Splunk-up check + per-job state files + best-effort ERROR HEC events.
+
+## Testing strategy
+
+`tests/run-tests.sh` builds a fixture SPLUNK_HOME (instance.cfg with a fixed
+GUID; db/colddb trees with legacy, migrated, hot-looking, and non-bucket
+entries plus an excludable `_internal`) and verifies: predicate correctness,
+listing/exclusion, counting, dry-run immutability (tree diff) + plan output,
+rename exactness + idempotence, HEC JSON validity (python3 round-trip of
+nasty values), enqueue job-JSON round-trip + allowlist rejection, worker
+end-to-end dry-run job (queue→done + state file) and allowlist re-validation,
+chown-skip behavior in splunk mode, the EXIT-trap Splunk-restart safety net
+(unit level), brand assets + NOTICE presence, shellcheck gate on every shell
+script, and XML/conf well-formedness of the app views and command stanzas.
+
+Not runtime-testable here (labeled in docs/splunk-app.md): the Splunk Web
+dashboard JS (SWF/splunkjs) and the custom search command's behavior *inside*
+Splunk — validate those on a live Splunk instance. The bash layers (enqueue,
+search-command argv parsing, worker, queue/state files) are fully covered.

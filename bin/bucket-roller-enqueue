@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# bucket-roller-enqueue - queue a bucket migration job for the worker.
+#
+# Runs UNPRIVILEGED (as the Splunk user): NO sudo, NO root check, by design -
+# the standard deployment needs no elevation at all. The Splunk app's
+# "Start Migration" view and the bucket_roller_queue search command delegate
+# here so there is exactly ONE enqueue implementation.
+#
+# The job is a JSON file in <state-dir>/queue/ that bin/bucket-roller-worker
+# (also running as the splunk user) picks up. All input is treated as
+# untrusted: index names are validated against an allowlist policy, values are
+# JSON-escaped, nothing is eval'd.
+#
+# Usage:
+#   bucket-roller-enqueue --index NAME [--index NAME ...] [options]
+# Options:
+#   --index NAME        index to migrate (repeatable; validated)
+#   --dry-run           job runs in dry-run mode
+#   --roll-wait N       max seconds to wait for hot buckets to roll (int >= 0)
+#   --hec-url URL       HEC endpoint for job events (optional)
+#   --hec-token TOKEN   HEC token (optional)
+#   --hec-index NAME    index for HEC events (default: bucket_roller)
+#   --log-file PATH     log file for the migration run (optional)
+#   --state-dir DIR     state/queue root (default: /var/lib/bucket-roller,
+#                       env BUCKET_ROLLER_STATE_DIR)
+#   --requested-via V   provenance tag: "app" (Splunk UI) or "cli" (default)
+#   -h, --help          show help
+#
+# Prints the job_id on success; exits nonzero with a clear message on any
+# validation or write failure.
+
+set -Eeuo pipefail
+
+STATE_DIR_DEFAULT="/var/lib/bucket-roller"
+STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$STATE_DIR_DEFAULT}"
+
+# Index allowlist policy (same system set the CLI always excludes, plus the
+# "_" prefix rule): reject anything starting with "_" and the system indexes.
+SYSTEM_INDEXES=(_internaldb audit _metrics _introspection _configtracker _telemetry)
+INDEX_NAME_RE='^[A-Za-z0-9_.\-]+$'
+
+declare -a JOB_INDEXES=()
+JOB_DRY_RUN=0
+JOB_ROLL_WAIT=10
+JOB_HEC_URL=""
+JOB_HEC_TOKEN=""
+JOB_HEC_INDEX="bucket_roller"
+JOB_LOG_FILE=""
+JOB_REQUESTED_VIA="cli"   # "app" when invoked from the Splunk UI bridge
+
+usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# json_escape STRING -> JSON-safe string body (no surrounding quotes).
+# Same escaping rules as bin/bucket-roller (kept self-contained on purpose:
+# this script must run standalone, unprivileged, with no sourcing of the CLI).
+json_escape() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\t'/\\t}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\n'/\\n}
+    printf '%s' "$s"
+}
+
+# validate_index NAME -> 0 if allowed, else error message on stderr + 1
+validate_index() {
+    local name="$1" sys
+    if [[ ! "$name" =~ $INDEX_NAME_RE ]]; then
+        printf 'rejected index name: %s (only letters, digits, underscore, dot, hyphen allowed)\n' "$name" >&2
+        return 1
+    fi
+    [[ "$name" != _* ]] || { printf 'rejected index name: %s (names starting with "_" are not allowed)\n' "$name" >&2; return 1; }
+    for sys in "${SYSTEM_INDEXES[@]}"; do
+        [[ "$name" == "$sys" ]] && { printf 'rejected index name: %s (system index)\n' "$name" >&2; return 1; }
+    done
+    return 0
+}
+
+# new_job_id -> timestamp-pid-random hex (no uuidgen dependency)
+new_job_id() {
+    printf '%s-%s-%04x%04x\n' "$(date +%s)" "$$" "$RANDOM" "$RANDOM"
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --index)      [[ $# -ge 2 ]] || { echo "ERROR: --index requires a value" >&2; exit 2; }; JOB_INDEXES+=("$2"); shift ;;
+            --index=*)    JOB_INDEXES+=("${1#*=}") ;;
+            --dry-run)    JOB_DRY_RUN=1 ;;
+            --roll-wait)  [[ $# -ge 2 ]] || { echo "ERROR: --roll-wait requires a value" >&2; exit 2; }; JOB_ROLL_WAIT="$2"; shift ;;
+            --roll-wait=*) JOB_ROLL_WAIT="${1#*=}" ;;
+            --hec-url)    [[ $# -ge 2 ]] || { echo "ERROR: --hec-url requires a value" >&2; exit 2; }; JOB_HEC_URL="$2"; shift ;;
+            --hec-url=*)  JOB_HEC_URL="${1#*=}" ;;
+            --hec-token)  [[ $# -ge 2 ]] || { echo "ERROR: --hec-token requires a value" >&2; exit 2; }; JOB_HEC_TOKEN="$2"; shift ;;
+            --hec-token=*) JOB_HEC_TOKEN="${1#*=}" ;;
+            --hec-index)  [[ $# -ge 2 ]] || { echo "ERROR: --hec-index requires a value" >&2; exit 2; }; JOB_HEC_INDEX="$2"; shift ;;
+            --hec-index=*) JOB_HEC_INDEX="${1#*=}" ;;
+            --log-file)   [[ $# -ge 2 ]] || { echo "ERROR: --log-file requires a value" >&2; exit 2; }; JOB_LOG_FILE="$2"; shift ;;
+            --log-file=*) JOB_LOG_FILE="${1#*=}" ;;
+            --state-dir)  [[ $# -ge 2 ]] || { echo "ERROR: --state-dir requires a value" >&2; exit 2; }; STATE_DIR="$2"; shift ;;
+            --state-dir=*) STATE_DIR="${1#*=}" ;;
+            --requested-via) [[ $# -ge 2 ]] || { echo "ERROR: --requested-via requires a value" >&2; exit 2; }; JOB_REQUESTED_VIA="$2"; shift ;;
+            --requested-via=*) JOB_REQUESTED_VIA="${1#*=}" ;;
+            -h|--help)    usage; exit 0 ;;
+            *)            echo "ERROR: unknown option '$1' (try --help)" >&2; exit 2 ;;
+        esac
+        shift
+    done
+}
+
+# build_job_json JOB_ID -> job JSON on stdout (all values escaped)
+build_job_json() {
+    local job_id="$1" idx_json="" i
+    for i in "${JOB_INDEXES[@]}"; do
+        [[ -n "$idx_json" ]] && idx_json+=", "
+        idx_json+="\"$(json_escape "$i")\""
+    done
+    printf '{"job_id":"%s","created_at":%d,"created_by":"%s","requested_via":"%s","indexes":[%s],"options":{"dry_run":%s,"roll_wait":%d,"hec_url":"%s","hec_token":"%s","hec_index":"%s","log_file":"%s"},"status":"queued"}' \
+        "$(json_escape "$job_id")" \
+        "$(date +%s)" \
+        "$(json_escape "${USER:-unknown}")" \
+        "$(json_escape "$JOB_REQUESTED_VIA")" \
+        "$idx_json" \
+        "$([[ $JOB_DRY_RUN -eq 1 ]] && echo true || echo false)" \
+        "$JOB_ROLL_WAIT" \
+        "$(json_escape "$JOB_HEC_URL")" \
+        "$(json_escape "$JOB_HEC_TOKEN")" \
+        "$(json_escape "$JOB_HEC_INDEX")" \
+        "$(json_escape "$JOB_LOG_FILE")"
+}
+
+main() {
+    parse_args "$@"
+
+    # Validate options.
+    [[ "$JOB_ROLL_WAIT" =~ ^[0-9]+$ ]] || { echo "ERROR: --roll-wait must be a non-negative integer, got '$JOB_ROLL_WAIT'" >&2; exit 2; }
+    [[ "$JOB_REQUESTED_VIA" == "app" || "$JOB_REQUESTED_VIA" == "cli" ]] || { echo "ERROR: --requested-via must be 'app' or 'cli'" >&2; exit 2; }
+    if [[ ${#JOB_INDEXES[@]} -eq 0 ]]; then
+        echo "ERROR: at least one --index NAME is required" >&2
+        exit 2
+    fi
+    local idx
+    for idx in "${JOB_INDEXES[@]}"; do
+        validate_index "$idx" || exit 2
+    done
+
+    # Create state dirs (best effort); fail clearly if queue/ is not writable.
+    local d
+    for d in "queue" "inprogress" "done" "failed"; do
+        mkdir -p "$STATE_DIR/$d" 2>/dev/null || true
+    done
+    if [[ ! -d "$STATE_DIR/queue" || ! -w "$STATE_DIR/queue" ]]; then
+        echo "ERROR: cannot write to queue directory: $STATE_DIR/queue (check ownership/permissions; the splunk user needs write access)" >&2
+        exit 1
+    fi
+
+    local job_id job_file
+    job_id="$(new_job_id)"
+    job_file="$STATE_DIR/queue/${job_id}.json"
+    if ! build_job_json "$job_id" > "$job_file"; then
+        rm -f "$job_file" 2>/dev/null || true
+        echo "ERROR: failed to write job file: $job_file" >&2
+        exit 1
+    fi
+
+    printf '%s\n' "$job_id"
+}
+
+# Source guard: only run main() when executed, never when sourced.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

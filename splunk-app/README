@@ -1,0 +1,22 @@
+# Bucket Roller app
+
+Splunk app supporting the `bucket-roller` CLI: dashboards for run history,
+migration progress, and setup instructions, plus the **Start Migration**
+queue bridge (custom search command `bucket_roller_queue`), `bin/setup_hec.sh`
+to create the logging index and HEC token, and Calaguard branding.
+
+Install: copy this directory to `$SPLUNK_HOME/etc/apps/bucket_roller` on the
+search head (or deploy via bundle), then restart Splunk.
+
+Setup: run `bin/setup_hec.sh` as the splunk user with admin credentials to
+create the `bucket_roller` index and a scoped HEC token. See the Setup view
+in the app, or docs/splunk-app.md in the repository.
+
+Queue bridge (optional): install `bin/bucket-roller-worker` on each instance
+via `packaging/` — it runs as the **splunk user, no root**, survives the
+`splunk stop` phase (separate process from splunkd), and drains the job queue
+that the Start Migration view / `| bucket_roller_queue` search command fills.
+Everything is file-based on localhost; no network listener is involved.
+
+Note: the dashboard JS/SWF cannot be runtime-tested outside a live Splunk
+instance — validate on a live Splunk instance (docs/splunk-app.md).

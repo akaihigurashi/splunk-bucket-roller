@@ -1,0 +1,75 @@
+<form version="1.1" label="Start Migration" restartKeyNone="true">
+  <!--
+    Bucket Roller - Start Migration (Calaguard app).
+
+    PRIVACY/SECURITY NOTE: this view only ever writes a job file through the
+    bucket_roller_queue search command (app bin/ script, runs as the splunk
+    user). There is NO network listener / HTTP service involved; the operator-
+    installed bucket-roller-worker (also splunk user) picks the job up from the
+    local queue directory.
+
+    The JS (appserver/static/js/start_migration.js) and application.css CANNOT
+    be runtime-tested outside a live Splunk instance - validate on a live
+    Splunk Web instance (see docs/splunk-app.md). The bash layers (enqueue,
+    search command, worker, queue/state) ARE covered by tests/run-tests.sh.
+
+    Brand rules: ONE accent-red CTA per view ("Queue Migration"); the
+    ridge-contour pattern is decoration only (hero band), never behind running
+    text; warnings/failures pair icon + word (handled in JS).
+  -->
+  <row>
+    <panel>
+      <html>
+        <div class="br-header">
+          <img class="br-logo" src="/static-app/bucket_roller/img/calaguard-logo-horizontal.svg" alt="calaguard" />
+          <span class="br-tagline">Informationssicherheit aus Graubünden. · Information security from the Swiss Alps.</span>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <html>
+        <div class="br-hero">
+          <h1>Start Migration</h1>
+          <p>Queue a GUID-suffix bucket migration. The job runs as the splunk
+          user (no sudo); the root worker path is only for documented edge
+          cases. A failed run always ends with Splunk restarted.</p>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <html>
+        <div id="br-start-migration" class="br-dashboard">
+          <div class="br-card" style="padding:16px;">
+            <p><strong>Indexes to migrate</strong> (multi-select; populated from
+            <code class="br-mono">| dbinspect</code>):</p>
+            <select id="br-index-select" class="br-select" multiple="multiple" size="6"></select>
+            <p style="margin-top:12px;">
+              <label><input type="checkbox" id="br-dry-run" checked="checked" /> dry run (preview only, changes nothing)</label>
+            </p>
+            <p style="margin-top:12px;">
+              <!-- THE one accent-red call-to-action per view (brand rule) -->
+              <button type="button" id="br-queue-btn" class="br-cta">Queue Migration</button>
+            </p>
+            <div id="br-status" class="br-status"></div>
+            <div id="br-job-results"></div>
+          </div>
+          <p style="margin-top:12px;">Prefer plain SPL? Run directly in a search:</p>
+          <pre class="br-mono">| bucket_roller_queue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true] [-roll_wait 15]</pre>
+        </div>
+        <script src="/static-app/bucket_roller/js/start_migration.js"></script>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <html>
+        <div class="br-footer">© 2026 Calaguard · Informationssicherheit aus Graubünden ·
+        <a href="https://github.com/akaihigurashi/splunk-bucket-roller">github.com/akaihigurashi/splunk-bucket-roller</a></div>
+      </html>
+    </panel>
+  </row>
+</form>

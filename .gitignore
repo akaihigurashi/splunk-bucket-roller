@@ -1,0 +1,16 @@
+# logs
+*.log
+
+# test artifacts / tmp dirs
+tests/tmp/
+test-tmp/
+*.tmp
+
+# editor / OS cruft
+*~
+*.swp
+.DS_Store
+
+# packaged app tarballs
+*.tgz
+dist/

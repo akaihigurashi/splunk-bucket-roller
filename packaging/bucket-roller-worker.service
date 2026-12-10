@@ -1,0 +1,37 @@
+# Bucket Roller job-queue worker - systemd unit.
+#
+# PRIVILEGE MODEL: the worker runs as the `splunk` user (system account) - NO
+# root. Splunk owns its instance and bucket renames preserve splunk ownership,
+# so nothing in the standard migration path needs elevation. Root is only ever
+# used via the CLI's optional --as-root edge-case path (root-managed systemd
+# unit, aggressive Restart=always, stray root-owned files) - see README.
+#
+# The worker is a SEPARATE process from splunkd: it SURVIVES the `splunk stop`
+# phase of a migration and keeps the queue draining.
+#
+# Install (as an admin):
+#   sudo install -m 0644 packaging/bucket-roller-worker.service \
+#       /etc/systemd/system/bucket-roller-worker.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now bucket-roller-worker.service
+#
+# Queue-dir ownership (the splunk user must be able to write queue/ - the app's
+# search command and bin/bucket-roller-enqueue run as splunk):
+#   sudo install -d -o splunk -g splunk -m 0750 /var/lib/bucket-roller
+#   (or: install -d -m 2770 + chgrp splunk, if a shared group is preferred)
+
+[Unit]
+Description=Bucket Roller job-queue worker (splunk-user migrations)
+Documentation=https://github.com/akaihigurashi/splunk-bucket-roller
+After=network.target
+
+[Service]
+Type=simple
+User=splunk
+Group=splunk
+ExecStart=/opt/splunk-bucket-roller/bin/bucket-roller-worker --daemon --interval 5 --state-dir /var/lib/bucket-roller
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

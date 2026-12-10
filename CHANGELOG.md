@@ -1,0 +1,142 @@
+# Changelog
+
+## v2.0.0
+
+Full rewrite of the v1 bash utility ("Splunk Hot-to-Warm & GUID Append
+Utility") into a packaged repository: CLI + config + optional Splunk app +
+optional HEC logging + test harness. v1 flow and UX are preserved; the fixes
+and behavior changes below are the deltas.
+
+### Privilege model (splunk user, no sudo)
+
+- **No blanket root requirement.** The standard case runs as the `splunk`
+  user: splunk owns its instance, can stop/start it, and bucket renames
+  preserve splunk ownership. The CLI verifies exactly that with a capability
+  check (`check_capabilities`: rename perms on index `db/`+`colddb/`, who
+  owns the Splunkd process) instead of an EUID check.
+- **Optional root path `--as-root`** for documented edge cases only (root-
+  managed systemd unit, aggressive `Restart=always`, stray root-owned files):
+  `systemctl stop/start` on the service unit, runtime `Restart=` masking +
+  restore, and the chown safety net.
+- **chown is conditional.** Standard mode never chowns (renames keep splunk
+  ownership); stray non-splunk-owned dirs are WARNed + skipped. Only the root
+  path fixes them, and a failed chown never fails the migration.
+- **Splunk-up safety net.** The EXIT trap tracks `SPLUNK_STOPPED`/
+  `SPLUNK_STARTED`: any exit path after a stop ends with Splunk restarted
+  (even on failure); the worker double-checks on failed non-dry-run jobs.
+
+### Queue + worker bridge (Splunk app)
+
+- `bin/bucket-roller-enqueue` (unprivileged): validates index names against an
+  allowlist (charset, no `_` prefix, no system indexes), writes a job JSON to
+  `<state-dir>/queue/`, prints `job_id`. ONE enqueue implementation.
+- `bin/bucket-roller-worker` (unprivileged, splunk user; systemd `User=splunk`
+  or cron fallback in `packaging/`): `--daemon`/`--once`; re-validates every
+  job file, takes the same flock only for the queue→inprogress move, invokes
+  the CLI non-interactively, files `done/`|`failed/` + `<job_id>.state.json`,
+  emits HEC `job_start`/`job_step`/`job_end` (with `job_id` +
+  `requested_via`). Survives `splunk stop` (separate process from splunkd).
+- Custom search command `bucket_roller_queue` (`splunk-app/bin/`,
+  `commands.conf` + `searchbnf.conf`) delegates to the enqueue script; the
+  **Start Migration** dashboard view (SWF JS + Calaguard CSS) dispatches it.
+  State dir subdirs: `queue/ inprogress/ done/ failed/`.
+- Security posture: file-based on localhost only — no network listener, no
+  HTTP service, no tunnel/port-forward; nothing eval'd; worker re-validates.
+
+### Calaguard branding
+
+- Brand kit vendored into the repo (`brand/` + `splunk-app/appserver/static/`:
+  logos, ridge pattern, Archivo + JetBrains Mono fonts woff2 + OFL LICENSE,
+  token CSS). `calaguard.css` + `application.css` theme the app (snow ground,
+  granite ink, aubergine brand moments, ONE accent-red CTA per view, hairlines).
+- CLI banner + `--help`/`--version` carry the Calaguard line and attribution;
+  `--no-color`/`NO_COLOR` respected. README header/footer, LICENSE attribution
+  ("Copyright 2026 Calaguard"), top-level `NOTICE`, app `[launcher]`
+  (author=Calaguard, doc_url). German uses Swiss spelling.
+
+### Bug fixes vs v1
+
+- **`findIdxPath` leak (fixed).** In v1, `roll_hot_buckets` accumulated a
+  global `findIdxPath` across indexes without resetting it, and the final
+  monitor command printed whatever had leaked in (including paths of indexes
+  from previous runs/invocations). v2 builds a clean per-run list
+  (`RUN_INDEX_PATHS`) from the actually-selected indexes only.
+- **`$buckcount` uninitialized (fixed).** v1 summed per-index counts into an
+  unset variable and `count_legacy_buckets` echoed a running total per index
+  (plus a duplicate final echo), corrupting the total. v2: `count_legacy_buckets`
+  takes one index and returns its count; the caller sums into an initialized
+  `TOTAL_LEGACY`.
+- **Dead DEBUG comments removed** (v1 had commented-out `echo "DEBUG: ..."`
+  lines in both listing functions).
+- **Unused `shopt -s extglob` removed** (v1 enabled extglob in
+  `microwave_cold` but never used an extglob pattern; the `find -regex` there
+  was POSIX ERE anyway).
+- **Inconsistent GUID detection standardized (behavior change).** v1 listed
+  "non-clustered" indexes using an *unanchored* `grep -Eqv <uuid>` (any valid
+  UUID anywhere in the name disqualified the bucket), while appending used a
+  *suffix* regex (`_<guid>$`) — so listing and renaming disagreed on edge
+  cases. v2 defines one shared predicate, `is_legacy_bucket`: a bucket is
+  legacy iff its name matches `^(db|rb|tb)_` AND does **not** end with
+  `_<uuid>` (uuid = `[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}`).
+  Listing, counting, cold promotion, and renaming all use it.
+
+### Behavior changes vs v1
+
+- **Roll wait: blind `sleep 4` → polling `--roll-wait` (default 10s).** After
+  the roll-hot-buckets POST, v2 polls until no `hot_v1_*` directories remain
+  in the index's `db/` (documented non-clustered hot-bucket naming; the
+  polling technique is an inference from it — labeled in code with the doc
+  URL). On timeout it proceeds with a warning instead of failing.
+- **Cold promotion uses the shared predicate.** v1's `microwave_cold` moved
+  only `db_*` dirs via `find -regex`; v2 (`promote_cold`) moves every legacy
+  `db_*`/`rb_*`/`tb_*` dir from `colddb/`. On a standalone instance `colddb`
+  normally contains only `db_*`, so this is equivalent in practice.
+- **Concurrency lock.** v2 takes a `flock` on `/run/lock/bucket-roller.lock`
+  (fallback `/var/lock/bucket-roller.lock`) and fails fast if held. v1 had no
+  locking.
+- **`--yes` / config / env can skip the confirmation** (v1 always required
+  typing `yes`). Interactive default flow is unchanged.
+- **Exit semantics.** v2 uses `set -Eeuo pipefail` with ERR/EXIT traps:
+  failures log an ERROR event, release the lock, and log a final summary.
+- **Logs.** Same console + `[ts] [LEVEL] msg` file format as v1 (colors on
+  console only), plus optional HEC JSON events (below) and a `run_id`
+  printed at start.
+
+### New features
+
+- **Flags + config + env** with precedence flag > env (`BUCKET_ROLLER_*`) >
+  config file (`--config`, default `/etc/bucket-roller.conf`, safe key=value
+  parse, never eval'd) > default: `--dry-run`, `--index` (repeatable,
+  non-interactive), `--yes`, `--exclude` (repeatable), `--splunk-home`,
+  `--splunk-user`, `--splunk-group`, `--log-file`, `--lock-file`,
+  `--hec-url`, `--hec-token`, `--hec-index`, `--roll-wait`, `-m/--multi`,
+  `-h/--help`, `-V/--version`.
+- **`--dry-run`**: prints the full plan (rolls, cold promotions, renames,
+  stop/start, chown) and changes nothing — no Splunk stop, no renames, no
+  `colddb` moves.
+- **HEC logging**: per-event JSON POST to `<hec-url>/services/collector/event`
+  with a stable event schema and `run_id` correlation; best-effort (3 retries,
+  then WARN + continue); local log remains the source of truth.
+- **Splunk app** (`splunk-app/`, installs as `etc/apps/bucket_roller`):
+  Overview / Run History / Migration Progress / Setup dashboards and
+  `bin/setup_hec.sh` (idempotent index + HEC token creation via REST,
+  bash+curl only).
+- **Test harness** (`tests/run-tests.sh`): fixture-based tests for the legacy
+  predicate, index listing/exclusion, counting, dry-run immutability, rename
+  exactness, HEC JSON validity, shellcheck gate, XML well-formedness.
+
+### Migration notes from v1 (flag mapping)
+
+| v1 | v2 equivalent |
+|---|---|
+| (hardcoded `/opt/splunk`) | `--splunk-home` / `BUCKET_ROLLER_SPLUNK_HOME` / `splunk_home=` |
+| (hardcoded `/var/log/bucket_roller.log`) | `--log-file` / `BUCKET_ROLLER_LOG_FILE` / `log_file=` |
+| (interactive only) | `--index NAME` (repeatable) for non-interactive runs |
+| (always type `yes`) | `--yes` / `BUCKET_ROLLER_YES` / `yes=` |
+| (blind `sleep 4`) | `--roll-wait SECONDS` polling (default 10) |
+| (no exclusions control) | always-exclude list fixed; `--exclude NAME` adds more |
+| (no preview) | `--dry-run` |
+
+No config migration is required: v1 had no config file. If you scripted v1,
+note that v1's positional `-m` argument still works as `-m/--multi`, and v1
+exited non-zero on a declined confirmation (unchanged in v2).

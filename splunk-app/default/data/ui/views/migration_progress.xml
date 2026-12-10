@@ -1,0 +1,63 @@
+<form version="1.1" label="Bucket Roller Migration Progress" restartKeyNone="true">
+  <!--
+    Per-index migration progress via dbinspect.
+    dbinspect returns per-bucket fields including bucketId, path, index, state and
+    splunk_server (confirmed in the dbinspect search reference:
+    https://docs.splunk.com/Documentation/Splunk/9.4.2/SearchReference/Dbinspect).
+    A bucket is "migrated" when its directory path ends with the instance GUID
+    suffix _<uuid> (same predicate as the CLI's is_legacy_bucket helper).
+    NOTE: dbinspect reports on buckets as Splunk sees them; run it after the CLI
+    has restarted Splunk for current numbers.
+  -->
+  <row>
+    <panel>
+      <title>Migration progress by index</title>
+      <chart>
+        <search>
+          <query>| dbinspect
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats sum(migrated) as migrated, count as total by index
+| eval pct=round(migrated*100/total, 1)
+| sort -pct</query>
+          <earliest>-15m</earliest>
+          <latest>now</latest>
+          <refresh>60s</refresh>
+        </search>
+        <option name="charting.chart">bar</option>
+        <option name="charting.axisTitleX.text">% migrated</option>
+        <option name="drilldown">none</option>
+      </chart>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Per-index numbers</title>
+      <table>
+        <search>
+          <query>| dbinspect
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats sum(migrated) as migrated, count as total by index
+| eval pct=round(migrated*100/total, 1)
+| sort -pct</query>
+          <earliest>-15m</earliest>
+          <latest>now</latest>
+          <refresh>60s</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Cluster-peer replication monitor (from the CLI's final output)</title>
+      <html>
+        <p>After a migration run, the CLI prints a progress one-liner to run on a cluster
+        peer, plus this SPL for the search head to track non-replicated buckets
+        (v1 snippet, kept for compatibility):</p>
+        <pre>| dbinspect index=&lt;index&gt;
+| stats dc(splunk_server) AS indexer_count values(splunk_server) AS indexers values(index) AS indexes values(path) AS paths BY bucketId
+| where indexer_count = 2</pre>
+      </html>
+    </panel>
+  </row>
+</form>

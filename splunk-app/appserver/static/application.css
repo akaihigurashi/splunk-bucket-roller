@@ -1,0 +1,137 @@
+/* Bucket Roller app theme — Calaguard branding.
+ * Splunk auto-loads appserver/static/application.css for this app's pages.
+ * Tokens + @font-face come from css/calaguard.css (vendored brand kit).
+ * Rules: snow ground, granite ink, aubergine brand moments, ONE accent-red
+ * call-to-action per view, hairlines instead of shadows, modest radii,
+ * Archivo for UI/headings, JetBrains Mono for commands/log/config blocks.
+ * The ridge-contour pattern is decoration only (hero bands), never behind
+ * running text. */
+
+@import url("css/calaguard.css");
+
+/* ---- dashboard chrome ---- */
+body.br-app,
+.br-dashboard {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+}
+
+.br-dashboard h1, .br-dashboard h2, .br-dashboard h3,
+.dashboard-heading, .page-header h1 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  color: var(--brand);
+  letter-spacing: 0;
+}
+
+/* brand header band (logo + title) */
+.br-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-6);
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--line);
+}
+.br-header img.br-logo { height: 32px; width: auto; }
+.br-header .br-tagline {
+  color: var(--ink-muted);
+  font-size: 13px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+/* hero band with the ridge pattern (decoration only) */
+.br-hero {
+  background-color: var(--brand);
+  background-image: url("../img/calaguard-ridge-contours.svg");
+  background-repeat: no-repeat;
+  background-position: right bottom;
+  background-size: auto 100%;
+  color: var(--on-brand);
+  padding: var(--space-6);
+  border-radius: var(--radius-lg);
+}
+.br-hero h1, .br-hero h2 { color: var(--on-brand); margin: 0 0 var(--space-2); }
+.br-hero p { color: var(--brand-tint); margin: 0; }
+
+/* cards / panels: hairlines, no heavy shadows */
+.br-card,
+.dashboard-panel {
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  box-shadow: none;
+}
+
+/* code / SPL / command blocks */
+.br-dashboard code, .br-dashboard pre,
+code.br-mono, pre.br-mono {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  background: var(--surface-2);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+
+/* form controls */
+.br-dashboard select, .br-dashboard input[type="text"], .br-dashboard input[type="checkbox"] {
+  font-family: var(--font-sans);
+}
+.br-select {
+  min-width: 220px;
+  padding: var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+  color: var(--ink);
+}
+
+/* THE one call-to-action per view: accent red */
+.br-cta {
+  display: inline-block;
+  background: var(--accent);
+  color: var(--on-brand);
+  border: none;
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-6);
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 15px;
+  cursor: pointer;
+}
+.br-cta:hover { background: var(--accent-strong); }
+.br-cta:disabled { opacity: .5; cursor: default; }
+
+/* secondary (non-CTA) actions stay aubergine */
+.br-btn-secondary {
+  background: var(--brand);
+  color: var(--on-brand);
+  border: none;
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-4);
+  font-family: var(--font-display);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+/* warnings/failures: icon + word, never red alone */
+.br-status { display: flex; align-items: center; gap: var(--space-2); font-size: 14px; }
+.br-status .br-icon { font-weight: 700; }
+.br-status.br-ok .br-icon { color: var(--success); }
+.br-status.br-warn .br-icon { color: var(--warning); }
+.br-status.br-fail .br-icon { color: var(--accent-text); }
+
+/* job id / mono details */
+.br-mono { font-family: var(--font-mono); font-size: 13px; }
+
+/* footer */
+.br-footer {
+  border-top: 1px solid var(--line);
+  color: var(--ink-muted);
+  font-size: 12px;
+  padding: var(--space-4) var(--space-6);
+  background: var(--surface-1);
+}

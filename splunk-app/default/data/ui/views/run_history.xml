@@ -1,0 +1,48 @@
+<form version="1.1" label="Bucket Roller Run History" restartKeyNone="true">
+  <!--
+    Run history: events by action over time + per-run summary.
+    Field extraction via "| spath" (see overview.xml comment for the HEC event
+    schema rationale). run_id correlates all events of one CLI invocation.
+  -->
+  <row>
+    <panel>
+      <title>Events by action over time</title>
+      <chart>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath action
+| timechart count by action</query>          <earliest>-7d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="charting.chart">column</option>
+        <option name="drilldown">none</option>
+      </chart>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Runs grouped by run_id</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath
+| rex field=message "outcome=(?&lt;outcome&gt;[a-z]+)"
+| eval is_selected=if(action="index_selected", 1, null())
+| stats min(_time) as run_start max(_time) as run_last
+      sum(is_selected) as index_select_events
+      values(eval(if(action="run_end", outcome, null()))) as outcome
+      by run_id
+| eval run_start=strftime(run_start, "%Y-%m-%d %H:%M:%S"),
+       run_last=strftime(run_last, "%Y-%m-%d %H:%M:%S")
+| sort -run_start</query>
+          <earliest>-30d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+</form>

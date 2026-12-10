@@ -1,0 +1,104 @@
+/* Calaguard: generated from tokens.json */
+:root, [data-theme="light"] {
+  --bg: #faf8f7;
+  --surface-1: #ffffff;
+  --surface-2: #f6f1f5;
+  --ink: #1e0f1c;
+  --ink-muted: #5f5360;
+  --line: #e3d8e0;
+  --brand: #3a1030;
+  --brand-strong: #52184a;
+  --brand-tint: #ece0e9;
+  --brand-text: #3a1030;
+  --accent: #d8232a;
+  --accent-strong: #b31a20;
+  --accent-text: #d8232a;
+  --on-brand: #ffffff;
+  --success: #1d7348;
+  --warning: #94530a;
+  --aubergine-900: #260a20;
+  --aubergine-800: #3a1030;
+  --aubergine-700: #52184a;
+  --aubergine-500: #4d2a45;
+  --aubergine-300: #cdb8c8;
+  --aubergine-100: #ece0e9;
+  --aubergine-50: #f6f1f5;
+  --red-600: #d8232a;
+  --red-700: #b31a20;
+  --red-800: #86121a;
+  --red-500: #c21f26;
+  --red-400: #f25a60;
+  --granite-950: #1e0f1c;
+  --granite-900: #140a13;
+  --granite-850: #1e111c;
+  --granite-800: #2a1727;
+  --granite-700: #3e2a3b;
+  --granite-600: #5f5360;
+  --granite-300: #c2b3bf;
+  --granite-200: #e3d8e0;
+  --snow: #faf8f7;
+  --white: #ffffff;
+}
+[data-theme="dark"] {
+  --bg: #140a13;
+  --surface-1: #1e111c;
+  --surface-2: #2a1727;
+  --ink: #faf8f7;
+  --ink-muted: #c2b3bf;
+  --line: #3e2a3b;
+  --brand: #4d2a45;
+  --brand-strong: #cdb8c8;
+  --brand-tint: #2a1727;
+  --brand-text: #cdb8c8;
+  --accent: #d8232a;
+  --accent-strong: #f25a60;
+  --accent-text: #f25a60;
+  --on-brand: #ffffff;
+  --success: #5cc896;
+  --warning: #e9a24c;
+  --aubergine-900: #260a20;
+  --aubergine-800: #3a1030;
+  --aubergine-700: #52184a;
+  --aubergine-500: #4d2a45;
+  --aubergine-300: #cdb8c8;
+  --aubergine-100: #ece0e9;
+  --aubergine-50: #f6f1f5;
+  --red-600: #d8232a;
+  --red-700: #b31a20;
+  --red-800: #86121a;
+  --red-500: #c21f26;
+  --red-400: #f25a60;
+  --granite-950: #1e0f1c;
+  --granite-900: #140a13;
+  --granite-850: #1e111c;
+  --granite-800: #2a1727;
+  --granite-700: #3e2a3b;
+  --granite-600: #5f5360;
+  --granite-300: #c2b3bf;
+  --granite-200: #e3d8e0;
+  --snow: #faf8f7;
+  --white: #ffffff;
+}
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 16px;
+  --radius-icon: 22%;
+  --font-display: Archivo, "Helvetica Neue", Arial, sans-serif;
+  --font-sans: Archivo, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+@font-face { font-family: "Archivo"; src: url("../Fonts/archivo-latin-400-normal.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
+@font-face { font-family: "Archivo"; src: url("../Fonts/archivo-latin-500-normal.woff2") format("woff2"); font-weight: 500; font-style: normal; font-display: swap; }
+@font-face { font-family: "Archivo"; src: url("../Fonts/archivo-latin-600-normal.woff2") format("woff2"); font-weight: 600; font-style: normal; font-display: swap; }
+@font-face { font-family: "Archivo"; src: url("../Fonts/archivo-latin-700-normal.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("../Fonts/jetbrains-mono-latin-400-normal.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("../Fonts/jetbrains-mono-latin-500-normal.woff2") format("woff2"); font-weight: 500; font-style: normal; font-display: swap; }

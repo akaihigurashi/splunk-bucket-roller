@@ -1,0 +1,58 @@
+<form version="1.1" label="Bucket Roller Setup" restartKeyNone="true">
+  <!-- Static setup instructions; no searches in this view. -->
+  <row>
+    <panel>
+      <title>1. Install the app</title>
+      <html>
+        <p>Copy the <code>splunk-app/</code> directory from the repository to
+        <code>$SPLUNK_HOME/etc/apps/bucket_roller</code> on your search head (or deploy
+        it via bundle), then restart Splunk. The app appears in the Apps list as
+        <strong>Bucket Roller</strong>.</p>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>2. Create the logging index and HEC token</title>
+      <html>
+        <p>On the Splunk instance that will receive the events, run the bundled setup
+        script as the splunk user with admin credentials:</p>
+        <pre>sudo -u splunk $SPLUNK_HOME/etc/apps/bucket_roller/bin/setup_hec.sh \
+  --uri https://localhost:8089 --credentials admin:CHANGE_ME</pre>
+        <p>It creates the <code>bucket_roller</code> index (if missing) and an HEC token
+        named <code>bucket_roller</code> scoped to that index (if missing), and prints
+        the token. The script is idempotent and needs only bash + curl.</p>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>3. Install the CLI on each instance</title>
+      <html>
+        <p>Copy <code>bin/bucket-roller</code> to each standalone indexer / instance you
+        want to migrate (for example <code>/usr/local/bin/bucket-roller</code>, mode
+        0755). Requirements: bash, coreutils, findutils, grep/sed/awk; curl is optional
+        (HEC logging only).</p>
+        <p>Run <code>bucket-roller --help</code> for the full flag list, or configure
+        defaults in <code>/etc/bucket-roller.conf</code> (see
+        <code>conf/bucket-roller.conf.example</code> in the repository):</p>
+        <pre>sudo bucket-roller --hec-url https://splunk.example.com:8088 \
+  --hec-token &lt;token-from-setup_hec&gt; --hec-index bucket_roller --dry-run</pre>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Safety reminders</title>
+      <html>
+        <ul>
+          <li>The migration <strong>stops Splunk</strong> on the instance during renames. Take a backup or snapshot first.</li>
+          <li>Migrate <strong>one instance at a time</strong>.</li>
+          <li>Always run <code>--dry-run</code> first to preview planned actions.</li>
+          <li>HEC logging is best-effort: if Splunk/HEC is down, the local log file
+              (<code>/var/log/bucket_roller.log</code> by default) remains the source of truth.</li>
+        </ul>
+      </html>
+    </panel>
+  </row>
+</form>
