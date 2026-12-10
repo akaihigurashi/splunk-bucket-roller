@@ -1,5 +1,28 @@
 # Changelog
 
+## v2.6.4
+
+Stage-c options UX on Start Migration + Setup (wording only, no behavior
+change except the queue-link preload below):
+
+- **The queue link now actually preloads a DRY RUN:** the old wording claimed
+  the preloaded search "ends in -dry_run true semantics", but the anchor
+  omitted -dry_run entirely and the enqueue default is a REAL run
+  (dry_run=false). The anchor now preloads `| brqueue -index -dry_run true`,
+  so the safe path is the literal one; a REAL run stays a deliberate edit.
+- **Options reference restructured (Start Migration step 3):** grouped
+  sections (core / rehearsal / advanced), one plain-language line per option,
+  defaults + ranges inline (-roll_wait 10, -test_buckets 3 [1-50],
+  -test_events 200 [1-10000], auto-detect splunk_home), and the real-run
+  danger marked with icon + word (never color alone - brand rule).
+- **Setup actions, one line each:** grouped read-only (status = default
+  action, detect) vs creates (create_indexes, create_hec); create_hec states
+  plainly what it does (a LOCAL HEC input = extra ingest listener on this
+  instance; optional, not required). Stale "tick test mode" wording fixed to
+  the actual preloaded-search flow; safety reminder now names the preloaded
+  -dry_run true default. Button status slots kept as JS feedback targets
+  (ids unchanged); new .br-optgroup/.br-opts CSS uses existing brand tokens.
+
 ## v2.6.3
 
 - **brqueue / brsetup now actually dispatch on Splunk 9.2.1:** splunkd refuses

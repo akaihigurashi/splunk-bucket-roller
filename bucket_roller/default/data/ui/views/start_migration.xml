@@ -15,9 +15,11 @@
     QUEUE PATH (link-field and drilldown-link both render as inert TEXT on
     9.2.1 - live repro 2026-12-10 - so the action is a STATIC anchor, the
     same proven pattern the setup view uses): an html-panel link opens the
-    Search app preloaded with "| brqueue -index "; the operator types one
-    index from the list above and presses Run. A REAL run is a deliberate
-    edit (-dry_run false). The auto-spawned bucket-roller-worker (splunk
+    Search app preloaded with "| brqueue -index -dry_run true" - a DRY RUN
+    (the enqueue default WITHOUT -dry_run is a REAL run, so the preload makes
+    the safe path the literal one). The operator types one index from the
+    list above and presses Run; a REAL run is a deliberate edit (true ->
+    false, backup first). The auto-spawned bucket-roller-worker (splunk
     user) drains the queue directory; watch it on the progress view. No
     network listener involved anywhere.
 
@@ -41,7 +43,7 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v2.6.3</span>
+            <span class="br-nav-version">v2.6.4</span>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
@@ -91,13 +93,13 @@
     <panel>
       <title>2 - Queue a job: open the search, name the index, press Run</title>
       <html>
-        <p><a href="/app/search/search?q=%7C%20brqueue%20-index%20">Open the queue
-        search</a> - it preloads with <code class="br-mono">| brqueue -index </code>: type
-        one of the indexes above after <code class="br-mono">-index</code> and press
-        <strong>Run</strong> to enqueue ONE job. The preloaded form ends in
-        <code class="br-mono">-dry_run true</code> semantics until you edit it: for a REAL
-        run add <code class="br-mono">-dry_run false</code> deliberately (backup first, one
-        instance at a time). The auto-spawned worker drains the queue directory within
+        <p><a href="/app/search/search?q=%7C%20brqueue%20-index%20-dry_run%20true">Open the queue
+        search</a> - preloaded with <code class="br-mono">| brqueue -index -dry_run true</code>,
+        a DRY RUN: type one of the indexes above after <code class="br-mono">-index</code> and
+        press <strong>Run</strong> to enqueue ONE job. A dry run only previews the plan - it
+        changes nothing. For a REAL run change <code class="br-mono">true</code> to
+        <code class="br-mono">false</code> deliberately: backup or snapshot first, one
+        instance at a time. The auto-spawned worker drains the queue directory within
         seconds; follow it on
         <a href="/app/bucket_roller/migration_progress">progress</a> and
         <a href="/app/bucket_roller/run_history">run history</a>.</p>
@@ -106,15 +108,38 @@
   </row>
   <row>
     <panel>
-      <title>3 - Full options (plain SPL, no UI needed)</title>
+      <title>3 - Queue options (one line each, defaults inline)</title>
       <html>
-        <pre class="br-mono">| brqueue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true|false] [-roll_wait 15]
-          [-test_mode true] [-test_buckets 3] [-test_events 200] [-splunk_home /opt/splunk]</pre>
-        <p>Dry run = preview only. Test mode = rehearsal: seeds synthetic events into the
-        SELECTED existing index and rolls hot buckets so real legacy buckets exist; Splunk
-        is not stopped. Splunk base dir auto-detects when <code class="br-mono">-splunk_home</code>
-        is omitted. Jobs are files in the app queue directory; the worker moves them to
-        done/ (or failed/) and reports on the dashboards.</p>
+        <pre class="br-mono">| brqueue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true|false] [-roll_wait 10]
+  [-test_mode true] [-test_buckets 3] [-test_events 200] [-splunk_home /opt/splunk]</pre>
+        <div class="br-optgroup">
+          <h4>core</h4>
+          <ul class="br-opts">
+            <li><code class="br-mono">-index &lt;name&gt;</code> - the index to migrate. Repeat the flag per index. <strong>Required.</strong></li>
+            <li><span class="br-icon">(!)</span> <code class="br-mono">-dry_run true|false</code> - <strong>default false: a REAL run.</strong> A real run stops Splunk during the rename phase and renames live index data with no built-in undo. Keep <code class="br-mono">true</code> until you have a backup.</li>
+            <li><code class="br-mono">-roll_wait &lt;seconds&gt;</code> - max seconds to wait for hot buckets to roll before proceeding. Default 10.</li>
+            <li><code class="br-mono">-splunk_home &lt;path&gt;</code> - Splunk base dir. Default: auto-detect (environment, app location, <code class="br-mono">/opt/splunk</code>, running splunkd).</li>
+          </ul>
+        </div>
+        <div class="br-optgroup">
+          <h4>rehearsal (test mode)</h4>
+          <ul class="br-opts">
+            <li><code class="br-mono">-test_mode true|false</code> - default false. True seeds synthetic legacy buckets into the SELECTED existing index instead of migrating real data; Splunk is NOT stopped. Requires at least one <code class="br-mono">-index</code>.</li>
+            <li><code class="br-mono">-test_buckets &lt;n&gt;</code> - warm-bucket cycles to seed. Default 3 (range 1-50).</li>
+            <li><code class="br-mono">-test_events &lt;n&gt;</code> - synthetic events per cycle. Default 200 (range 1-10000).</li>
+          </ul>
+        </div>
+        <div class="br-optgroup">
+          <h4>advanced (usually leave alone)</h4>
+          <ul class="br-opts">
+            <li><code class="br-mono">-hec_url &lt;url&gt;</code> / <code class="br-mono">-hec_index &lt;name&gt;</code> - forward seeded events to a remote HEC collector. Default: on-instance ingestion (<code class="br-mono">splunk add oneshot</code>), zero configuration.</li>
+            <li><code class="br-mono">-state_dir &lt;path&gt;</code> - queue/state root. Default: <code class="br-mono">&lt;app&gt;/state</code>.</li>
+            <li>There is no <code class="br-mono">-hec_token</code> option by design: a token typed into a search would land in search history.</li>
+          </ul>
+        </div>
+        <p class="br-hint">Jobs are files in the queue directory; the auto-spawned worker
+        moves them to <code class="br-mono">done/</code> (or <code class="br-mono">failed/</code>)
+        within seconds and reports on the dashboards.</p>
       </html>
     </panel>
   </row>

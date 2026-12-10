@@ -22,7 +22,7 @@
             <a class="br-nav-pill active" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v2.6.3</span>
+            <span class="br-nav-version">v2.6.4</span>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
@@ -47,15 +47,29 @@
       <html>
         <div id="br-setup">
           <p>This app ships <strong>no index definitions</strong>. Create them here -
-          no config files, no tokens to copy:</p>
+          no config files, no tokens to copy. What each action does, one line each:</p>
+          <div class="br-optgroup">
+            <h4>read-only (safe)</h4>
+            <ul class="br-opts">
+              <li><code class="br-mono">status</code> - the default action: shows whether both indexes and the optional HEC input exist.</li>
+              <li><code class="br-mono">detect</code> - resolves the Splunk base dir (table below).</li>
+            </ul>
+          </div>
+          <div class="br-optgroup">
+            <h4>creates (idempotent)</h4>
+            <ul class="br-opts">
+              <li><code class="br-mono">create_indexes</code> - creates <code class="br-mono">bucket_roller</code> + <code class="br-mono">bucket_roller_snapshot</code> if missing. On an indexer cluster, create via your cluster process so the definition reaches all peers.</li>
+              <li><span class="br-icon">(!)</span> <code class="br-mono">create_hec</code> - creates a LOCAL HEC input <code class="br-mono">bucket_roller_app</code> (scoped to <code class="br-mono">bucket_roller</code>): an extra ingest listener on this instance. Optional - NOT required: ingestion defaults to on-instance <code class="br-mono">splunk add oneshot</code>, zero configuration. The CLI/worker auto-discover the token.</li>
+            </ul>
+          </div>
           <p>
             <button type="button" id="br-setup-indexes" class="br-cta">Create bucket_roller + bucket_roller_snapshot indexes</button>
           </p>
-          <p id="br-setup-status-indexes" class="br-status br-info"><span class="br-icon">(i)</span><span>Idempotent - shows the current status of both indexes. On an indexer cluster, create via your cluster process so the definition reaches all peers.</span></p>
+          <p id="br-setup-status-indexes" class="br-status br-info"><span class="br-icon">(i)</span><span>The result of the last create_indexes run appears here.</span></p>
           <p style="margin-top:12px;">
-            <button type="button" id="br-setup-hec" class="br-btn-secondary">Create local HEC token (optional - for remote forwarding)</button>
+            <button type="button" id="br-setup-hec" class="br-btn-secondary">Create local HEC input (optional - for remote forwarding)</button>
           </p>
-          <p id="br-setup-status-hec" class="br-status br-info"><span class="br-icon">(i)</span><span>Optional. Creates the input <code class="br-mono">bucket_roller_app</code> scoped to the <code class="br-mono">bucket_roller</code> index; the CLI/worker auto-discover its token. NOT required: event ingestion defaults to on-instance <code class="br-mono">splunk add oneshot</code> (zero configuration).</span></p>
+          <p id="br-setup-status-hec" class="br-status br-info"><span class="br-icon">(i)</span><span>The result of the last create_hec run appears here.</span></p>
           <p class="br-hint">No-JS route (this build strips &lt;script&gt;, so the buttons above
           may not respond): click an action link below - it opens the same command in a
           search - or run the SPL directly (same actions as the splunk user on the instance):</p>
@@ -98,10 +112,10 @@
         job is queued (Start Migration view, <code>| brqueue</code>,
         or a manual enqueue), a detached ONE-SHOT worker is auto-spawned - it
         drains the queue and exits; nothing stays resident.</p>
-        <p><strong>Test mode works out of the box:</strong> Start Migration →
-        tick <em>test mode</em>, pick an existing index, queue - synthetic
-        legacy buckets appear (ingestion via on-instance
-        <code class="br-mono">splunk add oneshot</code>; no configuration).
+        <p><strong>Test mode works out of the box:</strong> on Start Migration, open the
+        preloaded queue search (a dry run), add <code class="br-mono">-test_mode true</code>
+        after an existing index and press Run - synthetic legacy buckets appear (ingestion
+        via on-instance <code class="br-mono">splunk add oneshot</code>; no configuration).
         The dashboards populate from the same zero-config ingestion.</p>
         <p><em>Advanced (optional):</em> for remote HEC forwarding to a
         DIFFERENT collector, <code>hec_url</code>/<code>hec_token</code> may
@@ -119,7 +133,9 @@
         <ul>
           <li>The migration <strong>stops Splunk</strong> on the instance during renames. Take a backup or snapshot first.</li>
           <li>Migrate <strong>one instance at a time</strong>.</li>
-          <li>Always run <code>--dry-run</code> first to preview planned actions.</li>
+          <li>Queue a dry run first: the Start Migration link preloads
+              <code class="br-mono">-dry_run true</code>; the CLI equivalent is
+              <code>--dry-run</code>. A dry run previews the plan and changes nothing.</li>
           <li>Event ingestion is best-effort: the default is on-instance
               <code class="br-mono">splunk add oneshot</code>; while Splunk is
               stopped (or if delivery fails) events are spooled under

@@ -506,6 +506,21 @@ body.dashboard-dashboardpage,
   .dashboard-body .dashboard-cell:nth-child(7) { animation-delay: 0.41s; }
 }
 
+/* ---- v2.6.4 stage-c: grouped one-line options reference -------------------
+   Used by start_migration (queue options) and setup (brsetup actions): plain
+   language, defaults inline, danger marked with icon + word (never color
+   alone - brand rule). ------------------------------------------------------------------ */
+.br-optgroup { margin: var(--space-3) 0 0; }
+.br-optgroup h4 {
+  margin: 0 0 var(--space-2);
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  color: var(--brand-text);
+}
+.br-opts { margin: 0; padding-left: 18px; }
+.br-opts li { margin: 4px 0; font-size: 13.5px; line-height: 1.45; }
+.br-opts .br-icon { font-weight: 700; font-family: var(--font-mono); color: var(--warning); }
+
 /* ---- reduced motion: silence every animation/transition ----------------- */
 @media (prefers-reduced-motion: reduce) {
   .br-header::before, .br-hero::before, .br-hero-accent, .br-nav::before,
