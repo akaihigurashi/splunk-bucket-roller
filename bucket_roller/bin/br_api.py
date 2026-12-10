@@ -69,8 +69,13 @@ def _guard():
         if mode in ("standalone", "clustered", "unknown"):
             detail = out["detail"]
             try:
+                # M2 (v2.9.3): br_cluster_detail takes the MODE as $1 (the lib's
+                # case switch); without it every verdict fell through to the
+                # wildcard "could not be determined" text, contradicting the
+                # mode chip shown next to it.
                 d = subprocess.run(
-                    ["bash", "-c", 'source "$1"; br_cluster_detail', "bash", GUARD_LIB],
+                    ["bash", "-c", 'source "$1"; br_cluster_detail "$2"',
+                     "bash", GUARD_LIB, mode],
                     capture_output=True, text=True, timeout=10)
                 lines = [l for l in (d.stdout or "").splitlines() if l.strip()]
                 if lines:

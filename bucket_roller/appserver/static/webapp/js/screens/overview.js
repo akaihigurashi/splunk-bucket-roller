@@ -48,8 +48,7 @@
   };
 
   function map(d) {
-    var esc = window.BR.esc;
-    var idx = d.indexes.filter(function (r) { return r.index.charAt(0) !== "_"; });
+    var idx = d.indexes; // M1 (v2.9.3): server-side candidate policy is the source
     var s = D.sums(idx);
     var totalBytes = s.pendingBytes + s.migratedBytes;
     var pct = totalBytes ? (s.migratedBytes * 100 / totalBytes) : 0;

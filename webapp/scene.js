@@ -134,12 +134,17 @@
     });
   }
 
+  // M3 (v2.9.3, security): the mockup built this line's innerHTML from raw log
+  // fields; log messages carry arbitrary text (echoed command strings), so all
+  // three fields are escaped here. Deliberate deviation from the verbatim port.
+  function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+
   function audit(el,pool,max=3,interval=2800){
     const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
     let cur=0;
     function add(it,anim){const d=document.createElement("div");d.className="line";
       if(!anim||reduced)d.style.animation="none",d.style.opacity=1;
-      d.innerHTML=`<span class="t">${it[0]}</span>  <span class="r">${it[1]}</span>  ${it[2]}`;
+      d.innerHTML=`<span class="t">${esc(it[0])}</span>  <span class="r">${esc(it[1])}</span>  ${esc(it[2])}`;
       el.prepend(d);while(el.children.length>max)el.lastChild.remove();}
     pool.slice(0,max).forEach(it=>add(it,false));
     if(!reduced&&interval)setInterval(()=>{add(pool[cur%pool.length],true);cur++;},interval);

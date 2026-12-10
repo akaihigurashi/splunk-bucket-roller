@@ -33,12 +33,10 @@
         '<div class="meter"><i style="width:' + s.pct + '%"></i></div>' +
         '<div class="mlab"><span>0 GB</span><span>' + s.pct + '% moved · ' + s.remainGb + ' GB remain · ' + s.pending + ' buckets</span><span>' + s.totalGb + ' GB</span></div></section>' +
         '</div><div class="col">' +
-        '<section class="panel" style="animation-delay:.1s"><div class="ph"><h2>In-flight bucket</h2><span class="sub">one at a time</span></div>' +
+        '<section class="panel" style="animation-delay:.1s"><div class="ph"><h2>In-flight bucket</h2><span class="sub">last rename in the log tail</span></div>' +
         '<div class="kv"><span class="k">bucket</span><span class="v">' + window.BR.esc(s.inflight.bucket) + '</span></div>' +
-        '<div class="kv"><span class="k">size</span><span class="v">' + window.BR.esc(s.inflight.size) + '</span></div>' +
-        '<div class="kv"><span class="k">speed</span><span class="v">' + window.BR.esc(s.inflight.speed) + '</span></div>' +
-        '<div class="kv"><span class="k">est. finish</span><span class="v">' + window.BR.esc(s.inflight.finish) + '</span></div>' +
-        '<div class="kv"><span class="k">run</span><span class="v">' + window.BR.esc(s.runId || "-") + '</span></div></section>' +
+        '<div class="kv"><span class="k">run</span><span class="v">' + window.BR.esc(s.runId || "-") + '</span></div>' +
+        '<div class="hint" style="margin-top:8px">the CLI logs one "renamed &lt;b&gt; -&gt; &lt;b&gt;_&lt;guid&gt;" line per bucket (guid_append); size/speed/est-finish were mockup fiction and are gone - the log carries no such fields</div></section>' +
         '<section class="panel" style="animation-delay:.2s"><div class="ph"><h2>Flow</h2><span class="sub">filesystem scan</span></div>' +
         '<div class="flow"><div><div class="n">' + s.flowDb + '</div><div class="l">db/ legacy</div></div>' +
         '<span class="arrow">──→</span>' +
@@ -51,19 +49,25 @@
   };
 
   function map(d) {
-    var idx = d.indexes.filter(function (r) { return r.index.charAt(0) !== "_"; });
-    var s = D.sums(idx);
+    // M1 (v2.9.3): the server-side candidate policy is the single source - no
+    // client-side "_" filtering here anymore.
+    var s = D.sums(d.indexes);
     var total = s.legacyDb + s.legacyCold + s.migrated;
     var pending = s.legacyDb + s.legacyCold;
     var totalBytes = s.pendingBytes + s.migratedBytes;
     var pct = totalBytes ? (s.migratedBytes * 100 / totalBytes) : 0;
     var run = null;
-    var inflight = { bucket: "(no bucket in flight)", size: "-", speed: "-", finish: "-" };
+    // M4 (v2.9.3): the old /rolling bucket ... GB/ regex matched NOTHING the
+    // CLI writes. The real per-bucket line is guid_append's
+    // "renamed <b> -> <b>_<guid>" (bucket-roller:892); newest-first tail scan
+    // gives the last renamed bucket honestly (no invented size/speed/est).
+    var inflight = { bucket: "(no bucket in flight)" };
     for (var i = 0; i < d.audit.length; i++) {
-      var m = d.audit[i].msg.match(/rolling bucket (\S+) · ([0-9.]+ GB)/);
-      if (m) { inflight = { bucket: m[1], size: m[2], speed: "-", finish: "-" }; run = d.audit[i].runid; break; }
+      var m = d.audit[i].msg.match(/renamed (\S+) -> /);
+      if (m) { inflight = { bucket: m[1] }; if (d.audit[i].runid !== "-") run = d.audit[i].runid; break; }
     }
-    if (run === "-") run = d.runs.length ? d.runs[0].run_id : null;
+    // run stays null when the renamed line predates run ids: "-" is honest;
+    // substituting the newest run id would misattribute an old rename.
     return {
       pct: Math.round(pct * 10) / 10,
       movedGb: D.gb(s.migratedBytes), totalGb: D.gb(totalBytes),

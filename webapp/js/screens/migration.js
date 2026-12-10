@@ -95,7 +95,8 @@
   };
 
   function map(d) {
-    var idx = d.indexes.filter(function (r) { return r.index.charAt(0) !== "_"; })
+    // M1 (v2.9.3): server-side candidate policy is the single source of truth.
+    var idx = d.indexes.slice()
       .sort(function (a, b) { return b.legacy_db - a.legacy_db; });
     var guard = d.guard;
     var verdict = guard.mode === "standalone" ? "STANDALONE" : guard.mode === "clustered" ? "CLUSTERED" : "UNKNOWN";

@@ -1,5 +1,35 @@
 # Changelog
 
+## v2.9.3
+
+Audit fixes — correctness + security (read-only audit, file:line evidence):
+
+- **M1 candidate leak**: `br_logparse.scan_indexes` enumerated every dir under
+  `var/lib/splunk`; the SPA only skipped `_`, so service/app stores (osk3s,
+  siw, ame_default, defaultdb, fishbucket, hashDb, kvstore, modinputs,
+  persistentstorage, summarydb) and `audit` leaked into the candidate table as
+  zero-row junk / phantom totals (live lab: 202 "legacy" buckets, all from
+  service stores) while the queue allowlist disagreed. Fix server-side: only
+  dirs with a real `db/` or `colddb/`, minus `_` prefix and a new
+  `SERVICE_INDEXES` set that EXTENDS the queue's `SYSTEM_INDEXES` semantics;
+  client-side `_` filters removed (single source of truth). Harness test 52
+  mirrors the lab layout and fails pre-fix + guards queue/policy drift.
+- **M2 guard detail**: `br_api._guard` called `br_cluster_detail` without the
+  mode, so the lib's case fell to the wildcard and the detail line always said
+  "could not be determined" next to a confident mode chip. Mode is now passed
+  as `$2`; test 52 verifies detail-vs-verdict per mode via the lib's stub probe.
+- **M3 XSS**: `scene.js` `CalScene.audit` built innerHTML from raw log fields
+  (messages carry arbitrary text incl. echoed command strings). All three
+  fields escaped; test 52 pushes an XSS line through the real module under
+  node.
+- **M4 dead in-flight detection**: progress.js matched a mockup-fiction
+  regex (`rolling bucket <b> · <x> GB`) the CLI never writes. Now maps the
+  real per-bucket line (`renamed <b> -> <b>_<guid>`, bucket-roller:892)
+  newest-first from the audit tail; invented size/speed/est-finish fields
+  removed (the log carries none). Test 52 feeds real CLI output lines.
+
+Version bump 2.9.2 -> 2.9.3.
+
 ## v2.9.2
 
 Polish: the overview art screen no longer renders the mockup's own fixed art

@@ -38,6 +38,34 @@ def is_legacy_name(name):
     return bool(LEGACY_PREFIX_RE.match(name)) and not GUID_DIR_RE.search(name)
 
 
+# Candidate-index policy - THE single source of truth for what the webapp
+# offers as migration candidates (audit M1, v2.9.3): live lab showed service/
+# app stores (osk3s, siw, ame_default, defaultdb, fishbucket, hashDb, kvstore,
+# modinputs, persistentstorage, summarydb) and the audit index leaking into
+# the candidate table as zero-row junk / phantom totals, while the queue
+# allowlist (bucket-roller-enqueue SYSTEM_INDEXES + the "_" prefix rule)
+# disagreed. This set EXTENDS the queue's SYSTEM_INDEXES semantics with the
+# service stores; harness test 52 enforces that every member of the queue's
+# SYSTEM_INDEXES appears here (drift guard).
+SERVICE_INDEXES = frozenset([
+    # queue allowlist (bucket-roller-enqueue SYSTEM_INDEXES), verbatim:
+    "_internaldb", "audit", "_metrics", "_introspection", "_configtracker",
+    "_telemetry",
+    # Splunk service/app stores (live-lab leak list, v2.9.3 audit):
+    "osk3s", "osk3sdep", "siw", "ame_default", "defaultdb", "fishbucket",
+    "hashDb", "kvstore", "modinputs", "persistentstorage", "summarydb",
+])
+
+
+def is_candidate_index(name):
+    """Real user-data index? "_" prefix and SERVICE_INDEXES are never
+    candidates; everything else with a db/ or colddb/ dir is (scan_indexes
+    enforces the dir requirement)."""
+    if name.startswith("_"):
+        return False
+    return name not in SERVICE_INDEXES
+
+
 def parse_lines(text):
     """Log text -> [{ts: datetime|None, level, msg}] in file order."""
     out = []
@@ -229,14 +257,22 @@ def scan_indexes(splunk_db_dir):
         base = os.path.join(splunk_db_dir, idx)
         if not os.path.isdir(base):
             continue
+        # M1 (v2.9.3): server-side candidate policy - only indexes with a real
+        # db/ or colddb/ dir, minus "_" prefix and SERVICE_INDEXES (the queue
+        # allowlist's semantics, extended). Service stores used to leak in as
+        # zero-row junk / phantom totals.
+        if not is_candidate_index(idx):
+            continue
         rec = {"index": idx, "legacy_db": 0, "legacy_colddb": 0, "migrated": 0,
                "pending_bytes": 0, "migrated_bytes": 0}
+        found = False
         for sub, key in (("db", "legacy_db"), ("colddb", "legacy_colddb")):
             d = os.path.join(base, sub)
             try:
                 entries = os.listdir(d)
             except OSError:
                 continue
+            found = True
             for name in entries:
                 p = os.path.join(d, name)
                 if not os.path.isdir(p):
@@ -247,7 +283,8 @@ def scan_indexes(splunk_db_dir):
                 elif GUID_DIR_RE.search(name):
                     rec["migrated"] += 1
                     rec["migrated_bytes"] += _dir_bytes(p)
-        out.append(rec)
+        if found:
+            out.append(rec)
     return out
 
 

@@ -2874,7 +2874,9 @@ scan = {r["index"]: r for r in lp.scan_indexes(db)}
 m = scan["main"]
 assert (m["legacy_db"], m["legacy_colddb"], m["migrated"]) == (1, 1, 1), m
 assert m["pending_bytes"] == 20 and m["migrated_bytes"] == 10, m
-assert scan["_internal"]["legacy_db"] == 1, "system indexes stay raw (caller filters)"
+# v2.9.3 M1: service/system stores are excluded SERVER-side now (no caller
+# filter); "_" prefix + SERVICE_INDEXES never appear in the scan result.
+assert set(scan) == {"main"}, "M1 policy leak: %s" % sorted(scan)
 
 disk = lp.disk_free("/")
 assert set(disk) == {"pct", "tb", "gb"} and disk["pct"] >= 0, disk
@@ -2920,6 +2922,147 @@ PYEOF
 }
 
 run_test "51. webapp data layer: br_logparse fixtures + py gates + restmap/endpoint agreement + no-mock guard" test_webapp_data_layer
+
+# ----------------------------------------------------------------------------
+# Test 52: v2.9.3 audit fixes. M1 candidate policy against a fixture that
+# mirrors the LIVE lab layout (service stores + audit + "_" stores + two real
+# user indexes) - fails pre-fix; queue-allowlist drift guard; M2 guard detail
+# per mode via the lib's stub probe file; M3 scene.js audit escaping and M4
+# in-flight mapping exercised through the REAL webapp modules under node with
+# minimal DOM stubs (fixture log lines copied from actual CLI output).
+# ----------------------------------------------------------------------------
+test_audit_fixes_v293() {
+    command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary for scene/progress fixtures\n' >&2; return 1; }
+
+    # --- M1: lab-layout fixture (service stores leak pre-fix)
+    local fb="$TMPDIR_TEST/m1_db" q
+    q="$(sed -n 's/^SYSTEM_INDEXES=(\(.*\))$/\1/p' "$APP_DIR/bin/bucket-roller-enqueue" | tr -d '()')"
+    [[ -n "$q" ]] || { printf '  could not read SYSTEM_INDEXES from enqueue\n' >&2; return 1; }
+    python3 - "$APP_DIR/bin/br_logparse.py" "$fb" "$q" <<'PYEOF' || return 1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("br_logparse", sys.argv[1])
+lp = importlib.util.module_from_spec(spec); spec.loader.exec_module(lp)
+db = sys.argv[2]
+queue_set = sys.argv[3].split()
+# drift guard: the queue's SYSTEM_INDEXES semantics must be a subset of the
+# server-side policy set (single source of truth, extended - audit M1).
+for tok in queue_set:
+    assert tok in lp.SERVICE_INDEXES, "queue index %r missing from SERVICE_INDEXES" % tok
+assert lp.is_candidate_index("main") and lp.is_candidate_index("os")
+assert not lp.is_candidate_index("audit") and not lp.is_candidate_index("_internal")
+assert not lp.is_candidate_index("osk3s") and not lp.is_candidate_index("siw")
+
+# lab-layout mirror: service stores with legacy buckets, audit (queue
+# refuses), "_" stores, one index without db/colddb, two real user indexes.
+for d in ("summarydb/db/db_1700000001_1", "osk3s/db/db_1700000002_2",
+          "siw/colddb/db_1700000003_3", "fishbucket/db/db_1700000004_4",
+          "audit/db/db_1700000005_5", "_internal/db/db_1700000006_6",
+          "main/db/db_1700000010_1", "main/db/db_1700000011_A1B2C3D4-E5F6-7A8B-9C0D-EF1234567890",
+          "main/colddb/db_1700000012_2", "os/db/db_1700000020_3"):
+    os.makedirs(os.path.join(db, d))
+os.makedirs(os.path.join(db, "kvstore"))  # no db/ or colddb/ at all
+scan = {r["index"]: r for r in lp.scan_indexes(db)}
+assert set(scan) == {"main", "os"}, "M1 leak: %s" % sorted(scan)
+assert (scan["main"]["legacy_db"], scan["main"]["legacy_colddb"],
+        scan["main"]["migrated"]) == (1, 1, 1), scan["main"]
+assert scan["os"]["legacy_db"] == 1 and "kvstore" not in scan
+print("M1 candidate policy OK")
+PYEOF
+
+    # --- M2: guard detail must MATCH the verdict mode (stub probe file)
+    local p1="$TMPDIR_TEST/probe_standalone" p2="$TMPDIR_TEST/probe_clustered"
+    printf 'free license: license features gate\n' > "$p1"
+    printf '{"entries":[{"content":{"cluster_name":"lab-c1"}}]}\n' > "$p2"
+    BUCKET_ROLLER_CLUSTER_PROBE_FILE="$p1" python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+g = ba._guard()
+assert g["mode"] == "standalone", g
+assert "not part of an indexer cluster" in g["detail"], g
+print("M2 guard detail (standalone) OK")
+PYEOF
+    BUCKET_ROLLER_CLUSTER_PROBE_FILE="$p2" python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+g = ba._guard()
+assert g["mode"] == "clustered", g
+assert "indexer-cluster membership detected" in g["detail"], g
+print("M2 guard detail (clustered) OK")
+PYEOF
+
+    # --- M3: XSS line through scene.js audit must come out escaped (node)
+    "$node_bin" - "$REPO_ROOT/webapp/scene.js" <<'EOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+const captured = [];
+const ctx = {
+  window: {}, matchMedia: () => ({ matches: true }),
+  document: { createElement: () => ({ style: {}, className: "",
+    set innerHTML(v) { captured.push(v); } }) },
+};
+vm.runInNewContext(src, ctx);
+const el = { prepend(d) {}, children: { length: 0 }, lastChild: { remove() {} } };
+ctx.window.CalScene.audit(el, [["<script>alert(1)</script>", "r&b", "'x\"y"]], 3, 0);
+const html = captured.join("\n");
+if (html.includes("<script>") || html.includes("'x\"y")) {
+  console.error("M3 FAIL: unescaped XSS payload in audit line: " + html); process.exit(1);
+}
+if (!html.includes("&lt;script&gt;") || !html.includes("&#39;")) {
+  console.error("M3 FAIL: escaping not applied: " + html); process.exit(1);
+}
+console.log("M3 scene audit escaping OK");
+EOF
+
+    # --- M4: in-flight mapping from REAL CLI output lines (node)
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/progress.js" <<'EOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+const payload = {
+  indexes: [{ index: "main", legacy_db: 1, legacy_colddb: 0, migrated: 0,
+              pending_bytes: 10, migrated_bytes: 0 }],
+  runs: [{ run_id: "br_x", status: "ok" }],
+  audit: [
+    { t: "17:10:14", level: "info", runid: "-", msg: "test-mode rehearsal complete; total_legacy_buckets=3" },
+    { t: "17:10:13", level: "info", runid: "br_20261210_083102_c91e",
+      msg: "renamed db_1796922611_1 -> db_1796922611_1_A1B2C3D4-E5F6-7A8B-9C0D-EF1234567890" },
+  ],
+};
+const ctx = {
+  window: {},
+  Promise,
+  BRData: null,
+};
+ctx.window.BRData = {
+  api: () => Promise.resolve(payload), gb: (b) => (b / 1e9).toFixed(1),
+  sums: (ix) => ({ legacyDb: 1, legacyCold: 0, migrated: 0, pendingBytes: 10, migratedBytes: 0 }),
+};
+ctx.window.BR = { esc: (s) => String(s) };
+vm.runInNewContext(src, ctx);
+ctx.window.BRScreens.progress.load().then((s) => {
+  if (s.inflight.bucket !== "db_1796922611_1") {
+    console.error("M4 FAIL: in-flight bucket = " + s.inflight.bucket); process.exit(1);
+  }
+  if (s.runId !== "br_20261210_083102_c91e") {
+    console.error("M4 FAIL: run id = " + s.runId); process.exit(1);
+  }
+  if (s.inflight.size !== undefined || s.inflight.speed !== undefined) {
+    console.error("M4 FAIL: placeholder fields survived"); process.exit(1);
+  }
+  console.log("M4 in-flight mapping OK");
+}).catch((e) => { console.error("M4 FAIL: " + e); process.exit(1); });
+EOF
+
+    return 0
+}
+
+run_test "52. audit fixes v2.9.3: M1 lab-layout candidate policy + drift guard, M2 guard detail, M3 XSS escape, M4 in-flight mapping" test_audit_fixes_v293
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
