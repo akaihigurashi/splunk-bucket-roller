@@ -1,7 +1,7 @@
 <form version="1.1" label="Bucket Roller Setup" restartKeyNone="true">
   <!-- v2.6.0: UI-only setup (steer 4) - ZERO manual file edits. The buttons
        drive the browser session's REST; the SPL snippet below runs the very
-       same actions on-instance via the bucket_roller_setup search command
+       same actions on-instance via the brsetup search command
        (the no-JS path - Splunk 9.2 strips <script> from Simple XML panels,
        verified live). Branding via the inline <style> @import channel (see
        overview.xml note) + aubergine band. -->
@@ -60,15 +60,15 @@
           may not respond): click an action link below - it opens the same command in a
           search - or run the SPL directly (same actions as the splunk user on the instance):</p>
           <p>
-            <a class="br-btn-secondary" href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20create_indexes">run create_indexes in search</a>
-            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20create_hec">run create_hec in search</a>
-            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20status">run status in search</a>
-            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20detect">run detect in search</a>
+            <a class="br-btn-secondary" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20create_indexes">run create_indexes in search</a>
+            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20create_hec">run create_hec in search</a>
+            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20status">run status in search</a>
+            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20detect">run detect in search</a>
           </p>
-          <pre class="br-mono">| bucket_roller_setup -action status
-| bucket_roller_setup -action create_indexes
-| bucket_roller_setup -action create_hec
-| bucket_roller_setup -action detect</pre>
+          <pre class="br-mono">| brsetup -action status
+| brsetup -action create_indexes
+| brsetup -action create_hec
+| brsetup -action detect</pre>
           <script src="/static/app/bucket_roller/js/setup.js"></script>
         </div>
       </html>
@@ -79,7 +79,7 @@
       <title>Detected Splunk base dir (server-side, refreshed on load)</title>
       <table>
         <search>
-          <query>| bucket_roller_setup -action detect</query>
+          <query>| brsetup -action detect</query>
           <earliest>0</earliest>
           <latest></latest>
         </search>
@@ -95,7 +95,7 @@
         no systemd unit, no cron. Runtime files (<code>conf/</code>,
         <code>log/</code>, <code>state/</code>) are created under
         <code>$SPLUNK_HOME/etc/apps/bucket_roller/</code> on first run. When a
-        job is queued (Start Migration view, <code>| bucket_roller_queue</code>,
+        job is queued (Start Migration view, <code>| brqueue</code>,
         or a manual enqueue), a detached ONE-SHOT worker is auto-spawned - it
         drains the queue and exits; nothing stays resident.</p>
         <p><strong>Test mode works out of the box:</strong> Start Migration →

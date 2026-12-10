@@ -123,11 +123,11 @@ systemd unit, no cron, no apt-style OS integration.
    bucket_roller_snapshot indexes* (idempotent; on an indexer cluster use
    your cluster process so the definition reaches all peers). No-JS/CLI
    equivalent, same actions as the splunk user on the instance:
-   `| bucket_roller_setup -action create_indexes`. The app ships **no index
+   `| brsetup -action create_indexes`. The app ships **no index
    definitions** and no retention guess — retention is operator policy.
 
 3. **Optional: local HEC input for remote forwarding.** Also from the Setup
-   view (*Create local HEC token*) or `| bucket_roller_setup -action
+   view (*Create local HEC token*) or `| brsetup -action
    create_hec`: creates the input `bucket_roller_app` scoped to
    `bucket_roller`; the CLI/worker **auto-discover** its token — nothing to
    copy, no config file. NOT required: event ingestion defaults to
@@ -136,7 +136,7 @@ systemd unit, no cron, no apt-style OS integration.
    or `--hec-url`/`--hec-token` for a DIFFERENT remote collector.
 
 That is the whole install. The worker is **auto-spawned**: every time a job
-is queued (Start Migration view, the `bucket_roller_queue` search command, or
+is queued (Start Migration view, the `brqueue` search command, or
 a manual enqueue), `bucket_roller-enqueue` launches a detached one-shot
 worker that drains the queue and exits — nothing stays resident. Runtime
 files are created under the app folder on first run: `conf/` (config) ·
@@ -346,7 +346,7 @@ Migration Progress (`dbinspect`-based, replication-complete verdict),
 **Audit Trail**, and Setup. See
 [docs/app.md](docs/app.md).
 
-The **Start Migration** view and the `bucket_roller_queue` search command let
+The **Start Migration** view and the `brqueue` search command let
 the app queue migrations without any sudo: they run as the splunk user and
 write a job file into a local state/queue directory
 (`--state-dir`, default `<app dir>/state`; subdirs `queue/ inprogress/

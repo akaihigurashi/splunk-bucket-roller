@@ -3,7 +3,7 @@
 #
 # Runs UNPRIVILEGED (as the Splunk user): NO sudo, NO root check, by design -
 # the standard deployment needs no elevation at all. The Splunk app's
-# "Start Migration" view and the bucket_roller_queue search command delegate
+# "Start Migration" view and the brqueue search command delegate
 # here so there is exactly ONE enqueue implementation.
 #
 # The job is a JSON file in <state-dir>/queue/ that bin/bucket-roller-worker
@@ -227,7 +227,7 @@ main() {
 
     # Validate options.
     [[ "$JOB_ROLL_WAIT" =~ ^[0-9]+$ ]] || { echo "ERROR: --roll-wait must be a non-negative integer, got '$JOB_ROLL_WAIT'" >&2; exit 2; }
-    # v2.6.0 test-mode knobs (same policy as the CLI / bucket_roller_queue).
+    # v2.6.0 test-mode knobs (same policy as the CLI / brqueue).
     if [[ $JOB_TEST_MODE -eq 1 ]]; then
         if ! { [[ "$JOB_TEST_BUCKETS" =~ ^[1-9][0-9]*$ ]] && [[ "$JOB_TEST_BUCKETS" -le 50 ]]; }; then
             echo "ERROR: --test-buckets must be an integer 1..50, got '$JOB_TEST_BUCKETS'" >&2; exit 2

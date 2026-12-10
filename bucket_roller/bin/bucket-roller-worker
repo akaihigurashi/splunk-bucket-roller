@@ -8,7 +8,7 @@
 # ever used via the CLI's optional --as-root edge-case path.
 #
 # v2.5.0: NO OS INTEGRATION - this worker is AUTO-SPAWNED by
-# bin/bucket-roller-enqueue (called by the app's bucket_roller_queue search
+# bin/bucket-roller-enqueue (called by the app's brqueue search
 # command after it writes the job file; manual enqueues work too). The spawn
 # is detached (setsid + nohup, output to <app dir>/log/worker.log) and
 # ONE-SHOT: it drains the queue, then exits - nothing stays resident. No

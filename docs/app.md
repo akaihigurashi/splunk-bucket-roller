@@ -2,7 +2,7 @@
 
 The `bucket_roller/` folder installs as a Splunk app and provides the
 dashboards (including the **Start Migration** queue bridge), the
-`bucket_roller_queue` custom search command, and Calaguard branding for the
+`brqueue` custom search command, and Calaguard branding for the
 `bucket-roller` CLI's HEC logging.
 
 **Positioning:** the app is the PRIMARY way to start and monitor migrations;
@@ -84,7 +84,7 @@ worker state files) ends up `splunk:splunk`-owned — best effort, never fatal.
 ## Index + optional HEC setup (UI-only, zero file edits)
 
 The app ships **no index definitions** — create them from the app itself
-(**Setup view** buttons, or the `bucket_roller_setup` search command as the
+(**Setup view** buttons, or the `brsetup` search command as the
 splunk user on the instance; both idempotent):
 
 | Index | Purpose | When |
@@ -96,9 +96,9 @@ Setup actions (Setup view buttons == SPL below; no config files, no tokens
 to copy):
 
 ```
-| bucket_roller_setup -action status
-| bucket_roller_setup -action create_indexes
-| bucket_roller_setup -action create_hec     (OPTIONAL)
+| brsetup -action status
+| brsetup -action create_indexes
+| brsetup -action create_hec     (OPTIONAL)
 ```
 
 On an indexer cluster, create indexes via your cluster process so the
@@ -236,7 +236,7 @@ fallback/legacy interface; the app starts migrations.
 - Index multi-select populated from `| dbinspect` (via splunkjs SearchManager),
   dry-run checkbox (default on), and ONE accent-red **Queue Migration** CTA
   (brand rule: a single CTA per view) that dispatches
-  `| bucket_roller_queue -index ... [-dry_run true]`.
+  `| brqueue -index ... [-dry_run true]`.
 - Shows the returned `job_id` + links to Run History / Migration Progress, and
   a "job status" panel reading recent `bucket_roller:cli` events for the
   `job_id` (worker emits `job_start`/`job_step`/`job_end`).
@@ -264,7 +264,7 @@ fallback/legacy interface; the app starts migrations.
 > re-run's `splunk stop` on an already-stopped instance is covered by the
 > worker's `ensure_splunk_up` net.
 
-## Custom search command: `bucket_roller_queue`
+## Custom search command: `brqueue`
 
 - Executable: `bucket_roller/bin/bucket_roller_queue` (bash; Splunk runs
   `bin/<cmd>` with the command's arguments as argv, as the splunk user).
@@ -276,7 +276,7 @@ fallback/legacy interface; the app starts migrations.
 - **bin/ safety (v2.5.0):** the app's `bin/` also carries the CLI, enqueue
   and worker executables. They are INERT as search commands: registration is
   stanza-driven — only stanzas in `commands.conf` become commands, and this
-  app declares exactly ONE (`[bucket_roller_queue]`, explicit `filename`).
+  app declares exactly ONE (`[brqueue]`, explicit `filename`).
   Verified against the commands.conf spec ("Each stanza represents a search
   command"; `filename` is looked for in the app's `bin/`):
   <https://docs.splunk.com/Documentation/Splunk/latest/Admin/Commandsconf>.
@@ -285,7 +285,7 @@ fallback/legacy interface; the app starts migrations.
     and <https://help.splunk.com/en/splunk-enterprise/administer/admin-manual/10.6/configuration-file-reference/10.6.0-configuration-file-reference/commands.conf>
   - searchbnf.conf: <https://help.splunk.com/en/splunk-enterprise/administer/admin-manual/9.1/configuration-file-reference/9.1.0-configuration-file-reference/searchbnf.conf>
   - custom search commands (developer guide): <https://dev.splunk.com/enterprise/docs/devtools/customsearchcommands>
-- Usage: `| bucket_roller_queue -index main [-index web] [-dry_run true] [-roll_wait 15] [-splunk_home /opt/splunk]`.
+- Usage: `| brqueue -index main [-index web] [-dry_run true] [-roll_wait 15] [-splunk_home /opt/splunk]`.
   It parses `-index` (repeatable) / `-dry_run` / `-roll_wait` / `-splunk_home`
   and delegates to `bin/bucket-roller-enqueue` (ONE enqueue implementation —
   validation, job schema, queue writing). Output rows: `job_id <TAB> status`

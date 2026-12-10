@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bucket_roller_setup - custom Splunk search command: app setup from the UI.
+# brsetup - custom Splunk search command: app setup from the UI.
 #
 # v2.6.0 (steer 4): setup must require ZERO manual file edits. This command
 # runs as the splunk user on the instance and talks to the LOCAL management
@@ -18,10 +18,10 @@
 #                    ingestion (`splunk add oneshot`).
 #
 # SPL usage:
-#   | bucket_roller_setup                      (status)
-#   | bucket_roller_setup -action create_indexes
-#   | bucket_roller_setup -action create_hec
-#   | bucket_roller_setup -action status
+#   | brsetup                      (status)
+#   | brsetup -action create_indexes
+#   | brsetup -action create_hec
+#   | brsetup -action status
 #
 # The Setup view's buttons call the same actions (browser-session REST or
 # this command via search); the SPL snippet on the view is the no-JS path.
@@ -116,7 +116,7 @@ command -v curl >/dev/null 2>&1 || { row error missing_curl "curl is required fo
 if [[ "$action" == "status" ]]; then
     for i in "${idx_list[@]}"; do
         if index_exists "$i"; then row "$i" present "index exists"
-        else row "$i" missing "NOT created yet - run: | bucket_roller_setup -action create_indexes"; fi
+        else row "$i" missing "NOT created yet - run: | brsetup -action create_indexes"; fi
     done
     hec_body="$(rest_get "/services/data/inputs/http?count=1000" 2>/dev/null || true)"
     if printf '%s' "$hec_body" | grep -q "$hec_input"; then

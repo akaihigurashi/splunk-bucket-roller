@@ -3,7 +3,7 @@
  * v2.6.0 fast-ship: the view is FULLY functional without JS - index choice is
  * a search-populated Simple XML multiselect, the options are form inputs, and
  * the queue action is the form Submit button whose panel search runs
- * `| bucket_roller_queue ...` gated by an explicit ARM checkbox (verified live
+ * `| brqueue ...` gated by an explicit ARM checkbox (verified live
  * on Splunk 9.2.1, whose sanitizer STRIPS <script> from Simple XML).
  *
  * This file is therefore PROGRESSIVE ENHANCEMENT ONLY:

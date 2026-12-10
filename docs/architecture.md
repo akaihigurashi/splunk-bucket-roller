@@ -17,7 +17,7 @@ details under Security posture).
 queue → worker → CLI) is the primary interface; the CLI is the engine and
 the fallback/legacy path for headless instances or troubleshooting.
 
-- app (`bucket_roller/`) + `bucket_roller_queue` search command + `bin/bucket-roller-enqueue`:
+- app (`bucket_roller/`) + `brqueue` search command + `bin/bucket-roller-enqueue`:
   unprivileged (splunk), write job files only.
 - `bin/bucket-roller-worker`: unprivileged (splunk), **auto-spawned** by the
   enqueue as a detached one-shot drain (setsid + nohup), invokes the CLI,
@@ -82,8 +82,8 @@ the fallback/legacy path for headless instances or troubleshooting.
  splunk user (unprivileged)                    splunk user (unprivileged worker)
  +------------------------------+              +---------------------------------+
  | Start Migration view (SWF)   |              | bucket-roller-worker            |
- |   | bucket_roller_queue ...  |   queue/     |   AUTO-SPAWNED one-shot --once  |
- | bucket_roller_queue (CSC)    |--job JSON-->|   (setsid+nohup by enqueue;      |
+ |   | brqueue ...  |   queue/     |   AUTO-SPAWNED one-shot --once  |
+ | brqueue (CSC)    |--job JSON-->|   (setsid+nohup by enqueue;      |
  | bucket-roller-enqueue        |--spawn----->|    drains, then exits)           |
  |   (ONE enqueue implementation)|             |   1. re-validate job file        |
  +------------------------------+              |   2. flock -> queue->inprogress |

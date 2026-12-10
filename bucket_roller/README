@@ -3,7 +3,7 @@
 Splunk app supporting the `bucket-roller` CLI: dashboards for run history,
 migration progress (replication-complete verdict), the audit trail, and setup
 instructions, plus the **Start Migration** queue bridge (custom search command
-`bucket_roller_queue`) and Calaguard branding.
+`brqueue`) and Calaguard branding.
 
 Install: copy this directory to `$SPLUNK_HOME/etc/apps/bucket_roller` on the
 search head (or deploy via bundle), then restart Splunk.
@@ -17,7 +17,7 @@ in the repository.
 Queue bridge: automatic — the enqueue auto-spawns `bin/bucket-roller-worker`
 as a detached ONE-SHOT drain (splunk user, no root, nothing stays resident;
 no systemd/cron). It drains the job queue that the Start Migration view /
-`| bucket_roller_queue` search command fills. Everything is file-based on
+`| brqueue` search command fills. Everything is file-based on
 localhost; no network listener is involved.
 
 Self-contained caveat: runtime files (`conf/ log/ state/`) live INSIDE

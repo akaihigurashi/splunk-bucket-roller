@@ -18,8 +18,8 @@
  *
  * DEGRADATION: Splunk 9.2 strips <script> from Simple XML html panels
  * (verified live), so on such builds the buttons are inert - the view then
- * shows the equivalent SPL snippet (`| bucket_roller_setup ...`), which runs
- * the very same actions on-instance via the bucket_roller_setup search
+ * shows the equivalent SPL snippet (`| brsetup ...`), which runs
+ * the very same actions on-instance via the brsetup search
  * command. The SPL path is the source of truth; the buttons are a convenience.
  *
  * Brand rules honored: ONE accent-red CTA per view (create indexes); the HEC

@@ -621,7 +621,7 @@ test_conf_wellformed() {
     # v2.5.0: bin/ now carries ALL FOUR executables (CLI, enqueue, worker,
     # CSC) - the app folder is the whole product; the extra executables are
     # inert as search commands (registration is stanza-driven, commands.conf
-    # declares only [bucket_roller_queue]).
+    # declares only [brqueue]).
     local confs bins
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
     assert_eq "$confs" "app.conf commands.conf savedsearches.conf searchbnf.conf " "shipped conf files" || return 1
@@ -652,8 +652,8 @@ def parse(path):
 # commands/searchbnf: the custom search command stanza must exist.
 for path in sys.argv[1:3]:
     st = parse(path)
-    if 'bucket_roller_queue' not in st:
-        raise SystemExit('missing [bucket_roller_queue] stanza in ' + path)
+    if 'brqueue' not in st:
+        raise SystemExit('missing [brqueue] stanza in ' + path)
 
 # savedsearches.conf: the replication-snapshot schedule must exist and carry
 # the documented keys (enableSched/cron_schedule/search with | collect).
@@ -2023,7 +2023,7 @@ run_test "35. post-CLI contention requeue (race fix, not failed/)" test_worker_c
 run_test "36. mv-failure guards (explicit rc, no silent orphans)" test_worker_mv_failure_guards
 
 # ----------------------------------------------------------------------------
-# Test 37: bucket_roller_setup CSC - action validation + status rows
+# Test 37: brsetup CSC - action validation + status rows
 # ----------------------------------------------------------------------------
 test_setup_csc() {
     local out rc fx
@@ -2146,7 +2146,7 @@ EOF
     return 0
 }
 
-run_test "37. bucket_roller_setup CSC (actions + status)"        test_setup_csc
+run_test "37. brsetup CSC (actions + status)"        test_setup_csc
 run_test "38. CSC test-mode validation + job schema"             test_csc_testmode_validation
 run_test "39. worker test-mode argv passthrough + re-validation" test_worker_testmode_argv
 
@@ -2411,22 +2411,28 @@ run_test "43. resolve_splunk_home order + validation + error text" test_splunk_h
 test_jsfree_view_controls() {
     local sm="$APP_DIR/default/data/ui/views/start_migration.xml"
     local su="$APP_DIR/default/data/ui/views/setup.xml"
-    grep -q '<input type="multiselect" token="br_idx"' "$sm" || { printf '  no multiselect index input\n' >&2; return 1; }
-    grep -q '<fieldForLabel>idx</fieldForLabel>' "$sm" || { printf '  no fieldForLabel on populating search\n' >&2; return 1; }
-    grep -q '<input type="checkbox" token="br_arm"' "$sm" || { printf '  no ARM checkbox\n' >&2; return 1; }
-    grep -q 'submitButton="true"' "$sm" || { printf '  no Submit button fieldset\n' >&2; return 1; }
-    grep -qF 'where br_arm="true" | bucket_roller_queue $br_idx$' "$sm" || { printf '  ARM-gated queue panel search missing\n' >&2; return 1; }
-    # the queue search must NOT run on page load un-armed (arm default false)
-    grep -q '<default>false</default>' "$sm" || { printf '  arm/dry defaults missing\n' >&2; return 1; }
-    grep -q 'href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20create_indexes"' "$su" \
+    local v
+    # RENDERER CRASH GUARD (live repro 2026-12-10, Splunk 9.2.1): Simple-XML
+    # <fieldset>/<input> form controls make the client dashboard renderer throw
+    # "Already have instance with id: submit" mid-materialization -> the view
+    # stays on "Loading..." forever. Verified with and without submitButton=
+    # true; the crash is the form-control machinery itself. NO view may ship
+    # fieldset form controls until a non-crashing mechanism is proven live.
+    for v in "$APP_DIR"/default/data/ui/views/*.xml; do
+        grep -q '<fieldset' "$v" \
+            && { printf '  %s ships <fieldset> form controls (9.2.1 renderer crash)\n' "$v" >&2; return 1; }
+    done
+    grep -q 'brqueue' "$sm" || { printf '  start_migration no longer references the brqueue command\n' >&2; return 1; }
+    grep -q 'js/start_migration.js' "$sm" || { printf '  start_migration lost its progressive-enhancement script\n' >&2; return 1; }
+    grep -q 'href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20create_indexes"' "$su" \
         || { printf '  setup create_indexes link missing\n' >&2; return 1; }
-    grep -q 'href="/en-US/app/search/search?q=%7C%20bucket_roller_setup%20-action%20detect"' "$su" \
+    grep -q 'href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20detect"' "$su" \
         || { printf '  setup detect link missing\n' >&2; return 1; }
-    grep -q '| bucket_roller_setup -action detect' "$su" || { printf '  setup detect panel search missing\n' >&2; return 1; }
+    grep -q '| brsetup -action detect' "$su" || { printf '  setup detect panel search missing\n' >&2; return 1; }
     return 0
 }
 
-run_test "44. JS-free view controls (multiselect + ARM queue + setup links)" test_jsfree_view_controls
+run_test "44. view renderer safety (no fieldset forms) + queue wiring + setup links" test_jsfree_view_controls
 
 # ----------------------------------------------------------------------------
 # Test 46: tile-SPL / event-builder field contract (steer 2026-12-10): every
