@@ -29,7 +29,7 @@
       // rendered - the SPA shell's fixed #nav is the single chrome on every
       // route (shell deviation); stacking both showed two wordmarks live.
       return '<div class="st s1"><div class="num" data-count="' + s.legacyDb + '">0</div><div class="cap">legacy buckets on the path · db/</div></div>' +
-        '<div class="st s2"><div class="num" data-count="' + s.runs + '">0</div><div class="cap">runs recorded · ' + s.failed + ' failed</div></div>' +
+        '<div class="st s2"><div class="num" data-count="' + s.runs + '">0</div><div class="cap">runs recorded · ' + s.failed + ' failed ' + s.sourceBadge + '</div></div>' +
         '<div class="st s3">' +
         '<svg viewBox="0 0 52 52" aria-hidden="true">' +
         '<circle class="ring-track" cx="26" cy="26" r="21" fill="none" stroke-width="4"/>' +
@@ -70,6 +70,7 @@
       legacyDb: s.legacyDb,
       runs: d.runs.length,
       failed: d.runs.filter(function (r) { return r.status === "err"; }).length,
+      sourceBadge: d.read_source === "index" ? '<span class="chip ok">INDEX</span>' : '<span class="chip warn">LOCAL CACHE</span>',
       pct: Math.round(pct * 10) / 10,
       movedGb: D.gb(s.migratedBytes),
       totalGb: D.gb(totalBytes),
