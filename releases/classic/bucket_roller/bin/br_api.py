@@ -409,11 +409,30 @@ def _idx_transport(session_key):
     return ec.RestTransport(splunk_home=home, auth=auth, mgmt_uri=uri, deadline_s=30)
 
 
+def _scalar(v):
+    """Coerce a Splunk JSON field value to a scalar BEFORE parsing. Splunk can
+    hand back multi-value fields as lists - the AUDIT_SPL spath double-
+    extraction repeats the envelope `time` per event{} recursion, so live
+    rows arrive as ["1796994642", "1796994642"] (v3.0.9 browser E2E F1: the
+    list fell through float() with a swallowed TypeError and the isinstance
+    str check skipped it -> every timestamp rendered "--:--"). Take the FIRST
+    element; an empty list coerces to None (never a fabricated time)."""
+    while isinstance(v, (list, tuple)):
+        if not v:
+            return None
+        v = v[0]
+    return v
+
+
 def _parse_evt_time(row):
     """Event time -> datetime|None. Prefers the event's own epoch `time` field
-    (HEC), falls back to Splunk `_time` (epoch number OR ISO8601 string)."""
+    (HEC), falls back to Splunk `_time` (epoch number OR human string). Splunk
+    JSON renders `_time` as "YYYY-MM-DD HH:MM:SS.mmm UTC" (space separator,
+    millisecond part, " UTC" suffix) - no format matched it pre-v3.0.9, so
+    index-mode timestamps all rendered "--:--" (F1). Multi-value list payloads
+    are normalized to their first element first."""
     for key in ("time", "_time"):
-        v = row.get(key)
+        v = _scalar(row.get(key))
         if v is None or v == "":
             continue
         try:
@@ -424,12 +443,14 @@ def _parse_evt_time(row):
             try:
                 return datetime.fromisoformat(v.replace("Z", "+00:00"))
             except ValueError:
-                for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
-                            "%Y-%m-%d %H:%M:%S"):
-                    try:
-                        return datetime.strptime(v, fmt)
-                    except ValueError:
-                        continue
+                pass
+            s = v[:-4] if v.endswith(" UTC") else v   # strip the Splunk suffix
+            for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
+                        "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    return datetime.strptime(s, fmt)
+                except ValueError:
+                    continue
     return None
 
 

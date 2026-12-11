@@ -171,9 +171,15 @@ def group_runs(lines, now=None, window_days=30):
         runs.append(_close(open_run, unfinished=True))
     # Sort newest-first on the start timestamp WITHOUT leaking the datetime
     # into the payload (json.dumps chokes on datetimes - live-proved on 9.2.1).
-    keyed = [(r.pop("start") or now, r) for r in runs]
-    keyed.sort(key=lambda kv: kv[0], reverse=True)
-    return [r for _k, r in keyed]
+    # v3.0.9 browser-E2E F1b: a run whose start never parsed used to share the
+    # SAME `now` key; Python's stable sort then preserved INPUT order = log
+    # order = OLDEST-FIRST under a "NEWEST FIRST" header. Degrade instead to
+    # REVERSE input order (log lines are oldest-first, so reversed input IS
+    # newest-first): key = (start or now-sentinel, input index), sorted
+    # descending - None-start runs keep relative recency, never input order.
+    keyed = [(r.pop("start") or now, i, r) for i, r in enumerate(runs)]
+    keyed.sort(key=lambda kv: (kv[0], kv[1]), reverse=True)
+    return [r for _k, _i, r in keyed]
 
 
 def _close(r, unfinished=False):

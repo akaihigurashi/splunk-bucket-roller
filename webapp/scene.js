@@ -39,7 +39,7 @@
     // central region so the text margins stay clear; zero buckets -> dust.
     const W=window.innerWidth||1440, H=window.innerHeight||900;
     // text zones in px: left stats scrim ~460px, right column from W-620px,
-    // top below nav+scrim, bottom above the audit console scrim.
+    // top below nav+scrim, bottom above the index-chip strip (#idxlabs).
     const zoneL=460, zoneR=Math.max(zoneL+240, W-620);
     const bandCX=(zoneL+zoneR)/2, bandHX=(zoneR-zoneL)/2-24;
     const bandCY=H*0.5+20, bandHY=H*0.30;

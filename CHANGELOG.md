@@ -1,5 +1,52 @@
 # Changelog
 
+## v3.0.9
+
+**Browser-as-user E2E defect pass (real Playwright session against the lab,
+Splunk Free 9.2.1).** Six screens walked at 1280x720; four defects found and
+fixed, all in the webapp data layer + SPA rendering.
+
+* **F1 (P0) index-mode timestamps**: every screen rendered `--:--` for event
+  time (cascading to `-` DURATION / EST. REMAINING). Two boundary bugs in
+  `br_api._parse_evt_time`: (a) Splunk JSON hands multi-value fields back as
+  LISTS - the AUDIT_SPL spath double-extraction repeats the envelope `time`
+  per `event{}` recursion (`["1796994642", "1796994642"]`) - and a list value
+  fell through `float()` (swallowed TypeError) plus the `isinstance(str)`
+  check; (b) Splunk's human `_time` shape `YYYY-MM-DD HH:MM:SS.mmm UTC`
+  (space separator, millisecond part, " UTC" suffix) matched no strptime
+  format. Fix at the boundary per the file's coercion philosophy: normalize
+  list/multivalue to its FIRST element before parsing (empty list -> None,
+  never a fabricated time), strip a trailing " UTC", then try
+  `%Y-%m-%d %H:%M:%S.%f` / `%Y-%m-%d %H:%M:%S`; the epoch-float path is
+  unchanged.
+* **F1b (P0) run-history ordering**: `br_logparse.group_runs` sorted with
+  key `start or now` - every run whose start never parsed shared the SAME
+  `now` key, and Python's stable sort then preserved INPUT order = log order
+  = OLDEST-FIRST under a "NEWEST FIRST" header. Ordering is now
+  `(start or now-sentinel, input index)` sorted descending: valid starts
+  newest-first as before, None-start runs degrade to REVERSE input order
+  (log lines are oldest-first, so reversed input IS newest-first).
+* **F2 (P1) overview duplication**: the bottom audit ticker re-rendered the
+  SAME newest-first audit pool the RECENT EVENTS card already shows (the
+  mockup's two blocks carried DIFFERENT sample data; with real data it is
+  literal duplication). The ticker is gone - overview renders the pool once,
+  inside the contained card. The per-index chips ("bucket_roller · 17
+  buckets", "colddb/ · 10 migrated") were individually `position:fixed` art
+  annotations that floated unanchored at 1280x720; they now live in ONE
+  contained strip (`#idxlabs`, same scrim language as the stat cards).
+* **F3 (P1) history footer collision**: the footer was `position:fixed` over
+  the scroll container and overlapped table rows. It flows normally now
+  (`.wrap` flex column places it under the Runs panel); the 64px bottom
+  reservation that existed only for the fixed footer is removed.
+* **F4 (P2) history legend honesty**: the footnote promises "(not recorded)"
+  for pre-v2.7.1 events but the cell rendered "—". Uncounted runs (no
+  event-audit record) now render "(not recorded)"; "—" stays reserved for
+  genuinely N/A cells (e.g. `skipped_indexes=none`).
+* Hermetic tests: new test 71 covers `_parse_evt_time` (list value, "… UTC"
+  string, epoch string, ISO w/ offset, None) and `group_runs` ordering with
+  mixed None/valid starts. Release trees regenerated (byte-match of the
+  source tree enforced by tests 50/54/58).
+
 ## v3.0.8
 
 **Zero-ritual enterprise auth: cached-session autoload + service-user oneshot +

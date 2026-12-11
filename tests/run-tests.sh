@@ -4467,6 +4467,84 @@ test_cached_session_autoload_v308() {
 
 run_test "70. v3.0.8 zero-ritual enterprise auth: cached-session autoload (both formats) + service-user oneshot + single-command login WARN + key secrecy + real event counts via autoload" test_cached_session_autoload_v308
 
+# ----------------------------------------------------------------------------
+# Test 71: v3.0.9 browser-as-user E2E data-layer fixes (HERMETIC, no Splunk):
+#   F1  _parse_evt_time boundary coercion: multi-value LIST values (the live
+#       AUDIT_SPL spath double-extraction shape), Splunk human "_time"
+#       ("YYYY-MM-DD HH:MM:SS.mmm UTC"), epoch strings, ISO8601 with offset,
+#       and None/garbage -> None (never a fabricated time).
+#   F1b group_runs ordering: newest-first preserved with valid starts; a run
+#       whose start never parses degrades to REVERSE input order (log lines
+#       are oldest-first), never input order.
+# ----------------------------------------------------------------------------
+test_browser_e2e_v309() {
+    command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
+    local lp="$APP_DIR/bin/br_logparse.py" api="$APP_DIR/bin/br_api.py"
+    [[ -f "$lp" && -f "$api" ]] || { printf '  br_logparse.py / br_api.py missing\n' >&2; return 1; }
+    python3 - "$lp" "$api" <<'PYEOF' || return 1
+import importlib.util, sys
+from datetime import datetime, timedelta, timezone
+
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+
+lp = load(sys.argv[1], "br_logparse")
+ba = load(sys.argv[2], "br_api")
+
+# --- F1: _parse_evt_time boundary ---
+# (a) multi-value list: the live row shape from the spath double-extraction
+t = ba._parse_evt_time({"message": "m", "level": "info",
+                        "time": ["1796994642", "1796994642"]})
+assert t == datetime.fromtimestamp(1796994642), t
+# (b) Splunk human _time: space separator + .mmm + " UTC" suffix (+ no-millis)
+assert ba._parse_evt_time({"_time": "2026-12-11 13:10:42.000 UTC"}) \
+    == datetime(2026, 12, 11, 13, 10, 42)
+assert ba._parse_evt_time({"_time": "2026-12-11 13:10:42 UTC"}) \
+    == datetime(2026, 12, 11, 13, 10, 42)
+# (c) epoch string (the HEC path) still works
+assert ba._parse_evt_time({"time": "1796994642"}) == datetime.fromtimestamp(1796994642)
+# (d) ISO8601 with offset stays aware at the right instant
+t = ba._parse_evt_time({"_time": "2026-12-11T13:10:42+02:00"})
+assert t == datetime(2026, 12, 11, 13, 10, 42, tzinfo=timezone(timedelta(hours=2))), t
+# (e) missing / empty / garbage -> None, never fabricated
+assert ba._parse_evt_time({}) is None
+assert ba._parse_evt_time({"time": None, "_time": None}) is None
+assert ba._parse_evt_time({"time": []}) is None
+assert ba._parse_evt_time({"_time": "not a time"}) is None
+# the event's own `time` beats `_time`
+assert ba._parse_evt_time({"time": "1796994642", "_time": "2026-12-11 13:10:42.000 UTC"}) \
+    == datetime.fromtimestamp(1796994642)
+print("_parse_evt_time boundaries OK")
+
+# --- F1b: group_runs ordering with mixed None/valid starts ---
+now = datetime(2026, 12, 11, 12, 0, 0)
+def ev(minute, msg):
+    return {"ts": datetime(2026, 12, 11, 0, minute, 0) if minute else None,
+            "level": "INFO", "msg": msg}
+START = "bucket-roller starting; run id: %s; dry_run=0; user=akai"
+END = "migration complete; indexes=main; total_legacy_buckets=1; outcome=success"
+lines = [
+    ev(None, START % "none-a"), ev(None, END),     # input 0/1: None start
+    ev(10, START % "valid-b"), ev(20, END),        # input 2/3: valid 00:10
+    ev(None, START % "none-c"), ev(None, END),     # input 4/5: None start
+    ev(30, START % "valid-d"), ev(40, END),        # input 6/7: valid 00:30
+]
+runs = lp.group_runs(lines, now=now)
+ids = [r["run_id"] for r in runs]
+# valid starts newest-first; the None-start block leads (unknown-recency
+# sentinel) in REVERSE input order: none-c (later input) before none-a.
+assert ids == ["none-c", "none-a", "valid-d", "valid-b"], ids
+for r in runs:
+    assert "start" not in r, "datetime leaked into payload: %r" % r
+print("group_runs None-start ordering OK")
+PYEOF
+    return 0
+}
+
+run_test "71. v3.0.9 browser-E2E data layer: _parse_evt_time boundaries (list/UTC/epoch/ISO-offset/None) + group_runs None-start reverse-input ordering" test_browser_e2e_v309
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

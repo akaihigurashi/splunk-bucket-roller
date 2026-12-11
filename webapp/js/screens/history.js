@@ -30,7 +30,10 @@
         '<span class="sp">30-day window · run ids group the log window</span></div>' +
         '<div class="scroll"><table class="runs"><thead><tr><th>time</th><th>run_id</th><th>duration</th><th>buckets</th><th>index</th><th>skipped (run_end)</th><th>mode · status</th><th>events (pre → post)</th></tr></thead><tbody id="tbody"></tbody></table></div>' +
         '<div class="hint">skipped_indexes=&lt;index&gt;:&lt;reason&gt; token from run_end · zero-legacy picks report nothing_to_migrate · pre-v2.7.1 events show (not recorded) · events column: v3.0.4 PRE/POST audit, Δ 0 = pass, mismatch flagged, unavailable grey · DRY RUN rows are previews — NOTHING changed; REAL rows show the actual renamed count (or the refusal/error in the audit stream)</div></section>' +
-        '<div class="foot" style="position:fixed;left:48px;bottom:14px;z-index:10">© 2026 Calaguard · <a href="https://github.com/akaihigurashi/splunk-bucket-roller">github.com/akaihigurashi/splunk-bucket-roller</a> · runs grouped by run_id · 30-day window</div>';
+        /* v3.0.9 browser-E2E F3: the footer was position:fixed over the scroll
+           container and collided with table rows; it flows normally now (the
+           .wrap flex column places it under the Runs panel). */
+        '<div class="foot">© 2026 Calaguard · <a href="https://github.com/akaihigurashi/splunk-bucket-roller">github.com/akaihigurashi/splunk-bucket-roller</a> · runs grouped by run_id · 30-day window</div>';
     },
     init: function (root, s) {
       var tb = root.querySelector("#tbody");
@@ -48,9 +51,12 @@
           : (r[9] != null ? " renamed " + r[9] : "");
         // v3.0.4 event-count audit cell: chip + before → after (Δ). delta ==
         // null renders "count unavailable" - NEVER a fabricated 0.
+        // v3.0.9 browser-E2E F4: an uncounted run (no audit record, e.g.
+        // pre-v2.7.1) renders "(not recorded)" to match the footnote legend;
+        // "—" stays reserved for genuinely N/A cells (e.g. skipped=none).
         var ea = r[7];
         var eaChip = !ea ? "" : ea.verdict === "pass" ? "ok" : ea.verdict === "mismatch" ? "err" : "warn";
-        var eaTxt = !ea ? "—"
+        var eaTxt = !ea ? '<span class="dim">(not recorded)</span>'
           : ea.delta == null ? "count unavailable"
           : window.BR.esc(ea.before + " → " + ea.after + " (Δ " + ea.delta + ")");
         tr.innerHTML = '<td>' + window.BR.esc(r[0]) + '</td><td class="id">' + window.BR.esc(r[1]) + '</td><td>' + window.BR.esc(r[2]) + '</td><td>' + r[3] + '</td><td>' + window.BR.esc(r[4]) + '</td>' +

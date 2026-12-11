@@ -64,7 +64,8 @@ body[data-screen="progress"] .kv{padding:9px 0}
 .legend i{display:inline-block;width:18px;height:0;border-top:2px solid rgba(205,184,200,.55);vertical-align:middle;margin-right:6px}
 .legend i.b{border-top-style:dashed;border-color:rgba(140,90,128,.6)}
 body[data-screen="history"] .scroll{max-height:368px}
-body[data-screen="history"] .wrap{padding-bottom:64px}
+/* (v3.0.9 F3: the 64px bottom reservation went with the fixed footer - the
+   foot now flows inside .wrap and needs no reserved space.) */
 
 /* ---------- audit (audit.html) ---------- */
 #console{max-height:520px}

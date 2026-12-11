@@ -37,18 +37,21 @@
         '<div style="text-align:right"><div class="num" data-count="' + s.pct + '" data-dec="1" data-suffix="%">0%</div>' +
         '<div class="cap">volume migrated · ' + s.movedGb + ' of ' + s.totalGb + ' GB</div></div></div>' +
         '<div class="st s4"><div class="num">' + window.BR.esc(s.remainingH) + '</div><div class="cap">est. remaining · ' + s.pendingBuckets + ' buckets</div></div>' +
-        s.labels.map(function (l) { return '<span class="dlab" style="' + l[1] + '">' + window.BR.esc(l[0]) + '</span>'; }).join("") +
         (s.empty ? '<div id="emptymsg">no data yet — queue a run</div>' : "") +
+        /* v3.0.9 browser-E2E F2: the per-index chips live in ONE contained
+           strip (the mockup scattered them as fixed art annotations; live at
+           1280x720 they floated unanchored in dead space). The bottom audit
+           ticker is gone: it re-rendered the SAME newest-first audit pool the
+           RECENT EVENTS card already shows (literal duplication on screen). */
+        '<div id="idxlabs">' + s.labels.map(function (l) { return '<span class="dlab">' + window.BR.esc(l) + '</span>'; }).join("") + '</div>' +
         '<div id="recent"><div class="rh">recent events · last 24 h</div>' +
         s.recent.map(function (e, i) {
           return '<div class="ev" style="animation-delay:' + (0.9 + i * 0.25).toFixed(2) + 's"><span class="t">' + window.BR.esc(e[0]) + '</span>  ' +
             '<span class="' + e[1] + '">' + window.BR.esc(e[2]) + '</span>  <span class="r">' + window.BR.esc(e[3]) + '</span>  ' + window.BR.esc(e[4]) + '</div>';
-        }).join("") + '</div>' +
-        '<div id="audit"></div>';
+        }).join("") + '</div>';
     },
     init: function (root, s) {
       CalScene.countUps(root);
-      CalScene.audit(root.querySelector("#audit"), s.audit, 3);
     }
   };
 
@@ -61,10 +64,9 @@
     var durs = d.runs.map(function (r) { return r.duration_s; }).filter(function (x) { return x != null; });
     var avg = durs.length ? durs.reduce(function (a, b) { return a + b; }, 0) / durs.length : 0;
     var top = idx.slice().sort(function (a, b) { return b.legacy_db - a.legacy_db; }).slice(0, 2);
-    var labels = top.map(function (r, i) {
-      return [r.index + " · " + r.legacy_db + " buckets", i === 0 ? "left:64px;top:56%" : "left:64px;bottom:120px"];
-    });
-    labels.push(["colddb/ · " + s.migrated + " migrated", "right:64px;bottom:120px"]);
+    // v3.0.9 F2: plain chip texts - the contained #idxlabs strip positions them.
+    var labels = top.map(function (r) { return r.index + " · " + r.legacy_db + " buckets"; });
+    labels.push("colddb/ · " + s.migrated + " migrated");
     return {
       env: "splunk · " + (d.guard.mode === "clustered" ? "clustered" : d.guard.mode === "standalone" ? "standalone + guard" : "guard unknown"),
       legacyDb: s.legacyDb,
@@ -84,8 +86,7 @@
       }),
       inflight: d.audit.some(function (a) { return /renamed \S+ -> /.test(a.msg); }),
       empty: (s.legacyDb + s.migrated) === 0,
-      recent: d.audit.slice(0, 4).map(function (a) { return [a.t, chipClass(a.level), chipText(a.level), a.runid, a.msg]; }),
-      audit: d.audit.slice(0, 3).map(function (a) { return [a.t, a.runid, a.msg]; })
+      recent: d.audit.slice(0, 4).map(function (a) { return [a.t, chipClass(a.level), chipText(a.level), a.runid, a.msg]; })
     };
   }
 })();
