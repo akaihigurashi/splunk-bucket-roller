@@ -321,10 +321,11 @@ proceeds with a warning rather than blocking.
 
 **Default (v2.6.0, zero configuration):** every event is delivered on-instance
 via `splunk add oneshot <file> -index bucket_roller -sourcetype
-bucket_roller:cli`, run as the splunk user (no auth needed for local
-requests — verified on Splunk 9.2). Undeliverable events (Splunk stopped, CLI
-missing) are spooled to `<app>/state/spool/oneshot.ndjson` and re-delivered on
-a later successful run.
+bucket_roller:cli`, run under the auto-detected effective splunk service
+identity (v3.0.4). Undeliverable events (Splunk stopped, CLI missing, refused)
+are spooled to the **durable** root `$SPLUNK_HOME/var/lib/bucket_roller/spool/
+oneshot.ndjson` (v3.0.6 — see below) and re-delivered on a later successful
+run.
 
 **Optional remote forwarding (HEC):** when `--hec-url` + `--hec-token` are set
 (or configured / auto-discovered from the `bucket_roller_app` input), events
@@ -341,16 +342,52 @@ instead (3 attempts with short backoff, then spool + WARN):
 One `run_id` (uuidgen, or a timestamp/pid/random fallback) correlates all
 events of a single run; it is printed at start and included in every event.
 
-**Best-effort delivery:** 3 attempts with short backoff, then a WARN and
-continue. **The local log file is always the source of truth** — a down Splunk
-or HEC never fails or delays the migration.
+**Best-effort delivery, never best-effort persistence:** 3 attempts with short
+backoff, then a WARN and continue — the migration is never failed or delayed by
+ingestion. **v3.0.6: the INDEXES are the durable store, the app dir is only a
+cache.** On an indexer cluster `splunk apply cluster-bundle` OVERWRITES the app
+dir (etc/peer-apps), wiping app-local state/log/spool — so every run record is
+delivered to an index (replicated; survives bundle pushes and peer rebuilds),
+and the spool lives under `$SPLUNK_HOME/var/lib/bucket_roller/spool` (var/ is
+never bundled) with re-delivery on every later run until it lands. Every
+`run_end` carries the accounting tokens `index_delivered=N index_spooled=M`:
+a record is delivered or durably spooled — never silently dropped.
+
+### The two indexes (v3.0.6) — durable audit stores
+
+`brsetup -action create_indexes` provisions both, cluster-wide:
+
+1. **`bucket_roller`** — the FULL audit log stream: every log line is an event
+   (run_start/run_end, renames old+new+guid, chown, splunk stop/start,
+   capabilities, cluster check/force, event-count PRE/POST records,
+   errors/warnings), sourcetype `bucket_roller:cli`.
+2. **`bucket_roller_snapshot`** — per-bucket STATE inventory + change pairs:
+   one event per bucket dir (name, migrated/GUID-suffix, state hot/warm/cold,
+   sizeOnDiskMB, eventCount, earliest/latest — dbinspect-enriched with the
+   operator session key; honest filesystem-only degradation when REST is
+   unavailable, never fabricated values), plus `snapshot_rename` before/after
+   pairs and cold-promotion pairs, run-linked via `run_id`, sourcetype
+   `bucket_roller:snapshot`. The scheduled saved search
+   `bucket_roller_replication_snapshot` (*/10, `collect`) keeps landing
+   per-index aggregates in the same index — it is an internal search, always
+   authenticated.
+
+Delivery channels, in order of reliability for your instance: **HEC** when
+`hec_url`+`hec_token` are configured (token-authenticated — the
+enterprise-proven channel; scope the token to BOTH indexes), else **oneshot**
+under the effective service identity. The operator session key (threaded
+app→job→worker→CLI env) authenticates the management-REST layers (roll,
+dbinspect counts, inventory enrichment); raw-event ingest has no session-key
+REST endpoint (v3.0.4 live finding) — unauthenticated local is used only when
+it actually works.
 
 ### Audit trail (v2.2.0)
 
 Two complementary trails, by design:
 
 1. **Local file log** (`--log-file`, default `<app dir>/log/bucket_roller.log`) —
-   always written, never lost. Source of truth.
+   always written; a CACHE, not the durable store (v3.0.6: cluster-bundle
+   pushes wipe the app dir — the index streams below are what survive).
 2. **Ingested events** (`index=bucket_roller`, sourcetype `bucket_roller:cli`;
    oneshot by default, HEC when configured) —
    the searchable trail in Splunk, surfaced by the app's Overview / Run
@@ -361,14 +398,19 @@ Two complementary trails, by design:
    `new_name`; `run_end` carries the counted/renamed/skipped totals. All keys
    are additive — the schema never renames or removes.
 
-**Spool guarantees:** HEC lives on the instance being migrated, so events
-emitted while Splunk is stopped (the rename phase) or on delivery failure are
-appended to a local spool (`<log-dir>/bucket_roller.hec-spool/events.ndjson`,
-dir 0700 / file 0600, NDJSON) and re-POSTed after the next successful
-`splunk start`. A failed drain keeps the spool for the next run (WARN with
-its path); a >10 MB spool WARNs once. The spooled payload never contains the
-HEC token. Worst case (spool disabled or unwritable): events exist only in
-the file log — that is the documented fallback, not a loss.
+**Spool guarantees (v3.0.6):** HEC lives on the instance being migrated, so
+events emitted while Splunk is stopped (the rename phase) or on delivery
+failure are appended to the DURABLE spool root
+`$SPLUNK_HOME/var/lib/bucket_roller/spool/` (HEC: `hec/events.ndjson`, dir
+0700 / file 0600, NDJSON; oneshot: `oneshot.ndjson` + `oneshot_snapshot.ndjson`
+for the inventory index) and re-delivered after the next successful
+`splunk start`. var/ is never bundle-managed, so the spool survives
+`apply cluster-bundle`; pre-v3.0.6 app-dir spools are migrated there on
+startup. A failed drain keeps the spool for the next run (WARN with its
+path); a >10 MB spool WARNs once. The spooled payload never contains the HEC
+token or the session key. Worst case (spool disabled or unwritable): an ERROR
+names the risk — fix spool writability (`BUCKET_ROLLER_ONESHOT_SPOOL_DIR` /
+`BUCKET_ROLLER_HEC_SPOOL_DIR`); that is the documented fallback, not a loss.
 
 **Retention:** the tool ships **no retention guess** for the Splunk-side
 trail. How long `index=bucket_roller` (and the trend-snapshot index

@@ -18,7 +18,7 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="3.0.5"
+SCRIPT_VERSION="3.0.6"
 
 # APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT. Everything the tool
 # writes lives under the app folder - layout:
@@ -108,8 +108,19 @@ HEC_TOKEN=""
 HEC_INDEX="bucket_roller"
 # v2.6.0: on-instance ingestion (DEFAULT) via `splunk add oneshot`. HEC stays
 # as the OPTIONAL remote-forwarding path (flag/env/config/auto-discovery).
-ONESHOT_SPOOL_DIR=""     # resolved in resolve_options (default <app>/state/spool)
+ONESHOT_SPOOL_DIR=""     # resolved in resolve_options; v3.0.6 default: the
+                         # DURABLE $SPLUNK_HOME/var/lib/bucket_roller/spool
 ONESHOT_INDEX=""         # index for oneshot-ingested audit events (default: HEC_INDEX value)
+# v3.0.6: the app dir is a CACHE - `splunk apply cluster-bundle` overwrites it
+# (etc/peer-apps), wiping app-local state/log/spool. EVERY run record must
+# therefore land in an INDEX (user verbatim: "IT IS VERY VERY VERY IMPORTANT
+# THAT THE RUNS GET SAVED IN THE INDEX. IF ITS ONLY IN THE APP IT WILL GET
+# OVERWRITTEN BY THE CLUSTER"). Two durable stores:
+#   bucket_roller           - the FULL audit log stream (every log line event)
+#   bucket_roller_snapshot  - per-bucket state inventory + rename pairs
+SNAPSHOT_INDEX="bucket_roller_snapshot"   # env BUCKET_ROLLER_SNAPSHOT_INDEX overrides
+DELIVERED_COUNT=0        # v3.0.6: run-record delivery accounting (run_end tokens)
+SPOOLED_COUNT=0          # v3.0.6: records spooled this run (undelivered yet)
 
 # Privilege model (v2.1): standard case runs as the `splunk` user with NO sudo
 # - splunk owns its instance and can stop/start it and rename its own buckets.
@@ -229,7 +240,7 @@ on_exit() {
     # Nothing logged yet (e.g. --help/--version before init): stay quiet.
     if [[ -n "$RUN_ID" && "${RUN_END_LOGGED:-0}" -eq 0 ]]; then
         RUN_END_LOGGED=1
-        log INFO run_end "run finished with exit status ${status}; run_id=${RUN_ID}"
+        log INFO run_end "run finished with exit status ${status}; run_id=${RUN_ID}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT}"
     fi
     if [[ -n "$RUN_ID" && "$DRY_RUN" -eq 1 && "${RUN_END_LOGGED:-0}" -eq 0 ]]; then
         # v2.6.0 tile fix: dry-run run_end MUST carry a legacy count too, or the
@@ -291,8 +302,22 @@ log() {
 # spool WARNs (and the discovery INFO) never go through ingestion themselves.
 ingest_log_event() {
     local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
+    # v3.0.6 NO SILENT DROP - with a recursion/loop boundary:
+    #  * hec_error/oneshot_error (genuine delivery failures) are routed to the
+    #    durable spool, so the WARN reaches the index on the next drain;
+    #  * hec_spool/oneshot_spool/hec_discovery (spool-mechanism lines: append
+    #    failures, drain verdicts) stay OUT - spooling a spool FAILURE would
+    #    recurse, and a drained run's own log line would regenerate the spool
+    #    forever (each drain re-spooling its own success line).
     case "$action" in
-        hec_error|hec_spool|oneshot_error|oneshot_spool|hec_discovery) return 0 ;;
+        hec_error|oneshot_error)
+            if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
+                hec_spool_append "$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg")" || true
+            else
+                oneshot_spool_append "$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg")" || true
+            fi
+            return 0 ;;
+        hec_spool|oneshot_spool|hec_discovery) return 0 ;;
     esac
     if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
         hec_send_event "$level" "$action" "$idx" "$bkt" "$g" "$msg"
@@ -309,14 +334,20 @@ ingest_log_event() {
 # fails the migration because ingestion is down.
 oneshot_send_event() {
     local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
-    local payload file tmpdir
+    # v3.0.6: optional target index + sourcetype (the bucket-state inventory
+    # delivers to SNAPSHOT_INDEX / bucket_roller:snapshot; empty = audit stream).
+    local tidx="${7:-}" st="${8:-}" payload file tmpdir spool_suffix=""
     [[ -x "${SPLUNK_BIN:-}" ]] || return 0   # no splunk CLI => file log is the truth
-    payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg")"
+    [[ -n "$st" ]] || st="bucket_roller:cli"
+    payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st")"
+    [[ "$tidx" == "$SNAPSHOT_INDEX" ]] && spool_suffix="_snapshot"
 
     # Stopped window (Splunk down during the rename phase): oneshot cannot
     # succeed - spool straight away (mirrors the HEC path).
     if [[ "${SPLUNK_STOPPED:-0}" -eq 1 && "${SPLUNK_STARTED:-0}" -eq 0 ]]; then
-        oneshot_spool_append "$payload" || true
+        if oneshot_spool_append "$payload" "$spool_suffix"; then
+            SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
+        fi
         return 0
     fi
 
@@ -327,12 +358,16 @@ oneshot_send_event() {
         rm -f "$file" 2>/dev/null || true
         return 0
     fi
-    if oneshot_ingest "$file" "${ONESHOT_INDEX:-$HEC_INDEX}" "bucket_roller:cli"; then
+    if oneshot_ingest "$file" "${tidx:-${ONESHOT_INDEX:-$HEC_INDEX}}" "$st"; then
+        DELIVERED_COUNT=$((DELIVERED_COUNT + 1))
         rm -f "$file" 2>/dev/null || true
         return 0
     fi
     rm -f "$file" 2>/dev/null || true
-    oneshot_spool_append "$payload" || true   # never abort the run over ingestion
+    if oneshot_spool_append "$payload" "$spool_suffix"; then
+        # never abort the run over ingestion
+        SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
+    fi
     if [[ "${ONESHOT_AUTH_WALL:-0}" -eq 1 ]]; then
         log WARN oneshot_error "oneshot delivery failed (action=${action}) AND local management REST answers 401/403 (enterprise auth wall): 'splunk add oneshot' is refused without authentication here. Event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>} (it drains on a later successful run); the local log remains source of truth. For delivery on this instance use HEC (set hec_url/hec_token in <app>/conf/bucket-roller.conf) or run the CLI as the Splunk service user."
     else
@@ -378,12 +413,17 @@ hec_extra() {
 
 build_hec_json() {
     local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
-    local host
+    # v3.0.6: optional target index + sourcetype (the bucket-state inventory
+    # targets SNAPSHOT_INDEX / bucket_roller:snapshot; empty = audit stream).
+    local tidx="${7:-}" st="${8:-bucket_roller:cli}" host tindex
+    [[ -n "$st" ]] || st="bucket_roller:cli"
+    tindex="${tidx:-$HEC_INDEX}"
     host="$(json_escape "${HOSTNAME:-$(hostname 2>/dev/null || echo unknown)}")"
-    printf '{"time":%d,"host":"%s","index":"%s","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"%s","level":"%s","action":"%s","index":"%s","bucket":"%s","guid":"%s"%s,"message":"%s"}}' \
+    printf '{"time":%d,"host":"%s","index":"%s","source":"bucket-roller","sourcetype":"%s","event":{"run_id":"%s","level":"%s","action":"%s","index":"%s","bucket":"%s","guid":"%s"%s,"message":"%s"}}' \
         "$(date +%s)" \
         "$host" \
-        "$(json_escape "$HEC_INDEX")" \
+        "$(json_escape "$tindex")" \
+        "$(json_escape "$st")" \
         "$(json_escape "$RUN_ID")" \
         "$(json_escape "$level")" \
         "$(json_escape "$action")" \
@@ -503,6 +543,8 @@ hec_spool_drain() {
 # Never fails the migration because logging is down.
 hec_send_event() {
     local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
+    # v3.0.6: optional target index + sourcetype (inventory -> snapshot index).
+    local tidx="${7:-}" st="${8:-}"
     local payload url attempt delay max_attempts timeout_s
 
     # Recursion guard: the delivery-failure/spool WARNs themselves must not go
@@ -516,14 +558,17 @@ hec_send_event() {
         return 0
     fi
 
-    payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg")"
+    payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st")"
     url="${HEC_URL%/}/services/collector/event"
 
     # Stopped window (Splunk down during the rename phase): HEC lives on the
     # same instance, so delivery CANNOT succeed - spool straight away without
     # burning retry sleeps. The spool is drained after 'splunk start'.
     if [[ "$SPLUNK_STOPPED" -eq 1 && "$SPLUNK_STARTED" -eq 0 ]]; then
-        hec_spool_append "$payload" || true   # never abort the run over logging
+        if hec_spool_append "$payload"; then
+            # never abort the run over logging
+            SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
+        fi
         return 0
     fi
 
@@ -540,14 +585,18 @@ hec_send_event() {
     delay=1
     for (( attempt=1; attempt<=max_attempts; attempt++ )); do
         if hec_curl_post "$payload" "$url" "$timeout_s"; then
+            DELIVERED_COUNT=$((DELIVERED_COUNT + 1))
             return 0
         fi
         if [[ "$attempt" -lt "$max_attempts" ]]; then sleep "$delay"; delay=$((delay * 2)); fi
     done
-    # All attempts failed: spool the event, then WARN (spool is drained after
-    # the next successful start; the file log is already written either way).
-    hec_spool_append "$payload" || true   # never abort the run over logging
-    log WARN hec_error "HEC delivery failed after ${max_attempts} attempt(s) (action=${action}); event spooled to ${HEC_SPOOL_DIR:-<spool disabled>}; local log remains source of truth"
+    # All attempts failed: spool the event, then WARN (the spool root is
+    # DURABLE - it survives cluster-bundle pushes - and is drained after the
+    # next successful start; the file log is a cache, never the only trail).
+    if hec_spool_append "$payload"; then
+        SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
+    fi
+    log WARN hec_error "HEC delivery failed after ${max_attempts} attempt(s) (action=${action}); event spooled to ${HEC_SPOOL_DIR:-<spool disabled>} (durable; re-delivered on drain)"
 }
 
 # ----------------------------------------------------------------------------
@@ -625,16 +674,23 @@ ec_bundled_py() {   # ec_bundled_py <outfile> <python args...>
 # unavailable JSON (total=null, NEVER 0) and never aborts the run.
 eventcount_run() {
     local method="$1" idx="$2" ranges_arg="$3" out="$4"
-    local mod="$APP_ROOT/bin/br_eventcount.py"
+    local mod="$APP_ROOT/bin/br_eventcount.py" auth_kf=""
     if [[ ! -f "$mod" ]]; then
         printf '{"ok":false,"method":"unavailable","index":"%s","total":null,"per_bucket":[],"error":"br_eventcount.py missing"}\n' "$idx" > "$out"
         return 0
     fi
+    # v3.0.6: operator session key -> 0600 file (argv is ps-visible), so the
+    # dbinspect/tstats REST layers authenticate on enterprise too; without a
+    # key the module tries unauthenticated local REST (works where allowed)
+    # and degrades to an honest unavailable otherwise.
+    auth_kf="$(session_key_file)" || auth_kf=""
     # shellcheck disable=SC2086
     if ec_bundled_py "$out" "$mod" count --splunk-home "$SPLUNK_HOME" \
-            --index "$idx" --method "$method" $ranges_arg; then
+            --index "$idx" --method "$method" $ranges_arg ${auth_kf:+--session-key-file "$auth_kf"}; then
+        [[ -n "$auth_kf" ]] && rm -f "$auth_kf" 2>/dev/null
         return 0
     fi
+    [[ -n "$auth_kf" ]] && rm -f "$auth_kf" 2>/dev/null
     # non-zero rc: keep whatever honest JSON the module printed (ok=false with
     # a reason); only fill the gap when nothing landed on disk.
     [[ -s "$out" ]] || printf '{"ok":false,"method":"unavailable","index":"%s","total":null,"per_bucket":[],"error":"count invocation failed"}\n' "$idx" > "$out"
@@ -978,6 +1034,13 @@ promote_cold() {
             else
                 mv "$bucket" "$db_dir/"
                 log INFO promote_cold "moved cold bucket ${bucket_name} -> db/" "$index" "$bucket_name"
+                # v3.0.6: cold-promotion move pair -> snapshot index (the name
+                # is unchanged; the GUID suffix comes from the migrator pass).
+                HEC_EVENT_EXTRA=""
+                hec_extra old_path "colddb/${bucket_name}"
+                hec_extra new_path "db/${bucket_name}"
+                snapshot_dispatch INFO snapshot_rename "$index" "cold bucket promoted: colddb/${bucket_name} -> db/${bucket_name} (name unchanged; GUID suffix applied by the migrator)"
+                HEC_EVENT_EXTRA=""
             fi
             moved=$((moved + 1))
         fi
@@ -1017,6 +1080,9 @@ append_guid_to_buckets() {
                 hec_extra new_name "${bucket_name}_${guid}"
                 log INFO guid_append "renamed ${bucket_name} -> ${bucket_name}_${guid}" "$index" "$bucket_name" "$guid"
                 HEC_EVENT_EXTRA=""
+                # v3.0.6: the rename before/after pair lands in the snapshot
+                # index too (run-linked durable record; survives bundle pushes).
+                snapshot_emit_rename "$index" "$bucket_name" "${bucket_name}_${guid}" "$guid"
                 RENAMED_TOTAL=$((RENAMED_TOTAL + 1))
             fi
             renamed=$((renamed + 1))
@@ -1475,18 +1541,44 @@ resolve_options() {
     # Effective operator for audit events: SUDO_USER when running under sudo.
     if [[ -n "${SUDO_USER:-}" ]]; then OPERATOR="$SUDO_USER"; else OPERATOR="$(id -un)"; fi
 
-    # HEC spool dir (v2.2.0): flag > env > default anchored next to the log
-    # file. An explicitly given "" (flag) or unset-but-empty env disables
-    # spooling - the file log then stays the only trail during a stopped
-    # Splunk. ${VAR+x} distinguishes "set to empty" from "not set".
+    # HEC spool dir (v2.2.0): flag > env > default. An explicitly given ""
+    # (flag) or unset-but-empty env disables spooling - the file log then
+    # stays the only trail during a stopped Splunk. ${VAR+x} distinguishes
+    # "set to empty" from "not set".
+    # v3.0.6 DURABILITY: the default moved OUT of the app dir into
+    # $SPLUNK_HOME/var/lib/bucket_roller/spool - `splunk apply cluster-bundle`
+    # OVERWRITES the app dir (etc/peer-apps), wiping app-local state/log;
+    # var/ is never bundled, so spooled run records survive until re-delivered
+    # (user verbatim: "IF ITS ONLY IN THE APP IT WILL GET OVERWRITTEN BY THE
+    # CLUSTER"). SPLUNK_HOME is resolved above this block.
+    local _spool_root="" _legacy_hec_dir
+    _legacy_hec_dir="$(dirname "$LOG_FILE")/bucket_roller.hec-spool"
+    if [[ -n "$SPLUNK_HOME" && -d "$SPLUNK_HOME" ]]; then
+        _spool_root="$SPLUNK_HOME/var/lib/bucket_roller/spool"
+    fi
     if [[ -n "${FLAG_HEC_SPOOL_DIR_GIVEN:-}" ]]; then HEC_SPOOL_DIR="$FLAG_HEC_SPOOL_DIR"
     elif [[ -n "${BUCKET_ROLLER_HEC_SPOOL_DIR+set}" ]]; then HEC_SPOOL_DIR="${BUCKET_ROLLER_HEC_SPOOL_DIR:-}"
-    elif [[ -n "$LOG_FILE" ]]; then HEC_SPOOL_DIR="$(dirname "$LOG_FILE")/bucket_roller.hec-spool"
+    elif [[ -n "$_spool_root" ]]; then HEC_SPOOL_DIR="$_spool_root/hec"
+    elif [[ -n "$LOG_FILE" ]]; then HEC_SPOOL_DIR="$_legacy_hec_dir"
     fi
 
-    # v2.6.0: oneshot spool dir (default <app>/state/spool; env override).
+    # v2.6.0: oneshot spool dir (env override); v3.0.6 default: the durable
+    # var/-anchored root (app-dir fallback ONLY when SPLUNK_HOME is unresolved
+    # - with a WARN, since the app dir is bundle-wipeable).
     if [[ -n "${BUCKET_ROLLER_ONESHOT_SPOOL_DIR+set}" ]]; then ONESHOT_SPOOL_DIR="${BUCKET_ROLLER_ONESHOT_SPOOL_DIR:-}"
-    else ONESHOT_SPOOL_DIR="$APP_ROOT/state/spool"; fi
+    elif [[ -n "$_spool_root" ]]; then ONESHOT_SPOOL_DIR="$_spool_root"
+    else
+        ONESHOT_SPOOL_DIR="$APP_ROOT/state/spool"
+        log WARN oneshot_spool "SPLUNK_HOME unresolved; oneshot spool falls back to ${ONESHOT_SPOOL_DIR} (app dir - a cluster-bundle push can wipe it; set BUCKET_ROLLER_ONESHOT_SPOOL_DIR to a durable path)"
+    fi
+
+    # v3.0.6: the durable bucket-state inventory index (env override; the
+    # app's create_indexes provisions it cluster-wide).
+    if [[ -n "${BUCKET_ROLLER_SNAPSHOT_INDEX:-}" ]]; then SNAPSHOT_INDEX="$BUCKET_ROLLER_SNAPSHOT_INDEX"; fi
+
+    # v3.0.6: migrate pre-v3.0.6 app-dir spool files into the durable root so
+    # records spooled by older versions do not die in the app dir.
+    migrate_legacy_spool "$_legacy_hec_dir"
 
     if [[ -n "${FLAG_LOCK_FILE:-}" ]]; then LOCK_FILE="$FLAG_LOCK_FILE"
     elif [[ -n "${BUCKET_ROLLER_LOCK_FILE:-}" ]]; then LOCK_FILE="$BUCKET_ROLLER_LOCK_FILE"
@@ -2018,14 +2110,17 @@ oneshot_ingest() {
     return 1
 }
 
-# oneshot_spool_append PAYLOAD -> append one event JSON line to the oneshot
-# spool (default <app>/state/spool/oneshot.ndjson). Drained on a later
-# successful run (same semantics as the HEC spool: events never vanish while
-# Splunk is stopped).
+# oneshot_spool_append PAYLOAD [SPOOL_SUFFIX] -> append one event JSON line to
+# the oneshot spool (v3.0.6 default: the DURABLE $SPLUNK_HOME/var/lib/...
+# root - a cluster-bundle push overwrites the app dir, the spool must not die
+# in it; SPOOL_SUFFIX separates the audit stream (oneshot.ndjson) from the
+# bucket-state inventory (oneshot_snapshot.ndjson - each drains to its own
+# index). Drained on a later successful run: events never vanish while Splunk
+# is stopped or delivery is refused.
 oneshot_spool_append() {
-    local payload="$1" dir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}" file sz
-    mkdir -p "$dir" 2>/dev/null || { log WARN oneshot_spool "could not create spool dir ${dir}; event stays in the file log only"; return 1; }
-    file="$dir/oneshot.ndjson"
+    local payload="$1" suffix="${2:-}" dir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}" file sz
+    mkdir -p "$dir" 2>/dev/null || { log WARN oneshot_spool "could not create spool dir ${dir}; event stays in the file log only (a cache - cluster-bundle pushes wipe it: fix spool writability, e.g. BUCKET_ROLLER_ONESHOT_SPOOL_DIR)"; return 1; }
+    file="$dir/oneshot${suffix}.ndjson"
     if [[ ! -f "$file" ]]; then
         : > "$file" 2>/dev/null || { log WARN oneshot_spool "could not create spool file ${file}; event stays in the file log only"; return 1; }
     fi
@@ -2037,22 +2132,187 @@ oneshot_spool_append() {
     return 0
 }
 
-# oneshot_spool_drain - re-deliver spooled events via one `splunk add oneshot`
-# call (every spooled line shares index/sourcetype). Called next to
-# hec_spool_drain on the normal path only. Keeps the file on failure.
+# oneshot_spool_drain [FILE INDEX SOURCETYPE] - re-deliver spooled events via
+# one `splunk add oneshot` call (every spooled line shares index/sourcetype).
+# Called next to hec_spool_drain on the normal path only - once for the audit
+# stream, once for the v3.0.6 bucket-state inventory spool. Keeps the file on
+# failure (the spool root is durable: it survives cluster-bundle pushes).
 oneshot_spool_drain() {
-    local file="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot.ndjson" total ok
+    local file="${1:-${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot.ndjson}" \
+          idx="${2:-${ONESHOT_INDEX:-$HEC_INDEX}}" st="${3:-bucket_roller:cli}" total ok
     [[ -s "$file" ]] || return 0
-    [[ -x "$SPLUNK_BIN" ]] || { log WARN oneshot_spool "spool kept at ${file} (splunk CLI unavailable); file log remains source of truth"; return 0; }
+    [[ -x "$SPLUNK_BIN" ]] || { log WARN oneshot_spool "spool kept at ${file} (splunk CLI unavailable); the durable spool re-delivers on the next run"; return 0; }
     total="$(wc -l < "$file" 2>/dev/null || echo 0)"
-    if oneshot_ingest "$file" "${ONESHOT_INDEX:-$HEC_INDEX}" "bucket_roller:cli"; then
+    if oneshot_ingest "$file" "$idx" "$st"; then
         : > "$file" 2>/dev/null || true   # truncate; the file stays for reuse
         if [[ "$total" -gt 0 ]]; then
-            log INFO oneshot_spool "drained spool: re-delivered ${total} event(s) via oneshot"
+            log INFO oneshot_spool "drained spool: re-delivered ${total} event(s) via oneshot (index=${idx})"
         fi
     else
-        log WARN oneshot_spool "spool drain failed; spool KEPT at ${file} (retried on the next run); file log remains source of truth"
+        log WARN oneshot_spool "spool drain failed; spool KEPT at ${file} (durable; retried on the next run)"
     fi
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# v3.0.6: durable run-record delivery + bucket-state inventory
+# ----------------------------------------------------------------------------
+# The app dir is a CACHE: `splunk apply cluster-bundle` overwrites it, so every
+# run record (full audit stream) and the per-bucket state inventory are INDEX
+# events, delivered through: HEC when configured (token-authenticated - the
+# enterprise-proven channel) -> oneshot under the effective service identity
+# -> durable var/-anchored spool, re-delivered until landed. The operator
+# session key authenticates the management-REST layers (roll, dbinspect count,
+# inventory enrichment); raw-event ingest has NO session-key REST endpoint
+# (v3.0.4 live finding - HEC token + oneshot identity are the ingest channels).
+# The SCHEDULED writer (savedsearches.conf bucket_roller_replication_snapshot,
+# `collect index=bucket_roller_snapshot` - internal search, always authenticated)
+# keeps landing per-index aggregates; the CLI adds run-linked per-bucket rows +
+# rename pairs to the SAME index/sourcetype family.
+
+# migrate_legacy_spool LEGACY_HEC_DIR - move pre-v3.0.6 app-dir spool files
+# (oneshot: <app>/state/spool, HEC: <log-dir>/bucket_roller.hec-spool) into
+# the resolved durable root. Best effort; never fails the run; merges when
+# both copies exist (NDJSON is line-based).
+migrate_legacy_spool() {
+    local legacy_hec_dir="$1" f g
+    for f in "$APP_ROOT/state/spool/oneshot.ndjson" "$APP_ROOT/state/spool/oneshot_snapshot.ndjson"; do
+        [[ -s "$f" && -n "${ONESHOT_SPOOL_DIR:-}" ]] || continue
+        g="$ONESHOT_SPOOL_DIR/$(basename "$f")"
+        [[ "$f" != "$g" ]] || continue
+        mkdir -p "$ONESHOT_SPOOL_DIR" 2>/dev/null || continue
+        if [[ -f "$g" ]]; then
+            cat "$f" >> "$g" 2>/dev/null && rm -f "$f" 2>/dev/null
+        else
+            mv "$f" "$g" 2>/dev/null
+        fi
+        [[ -e "$g" ]] && log INFO oneshot_spool "migrated legacy spool $(basename "$f") into ${ONESHOT_SPOOL_DIR} (v3.0.6 durability: survives cluster-bundle pushes)"
+    done
+    f="$legacy_hec_dir/events.ndjson"
+    if [[ -s "$f" && -n "${HEC_SPOOL_DIR:-}" && "$legacy_hec_dir" != "$HEC_SPOOL_DIR" ]]; then
+        mkdir -p "$HEC_SPOOL_DIR" 2>/dev/null || true
+        if [[ -f "$HEC_SPOOL_DIR/events.ndjson" ]]; then
+            cat "$f" >> "$HEC_SPOOL_DIR/events.ndjson" 2>/dev/null && rm -f "$f" 2>/dev/null
+        else
+            mv "$f" "$HEC_SPOOL_DIR/events.ndjson" 2>/dev/null
+        fi
+        [[ -e "$HEC_SPOOL_DIR/events.ndjson" ]] && log INFO hec_spool "migrated legacy HEC spool into ${HEC_SPOOL_DIR} (v3.0.6 durability)"
+    fi
+    return 0
+}
+
+# session_key_file -> echo a 0600 file holding the operator session key for
+# the bundled-python modules (argv is ps-visible; a service-user-readable
+# 0600 file is not). Empty output = no session key. Caller removes the file.
+session_key_file() {
+    [[ -n "${SESSION_KEY:-}" ]] || return 0
+    local kf
+    kf="$(mktemp "${TMPDIR:-/tmp}/br_authkey.XXXXXX" 2>/dev/null)" || return 0
+    if ! printf '%s' "$SESSION_KEY" > "$kf" 2>/dev/null; then
+        rm -f "$kf" 2>/dev/null || true
+        return 0
+    fi
+    chmod 600 "$kf" 2>/dev/null || true
+    root_chown "$kf" 2>/dev/null || true   # readable by the service user under su
+    printf '%s' "$kf"
+}
+
+# snapshot_dispatch LEVEL ACTION INDEX MESSAGE - one bucket-state inventory
+# event to SNAPSHOT_INDEX through the same channel chain as the audit stream
+# (caller sets HEC_EVENT_EXTRA for structured keys).
+snapshot_dispatch() {
+    local level="$1" action="$2" idx="$3" msg="$4"
+    if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
+        hec_send_event "$level" "$action" "$idx" "" "" "$msg" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
+    else
+        oneshot_send_event "$level" "$action" "$idx" "" "" "$msg" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
+    fi
+}
+
+# snapshot_emit_rename INDEX OLD NEW GUID - the rename before/after pair
+# (REAL renames only; dry runs change nothing, so there is no pair).
+snapshot_emit_rename() {
+    local index="$1" old="$2" new="$3" guid="$4"
+    HEC_EVENT_EXTRA=""
+    hec_extra old_name "$old"
+    hec_extra new_name "$new"
+    snapshot_dispatch INFO snapshot_rename "$index" "bucket rename pair: ${old} -> ${new} (guid=${guid})"
+    HEC_EVENT_EXTRA=""
+}
+
+# snapshot_emit INDEX - per-bucket state inventory for INDEX into the snapshot
+# index. Filesystem scan (name / GUID suffix / state dir / migrated - always
+# available) enriched by ONE dbinspect job via the bundled interpreter (exact
+# state, eventCount, sizeOnDiskMB, earliest/latest - session-key REST; honest
+# degradation to filesystem-only with a WARN when the module/REST is down).
+snapshot_emit() {
+    local index="$1" idx_path="$SPLUNK_DB/$1" sub bpath bname n=0 enriched=0
+    local inv_file auth_kf="" st mig cnt sz ea la msg tail_keys
+    [[ -d "$idx_path" ]] || { log WARN snapshot "index ${index}: no data dir under ${SPLUNK_DB}; inventory skipped"; return 0; }
+
+    # REST enrichment layer (optional; TSV: name state migrated count size earliest latest).
+    inv_file="$(mktemp "${TMPDIR:-/tmp}/br_inventory.XXXXXX" 2>/dev/null)" || inv_file=""
+    if [[ -n "$inv_file" && -x "${SPLUNK_BIN:-}" && -f "$APP_ROOT/bin/br_eventcount.py" ]]; then
+        auth_kf="$(session_key_file)" || auth_kf=""
+        # shellcheck disable=SC2086
+        if ec_bundled_py "$inv_file" "$APP_ROOT/bin/br_eventcount.py" inventory --flat \
+                --splunk-home "$SPLUNK_HOME" --index "$index" ${auth_kf:+--session-key-file "$auth_kf"}; then
+            enriched=1
+        fi
+        [[ -n "$auth_kf" ]] && rm -f "$auth_kf" 2>/dev/null
+    fi
+
+    for sub in db colddb thaweddb; do
+        [[ -d "$idx_path/$sub" ]] || continue
+        for bpath in "$idx_path/$sub"/*; do
+            [[ -d "$bpath" ]] || continue
+            bname="$(basename "$bpath")"
+            if is_legacy_bucket "$bname"; then mig=0; else mig=1; fi
+            # enrichment lookup (TSV read once per bucket via grep -m1)
+            st=""; cnt=""; sz=""; ea=""; la=""
+            if [[ "$enriched" -eq 1 && -n "$inv_file" ]]; then
+                local row
+                row="$(grep -m1 "^${bname}	" "$inv_file" 2>/dev/null)" || row=""
+                if [[ -n "$row" ]]; then
+                    IFS=$'\t' read -r _ st mig cnt sz ea la _ <<< "$row"
+                    [[ "$mig" == "True" ]] && mig=1
+                    [[ "$mig" == "False" ]] && mig=0
+                fi
+            fi
+            # filesystem-derived state when dbinspect is unavailable (honest).
+            if [[ -z "$st" ]]; then
+                case "$sub" in
+                    colddb)   st="cold (colddb)" ;;
+                    thaweddb) st="thawed" ;;
+                    *)        st="hot/warm (db; exact state needs dbinspect)" ;;
+                esac
+            fi
+            msg="bucket state: ${bname} index=${index} state=${st} migrated=${mig}"
+            tail_keys=""
+            [[ -n "$cnt" ]] && tail_keys="${tail_keys} events=${cnt}"
+            [[ -n "$sz" ]]  && tail_keys="${tail_keys} size_on_disk_mb=${sz}"
+            [[ -n "$ea" ]] && tail_keys="${tail_keys} earliest=${ea}"
+            [[ -n "$la" ]] && tail_keys="${tail_keys} latest=${la}"
+            msg="${msg}${tail_keys}"
+            HEC_EVENT_EXTRA=""
+            hec_extra bucket "$bname"
+            hec_extra bucket_index "$index"
+            hec_extra state "$st"
+            hec_extra migrated "$mig"
+            [[ -n "$cnt" ]] && hec_extra event_count "$cnt"
+            [[ -n "$sz" ]]  && hec_extra size_on_disk_mb "$sz"
+            [[ -n "$ea" ]] && hec_extra earliest "$ea"
+            [[ -n "$la" ]] && hec_extra latest "$la"
+            snapshot_dispatch INFO snapshot_bucket "$index" "$msg"
+            HEC_EVENT_EXTRA=""
+            n=$((n + 1))
+        done
+    done
+    [[ -n "$inv_file" ]] && rm -f "$inv_file" 2>/dev/null
+    if [[ "$enriched" -eq 0 ]]; then
+        log WARN snapshot "index ${index}: dbinspect enrichment unavailable (REST/session-key or bundled python); inventory degraded to filesystem state (eventCount/size/earliest/latest omitted - never fabricated)"
+    fi
+    log INFO snapshot "index ${index}: bucket-state inventory emitted: buckets=${n} enrichment=$([[ "$enriched" -eq 1 ]] && echo dbinspect || echo filesystem-only) -> index ${SNAPSHOT_INDEX}"
     return 0
 }
 
@@ -2518,8 +2778,11 @@ main() {
     # re-POSTed now that HEC is reachable again. Best effort; a failed drain
     # keeps the spool for the next run and WARNs with its path.
     hec_spool_drain
-    # v2.6.0: same drain semantics for the oneshot spool (default path).
+    # v2.6.0: same drain semantics for the oneshot spool (default path);
+    # v3.0.6: + the bucket-state inventory spool (separate file -> separate
+    # target index/sourcetype).
     oneshot_spool_drain
+    oneshot_spool_drain "${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot_snapshot.ndjson" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
 
     # v3.0.4 event-count audit POST + reconciliation (read-only; Splunk is
     # back up). Same ranges as PRE; reconcile turns the two counts into the
@@ -2581,6 +2844,17 @@ print(f(r.get("events_before")), f(r.get("events_after")), f(r.get("delta")), r.
 
     print_monitor_cmd "$TOTAL_LEGACY" "$guid"
 
+    # v3.0.6: bucket-state inventory into the durable snapshot index (REAL
+    # runs only - a dry run changes no state, and the scheduled search
+    # covers periodic aggregates). The delivery accounting (DELIVERED_COUNT/
+    # SPOOLED_COUNT) includes these events in the run_end tokens below.
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        local snap_idx
+        for snap_idx in "${SELECTED_INDEXES[@]}"; do
+            snapshot_emit "$snap_idx"
+        done
+    fi
+
     # Audit-rich run_end (v2.2.0, ADDITIVE event keys): totals + the auditor's
     # note that replication tracking continues in the app - the expected
     # fully-replicated count equals the number of buckets renamed. The message
@@ -2624,9 +2898,9 @@ print(f(r.get("events_before")), f(r.get("events_after")), f(r.get("delta")), r.
         # the old line read "migration complete ... outcome=success" which the
         # corporate auditor read as a completed REAL migration. Tokens kept:
         # total_legacy_buckets= (overview rex) and outcome= (run_history rex).
-        log INFO run_end "DRY RUN preview complete; NOTHING changed (0 renamed); indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=dry_run_preview; re-run WITHOUT --dry-run to perform the REAL migration"
+        log INFO run_end "DRY RUN preview complete; NOTHING changed (0 renamed); indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=dry_run_preview; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT}; re-run WITHOUT --dry-run to perform the REAL migration"
     else
-        log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}${ec_run_end_tail}"
+        log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT}${ec_run_end_tail}"
     fi
     HEC_EVENT_EXTRA=""
     RUN_END_LOGGED=1

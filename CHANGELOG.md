@@ -1,5 +1,49 @@
 # Changelog
 
+## v3.0.6
+
+**Index-persistent run/audit records: survive cluster-bundle overwrite; app
+state = cache.** User verbatim: "IT IS VERY VERY VERY IMPORTANT THAT THE RUNS
+GET SAVED IN THE INDEX. IF ITS ONLY IN THE APP IT WILL GET OVERWRITTEN BY THE
+CLUSTER" + broadened scope: "every information from the run, including audit
+logs bucket state etc has to be inside of the two indexes." On an indexer
+cluster `splunk apply cluster-bundle` OVERWRITES the app dir (etc/peer-apps),
+wiping app-local state/runs, spools and logs - so everything a run produces
+must reach an INDEX (replicated; survives bundle pushes + peer rebuilds).
+
+* **Two durable stores** (both provisioned by `brsetup -action create_indexes`):
+  `bucket_roller` = the FULL audit log stream - every log line is delivered as
+  an event (run_start/run_end, guid_append renames old+new+guid, chown,
+  splunk_stop/start, capabilities, cluster check/force, event-count PRE/POST,
+  errors/warnings; level+action+run_id+index+bucket+ts+message+structured
+  keys). `bucket_roller_snapshot` = per-bucket state inventory (name,
+  GUID-suffix/migrated, state hot/warm/cold, sizeOnDiskMB, eventCount,
+  earliest/latest - dbinspect-enriched via the bundled interpreter with
+  session-key REST; honest filesystem-only degradation when REST is down) +
+  rename before/after pairs + cold-promotion pairs, run-linked via run_id.
+* **Delivery reliable + authenticated + PRIMARY**: HEC when configured
+  (token-authenticated - the enterprise-proven channel), else oneshot under
+  the auto-detected effective service identity (v3.0.4). The operator session
+  key (threaded app->job->worker->CLI env) authenticates the management-REST
+  layers: roll, dbinspect event counts and the new inventory enrichment
+  (`--session-key-file` handoff; argv is ps-visible). Honest limitation (v3.0.4
+  live finding): raw-event ingest has NO session-key REST endpoint - HEC token
+  + oneshot identity are the ingest channels; unauthenticated local is used
+  only when it actually works.
+* **Spool durability**: spool defaults moved OUT of the app dir into
+  `$SPLUNK_HOME/var/lib/bucket_roller/spool` (var/ is never bundled, so it
+  survives `apply cluster-bundle`); pre-v3.0.6 app-dir spools are migrated on
+  startup; every run drains both spools (audit + snapshot files, each to its
+  own index/sourcetype); run_end carries the accounting tokens
+  `index_delivered=N index_spooled=M` - a run record is never silently dropped
+  (delivered, or durably spooled and re-delivered until landed).
+* **Scheduled writer** (savedsearches.conf `bucket_roller_replication_snapshot`,
+  */10, `collect index=bucket_roller_snapshot`) is an internal search - always
+  authenticated, lands cluster-wide; the CLI events add run-linked per-bucket
+  rows + rename pairs to the same index family.
+* Additive run_end tokens only; br_api payload keys UNCHANGED (the UI
+  source-of-truth swap to index reads is drop-in on the br_api/webapp side).
+
 ## v3.0.5
 
 **Hygiene/leak fix: purge runtime run/spool artifacts from the repo AND the
