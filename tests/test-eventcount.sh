@@ -539,6 +539,136 @@ PYEOF
 run_test "ec14. honesty guards: no MOCK, peer-receipt label, unavailable helper never numeric" test_no_mock_guard
 
 # ---------------------------------------------------------------------------
+# ec15: v3.0.6 read-seam fix - the EXPORT path (lab-proved). The old
+# jobs+poll+results cycle returned [] on the auth-enforcing lab although rows
+# existed; search() now POSTs /services/search/jobs/export with
+# output_mode=json_rows and parses {fields,rows}/{fields,row}/flat shapes into
+# the list-of-dicts contract. Hermetic: fake urlopen replays a MINIATURIZED
+# capture of the real lab payload + hostile/auth/retry semantics.
+# ---------------------------------------------------------------------------
+test_export_seam() {
+    python3 - <<'PYEOF'
+import importlib.util, os, io, json, time
+import urllib.request, urllib.error
+spec = importlib.util.spec_from_file_location("ec", os.environ["MOD"])
+ec = importlib.util.module_from_spec(spec); spec.loader.exec_module(ec)
+E = ec.CountError
+
+# search() sleeps 2s between retries - neutralize for the hermetic run
+_real_sleep = time.sleep
+time.sleep = lambda s: None
+try:
+    # --- parser shapes: lab-capture shape first ({"fields":..,"rows":[[..]]})
+    lab_line = json.dumps({"preview": False, "init_offset": 0, "messages": [],
+                           "fields": ["index", "_raw"],
+                           "rows": [["bucket_roller", '{"action":"run_end"}'],
+                                    ["bucket_roller_snapshot", '{"action":"snapshot_bucket"}']]})
+    assert ec._json_rows_to_dicts(json.loads(lab_line)) == [
+        {"index": "bucket_roller", "_raw": '{"action":"run_end"}'},
+        {"index": "bucket_roller_snapshot", "_raw": '{"action":"snapshot_bucket"}'}]
+    # per-object row shape + flat passthrough + never-fabricated junk
+    assert ec._json_rows_to_dicts(json.loads('{"fields":["count"],"row":["42"]}')) \
+        == [{"count": "42"}]
+    assert ec._json_rows_to_dicts(json.loads('{"count":"7"}')) == [{"count": "7"}]
+    assert ec._json_rows_to_dicts(["not", "a", "dict"]) == []
+
+    # --- transport contract via fake urlopen
+    class FakeResp:
+        def __init__(self, payload): self._p = payload
+        def read(self): return self._p if isinstance(self._p, bytes) else self._p.encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    calls, mode = [], {"queue": []}
+    def fake_urlopen(req, timeout=None, context=None):
+        calls.append(req)
+        item = mode["queue"].pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return FakeResp(item)
+    urllib.request.urlopen = fake_urlopen
+
+    t = ec.RestTransport(mgmt_uri="https://127.0.0.1:8089", auth=None, deadline_s=5)
+
+    # 1) export endpoint + json_rows + -30d default when the SPL has NO time
+    mode["queue"] = [lab_line]
+    rows = t.search("| dbinspect index=main")
+    assert len(rows) == 2 and isinstance(rows[0], dict), rows
+    req = calls[-1]
+    assert req.get_full_url().endswith("/services/search/jobs/export"), req.get_full_url()
+    assert req.get_method() == "POST"
+    body = req.data.decode()
+    assert "output_mode=json_rows" in body and "earliest_time=-30d" in body, body
+
+    # 2) SPL governs: embedded earliest=/latest= or relative token -> NO param
+    mode["queue"] = [lab_line]
+    t.search("| tstats count where index=main earliest=100 latest=200")
+    assert "earliest_time" not in calls[-1].data.decode()
+    mode["queue"] = [lab_line]
+    t.search("search index=x earliest=-24h")
+    assert "earliest_time" not in calls[-1].data.decode()
+
+    # 3) auth wall: 401 -> CountError verdict, FAIL FAST (no retry)
+    calls.clear()
+    mode["queue"] = [urllib.error.HTTPError(
+        "https://127.0.0.1:8089", 401, "refused", {},
+        io.BytesIO(b'{"messages":["auth required"]}'))]
+    try:
+        t.search("search index=main")
+        raise SystemExit("401 must raise CountError")
+    except E as e:
+        assert "refused auth (HTTP 401)" in str(e), str(e)
+    assert len(calls) == 1, "auth verdict must not retry"
+
+    # 4) other HTTP: honest CountError, no retry
+    calls.clear()
+    mode["queue"] = [urllib.error.HTTPError(
+        "https://127.0.0.1:8089", 500, "oops", {}, io.BytesIO(b"boom"))]
+    try:
+        t.search("search index=main")
+        raise SystemExit("500 must raise CountError")
+    except E as e:
+        assert "HTTP 500" in str(e), str(e)
+    assert len(calls) == 1
+
+    # 5) transport hiccup: ONE retry, then success (restart window)
+    calls.clear()
+    mode["queue"] = [urllib.error.URLError("connection refused"), lab_line]
+    rows = t.search("search index=main")
+    assert len(rows) == 2 and len(calls) == 2, (len(rows), len(calls))
+
+    # 6) unreachable twice: honest CountError after the single retry
+    calls.clear()
+    mode["queue"] = [urllib.error.URLError("a"), urllib.error.URLError("b")]
+    try:
+        t.search("search index=main")
+        raise SystemExit("double failure must raise CountError")
+    except E as e:
+        assert "unreachable after retry" in str(e), str(e)
+    assert len(calls) == 2
+
+    # 7) garbage line: CountError (never fabricated rows), no retry
+    calls.clear()
+    mode["queue"] = ["{not json at all"]
+    try:
+        t.search("search index=main")
+        raise SystemExit("garbage must raise CountError")
+    except E as e:
+        assert "non-JSON" in str(e), str(e)
+    assert len(calls) == 1
+
+    # 8) tstats consumer compatibility: field-name keys survive the zip
+    mode["queue"] = [json.dumps({"fields": ["count"], "rows": [["719369293"]]})]
+    rows = t.search("| tstats count where index=main earliest=1 latest=2")
+    assert ec._to_epoch(rows[0]["count"], "x") == 719369293, rows
+    print("export-seam parsing + contract OK")
+finally:
+    time.sleep = _real_sleep
+PYEOF
+}
+run_test "ec15. read-seam export path: json_rows parsing (lab shape), SPL-governs/-30d, auth fail-fast, one retry, no fabrication" test_export_seam
+
+# ---------------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ "$FAIL" -gt 0 ]]; then
     printf 'failed: %s\n' "${FAILED_TESTS[*]}"

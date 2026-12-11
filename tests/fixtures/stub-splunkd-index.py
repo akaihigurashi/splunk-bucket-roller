@@ -16,6 +16,9 @@ admin:SplunkLab2026!, else 401):
   POST /services/search/jobs                  create a job from the SPL
   GET  /services/search/jobs/<sid>            dispatchState DONE
   GET  /services/search/jobs/<sid>/results    execute the SPL against the store
+  POST /services/search/jobs/export           stream json_rows NDJSON (the
+       v3.0.6 read-seam path br_eventcount.RestTransport.search() uses; lab-
+       proved shape: one object with fields[] + rows[][])
   POST /services/data/inputs/oneshot          ingest a NDJSON file (name=<path>)
   POST /services/collector/event              HEC-style ingest (JSON / NDJSON)
   GET  /services/authentication/current-context  admin identity
@@ -205,6 +208,31 @@ class Handler(BaseHTTPRequestHandler):
                 sid = "stub-%d" % _job_counter[0]
                 JOBS[sid] = spl
             return self._send(201, {"sid": sid})
+        if path == "/services/search/jobs/export":
+            # v3.0.6 read-seam: RestTransport.search() POSTs here with
+            # output_mode=json_rows (the lab-proved path). Faithful stream
+            # shape: one NDJSON object carrying fields[] + rows[][].
+            form = self._form()
+            spl = (form.get("search") or [""])[0]
+            om = (form.get("output_mode") or [""])[0]
+            if om != "json_rows":
+                return self._send(400, {"messages": [{"text": "stub export supports output_mode=json_rows only"}]})
+            rows = run_spl(spl)
+            if rows:
+                fields = list(rows[0].keys())
+                payload = {"preview": False, "init_offset": 0, "messages": [],
+                           "fields": fields,
+                           "rows": [[r.get(f) for f in fields] for r in rows]}
+            else:
+                payload = {"preview": False, "init_offset": 0, "messages": [],
+                           "fields": [], "rows": []}
+            body = (json.dumps(payload) + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return None
         if path == "/services/data/inputs/oneshot":
             form = self._form()
             name = (form.get("name") or [""])[0]

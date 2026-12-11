@@ -115,7 +115,6 @@ SESSION_KEY_RE = re.compile(r"^[\x21-\x7E]+$")  # printable ASCII, no space/CTL:
 # blocks CRLF header injection but accepts real Splunk tokens (live-proved
 # 9.2.1 admin sessionKey carries '^' and '_', so an alnum-only rule rejects
 # valid keys). The threat is control chars/whitespace, not specific symbols.
-SID_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 # Parity with the CLI is_legacy_bucket()/br_logparse GUID_DIR_RE: bucket dirs
 # are (db|rb|tb)_<latest>_<earliest>_<localid>[_<uuid>]; legacy = NO uuid tail.
 BUCKET_DIR_RE = re.compile(r"^(db|rb|tb)_(\d+)_(\d+)_(\d+)"
@@ -319,14 +318,50 @@ def _mgmt_uri_from_home(splunk_home):
     return DEFAULT_MGMT
 
 
+# SPL carries its own time governance (earliest=/latest= or a relative-time
+# token like -30d/-24h)? Then the export request must NOT add earliest_time
+# (SPL governs). Otherwise the -30d default bounds the window.
+_SPL_TIME_RE = re.compile(r"(earliest|latest)\s*=|-[0-9]+\s*[smhdw]")
+
+
+def _json_rows_to_dicts(obj):
+    """One json_rows export line -> list of {field: value} dicts.
+
+    Tolerates the observed export shapes (lab-proved shape first):
+      * {"fields": [...], "row":  [...]}    - one row per JSON object (common)
+      * {"fields": [...], "rows": [[...]]}  - rows array in a single object
+      * flat {field: value, ...}            - passed through as one row dict
+    Non-dict lines yield nothing (never fabricated rows).
+    """
+    if isinstance(obj, dict) and isinstance(obj.get("fields"), list):
+        fields = obj["fields"]
+        out = []
+        if isinstance(obj.get("row"), list):
+            out.append(dict(zip(fields, obj["row"])))
+        if isinstance(obj.get("rows"), list):
+            for r in obj["rows"]:
+                if isinstance(r, list):
+                    out.append(dict(zip(fields, r)))
+        return out
+    if isinstance(obj, dict):
+        return [obj]
+    return []
+
+
 class RestTransport:
     """Duck-typed transport: .search(spl) -> [result rows], .get_json(path,
     params) -> parsed dict. Tests stub these two methods with fixtures.
 
-    search() runs a full job cycle (POST /services/search/jobs -> poll
-    dispatchState -> GET results?count=0). ONE retry on transport failure
-    (Splunk may be mid-restart); 401/403 fail fast - an auth wall is a verdict,
-    not a transient. count=0 = all result rows (REST convention; live-probed).
+    search() runs the PROVEN EXPORT path (v3.0.6 read-seam fix): ONE
+    POST /services/search/jobs/export with output_mode=json_rows, streamed to
+    completion - the lab-proved rows path (the older POST /services/search/
+    jobs + poll + GET /results?output_mode=json cycle returned [] on the
+    auth-enforcing lab although rows existed). earliest_time=-30d bounds the
+    window ONLY when the SPL carries no time governance of its own (tstats
+    SPLs embed earliest=/latest=; dbinspect is not time-bound). ONE retry on
+    transport failure (Splunk may be mid-restart); 401/403 fail fast - an auth
+    wall is a verdict, not a transient. Rows come back as list-of-dicts
+    (field-name keys), the shape tstats/dbinspect consumers already read.
     """
 
     def __init__(self, splunk_home=None, auth=None, mgmt_uri=None,
@@ -375,36 +410,47 @@ class RestTransport:
         return self._request("GET", url)
 
     def _job_cycle(self, spl):
-        created = self._request("POST", self.mgmt + "/services/search/jobs",
-                                {"search": spl, "output_mode": "json",
-                                 "earliest_time": "0"})
-        sid = created.get("sid") if isinstance(created, dict) else None
-        if not isinstance(sid, str) or not SID_RE.match(sid):
-            raise CountError("search job creation returned no usable sid: %r"
-                             % (str(created)[:120],))
-        deadline = time.time() + self.deadline_s
-        state = ""
-        while time.time() < deadline:
-            doc = self.get_json("/services/search/jobs/" + sid, {"output_mode": "json"})
+        # v3.0.6 read-seam fix: the EXPORT endpoint is the lab-proved path
+        # (jobs+poll+results returned [] there although rows existed). One
+        # streamed request; json_rows lines parsed into the list-of-dicts
+        # contract search() consumers (tstats/dbinspect counts, br_api index
+        # reads) depend on. CountError semantics unchanged: 401/403 = auth
+        # verdict (fail fast, no retry); other transport hiccups are retried
+        # ONCE by search().
+        params = {"search": spl, "output_mode": "json_rows"}
+        if not _SPL_TIME_RE.search(spl):
+            params["earliest_time"] = "-30d"   # SPL governs when it carries a range
+        data = urllib.parse.urlencode(params).encode("utf-8")
+        req = urllib.request.Request(self.mgmt + "/services/search/jobs/export",
+                                     data=data, headers=self.headers, method="POST")
+        try:
+            # timeout = the job deadline: export streams until the search is
+            # DONE, so the socket must survive a slow tstats (the old polling
+            # path bounded total wall time via deadline_s the same way).
+            with urllib.request.urlopen(req, timeout=self.deadline_s,
+                                        context=self._ssl) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            body = ""
             try:
-                content = doc["entry"][0]["content"]
-            except (KeyError, IndexError, TypeError):
-                raise CountError("job status payload malformed for sid %s" % sid)
-            state = content.get("dispatchState", "")
-            if state == "DONE":
-                break
-            if state == "FAILED":
-                raise CountError("search job FAILED: %s"
-                                 % str(content.get("messages", ""))[:200])
-            time.sleep(0.4)
-        else:
-            raise CountError("search job %s not DONE within %ss (state=%s)"
-                             % (sid, self.deadline_s, state or "?"))
-        doc = self.get_json("/services/search/jobs/%s/results" % sid,
-                            {"output_mode": "json", "count": "0"})
-        rows = doc.get("results") if isinstance(doc, dict) else None
-        if not isinstance(rows, list):
-            raise CountError("search results payload has no results list")
+                body = e.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                pass
+            if e.code in (401, 403):
+                raise CountError("management REST refused auth (HTTP %d): %s"
+                                 % (e.code, body or "no body"))
+            raise CountError("management REST HTTP %d: %s" % (e.code, body))
+        rows = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                raise CountError("export path returned a non-JSON line "
+                                 "(%d bytes)" % len(line))
+            rows.extend(_json_rows_to_dicts(obj))
         return rows
 
     def search(self, spl):
