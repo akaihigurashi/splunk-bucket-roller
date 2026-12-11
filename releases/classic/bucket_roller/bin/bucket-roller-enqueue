@@ -31,6 +31,10 @@
 #   --roll-wait N       max seconds to wait for hot buckets to roll (int >= 0)
 #   --hec-url URL       HEC endpoint for job events (optional)
 #   --hec-token TOKEN   HEC token (optional)
+#   --session-key KEY   operator Splunk session key (optional; v3.0.4 - the
+#                       app queue path threads the operator session so the
+#                       CLI can do authenticated local REST on enterprise
+#                       instances; blanked before terminal job moves)
 #   --hec-index NAME    index for HEC events (default: bucket_roller)
 #   --log-file PATH     log file for the migration run (optional)
 #   --splunk-home PATH  Splunk base dir for the job (optional; empty = the
@@ -82,6 +86,9 @@ JOB_TEST_BUCKETS=3   # warm-bucket cycles (CLI default)
 JOB_TEST_EVENTS=200  # synthetic events per cycle (CLI default)
 JOB_HEC_URL=""
 JOB_HEC_TOKEN=""
+JOB_SESSION_KEY=""    # v3.0.4: operator Splunk session key (app queue path);
+                      # rides options.session_key, the worker passes it to the
+                      # CLI via ENV only, and blanks it before terminal moves.
 JOB_HEC_INDEX="bucket_roller"
 JOB_LOG_FILE=""
 JOB_SPLUNK_HOME=""
@@ -105,6 +112,8 @@ splunk_home_has_dotdot() {
 # keeps json_escape from ever producing \" inside the token, which makes the
 # worker's pre-filing token blanking (sed) safe.
 HEC_TOKEN_RE='^[A-Za-z0-9_.:\-]+$'
+# v3.0.4: session keys are alphanumerics (matches the CLI's --auth validation)
+SESSION_KEY_RE='^[A-Za-z0-9]{1,200}$'
 
 # Robust header extraction: comment/blank lines from line 2 until the FIRST
 # code line (no fragile hard-coded end range).
@@ -209,6 +218,8 @@ parse_args() {
             --hec-url=*)  JOB_HEC_URL="${1#*=}" ;;
             --hec-token)  [[ $# -ge 2 ]] || { echo "ERROR: --hec-token requires a value" >&2; exit 2; }; JOB_HEC_TOKEN="$2"; shift ;;
             --hec-token=*) JOB_HEC_TOKEN="${1#*=}" ;;
+            --session-key)  [[ $# -ge 2 ]] || { echo "ERROR: --session-key requires a value" >&2; exit 2; }; JOB_SESSION_KEY="$2"; shift ;;
+            --session-key=*) JOB_SESSION_KEY="${1#*=}" ;;
             --hec-index)  [[ $# -ge 2 ]] || { echo "ERROR: --hec-index requires a value" >&2; exit 2; }; JOB_HEC_INDEX="$2"; shift ;;
             --hec-index=*) JOB_HEC_INDEX="${1#*=}" ;;
             --log-file)   [[ $# -ge 2 ]] || { echo "ERROR: --log-file requires a value" >&2; exit 2; }; JOB_LOG_FILE="$2"; shift ;;
@@ -234,7 +245,7 @@ build_job_json() {
         [[ -n "$idx_json" ]] && idx_json+=", "
         idx_json+="\"$(json_escape "$i")\""
     done
-    printf '{"job_id":"%s","created_at":%d,"created_by":"%s","requested_via":"%s","indexes":[%s],"options":{"dry_run":%s,"roll_wait":%d,"test_mode":%s,"force":%s,"test_buckets":%d,"test_events":%d,"hec_url":"%s","hec_token":"%s","hec_index":"%s","log_file":"%s","splunk_home":"%s"},"status":"queued"}' \
+    printf '{"job_id":"%s","created_at":%d,"created_by":"%s","requested_via":"%s","indexes":[%s],"options":{"dry_run":%s,"roll_wait":%d,"test_mode":%s,"force":%s,"test_buckets":%d,"test_events":%d,"hec_url":"%s","hec_token":"%s","session_key":"%s","hec_index":"%s","log_file":"%s","splunk_home":"%s"},"status":"queued"}' \
         "$(json_escape "$job_id")" \
         "$(date +%s)" \
         "$(json_escape "${USER:-unknown}")" \
@@ -248,6 +259,7 @@ build_job_json() {
         "$JOB_TEST_EVENTS" \
         "$(json_escape "$JOB_HEC_URL")" \
         "$(json_escape "$JOB_HEC_TOKEN")" \
+        "$(json_escape "$JOB_SESSION_KEY")" \
         "$(json_escape "$JOB_HEC_INDEX")" \
         "$(json_escape "$JOB_LOG_FILE")" \
         "$(json_escape "$JOB_SPLUNK_HOME")"
@@ -282,6 +294,13 @@ main() {
         # Never echo the token itself in the error message.
         [[ "$JOB_HEC_TOKEN" =~ $HEC_TOKEN_RE ]] || {
             echo "ERROR: --hec-token contains unsupported characters (allowed: letters, digits, underscore, dot, colon, hyphen)" >&2
+            exit 2
+        }
+    fi
+    if [[ -n "$JOB_SESSION_KEY" ]]; then
+        # Never echo the key itself in the error message.
+        [[ "$JOB_SESSION_KEY" =~ $SESSION_KEY_RE ]] || {
+            echo "ERROR: --session-key contains unsupported characters (session keys are alphanumeric)" >&2
             exit 2
         }
     fi

@@ -22,11 +22,12 @@ in restmap.conf gates every method at the platform level; ON TOP of that the
 destructive actions (create_indexes, and a REAL queue = not dry_run and not
 test_mode) additionally require the admin role, read via current-context with
 the handler's session key and FAIL CLOSED when introspection is unavailable.
-Read-only actions (status, detect) and rehearsal queueing (dry_run/test_mode)
-need any authenticated session. The standalone guard refusal is enforced
-HERE, not merely displayed: a REAL queue on a non-clustered instance is
-refused (the CLI's policy; the queue path has NO override). Index names are
-re-validated against the queue allowlist semantics before enqueue runs.
+Read-only actions (status, detect, count) and rehearsal queueing
+(dry_run/test_mode) need any authenticated session. The standalone guard
+refusal is enforced HERE, not merely displayed: a REAL queue on a
+non-clustered instance is refused unless the operator sets force=true (v3.0.3
+audited bypass; the CLI's --force equivalent). Index names are re-validated
+against the queue allowlist semantics before enqueue runs.
 """
 import json
 import os
@@ -291,7 +292,8 @@ def roles_ok(roles, destructive):
     return bool(roles) and "admin" in roles
 
 
-def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=False):
+def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=False,
+                  session_key=None):
     # requested-via 'app': the CLI's audit vocabulary knows exactly two origins
     # ('app' = via the Splunk Web app surface - dashboards AND the SPA - 'cli');
     # lab-proved v3.0.0: anything else exits 2 before the queue file exists.
@@ -302,6 +304,12 @@ def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=Fal
         cmd.append("--dry-run")
     if force:
         cmd.append("--force")  # v3.0.3 operator bypass (job spec records it)
+    # v3.0.4 enterprise auth-wall fix: thread the OPERATOR's session key so the
+    # CLI can do authenticated local management REST (roll-hot-buckets on
+    # enterprise). Short-lived argv of the enqueue spawn only; the worker
+    # passes it to the CLI via ENV and blanks it before terminal job moves.
+    if session_key:
+        cmd += ["--session-key", str(session_key)]
     if test_mode:
         cmd.append("--test-mode")
         for knob, val, lo, hi in (("test_buckets", test_buckets, 1, 50),
@@ -337,6 +345,9 @@ def build_payload():
         "runs": lp.group_runs(lines),
         "audit": lp.audit_tail(lines, 40),
         "audit_stats": lp.audit_stats(lines),
+        # v3.0.4: per-index event-count audit records (PRE/POST delta proof);
+        # honest empty list when no run has counted yet (never a mock 0).
+        "event_audit": lp.event_audit_tail(lines, 40),
         "guard": _guard(),
         "host": {"disk": lp.disk_free(home), "splunk_home": home},
     }
@@ -414,6 +425,30 @@ class BrApiHandler(BaseRestHandler):
                 if rc != 0:
                     payload["error"] = _tail_error(out)
                 self._reply(200 if rc == 0 else 500, payload)
+            elif action == "count":
+                # v3.0.4: on-demand event-count audit (READ-ONLY, no destructive
+                # gate). REST auth = the operator's session key (in-process, no
+                # stored creds); missing key => honest module unavailable.
+                import br_eventcount as ec
+                idx = body.get("index")
+                ranges = body.get("ranges")
+                method = body.get("method", "dbinspect")
+                if not isinstance(idx, str) or not re.match(r"^[A-Za-z0-9_.\-]+$", idx):
+                    self._reply(400, {"ok": False, "error": "bad index name"})
+                    return
+                if not isinstance(ranges, list) or any(
+                        not isinstance(r, dict)
+                        or not isinstance(r.get("earliest"), int)
+                        or not isinstance(r.get("latest"), int) for r in ranges):
+                    self._reply(400, {"ok": False, "error":
+                                      "ranges must be a list of {earliest,latest} int objects"})
+                    return
+                if method not in ("tstats", "dbinspect"):
+                    self._reply(400, {"ok": False, "error": "bad method (tstats|dbinspect)"})
+                    return
+                auth = {"session_key": self.sessionKey} if getattr(self, "sessionKey", None) else None
+                res = ec.count_events(_splunk_home(), idx, ranges, auth=auth, method=method)
+                self._reply(200 if res.get("ok") else 500, res)
             elif action == "queue":
                 idxs = validate_queue_indexes(body.get("indexes"))
                 force = bool(body.get("force"))  # v3.0.3 operator bypass
@@ -427,7 +462,8 @@ class BrApiHandler(BaseRestHandler):
                 rc, out = _run(queue_command(idxs, bool(body.get("dry_run")),
                                              bool(body.get("test_mode")),
                                              body.get("test_buckets"), body.get("test_events"),
-                                             force), 300)
+                                             force,
+                                             session_key=getattr(self, "sessionKey", None)), 300)
                 m = JOB_ID_RE.search(out or "")
                 payload = {"ok": rc == 0, "action": "queue", "user": user,
                            "job_id": m.group(1) if m else None,

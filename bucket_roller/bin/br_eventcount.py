@@ -60,7 +60,7 @@ AUTH PATHS (live-probed; no stored credentials anywhere):
     This is the CLI/worker path.
   * auth={"session_key": ...}: Authorization: Splunk <key> header. br_api's
     handler context ALREADY has self.sessionKey (dispatcher-provided; the
-    v3.0.0 _roles() current-context read is lab-proved on 9.2.1) - the webapp
+    v3.0.0 _roles() current-context read is lab-proved on 9.2.1) - the browser-UI
     path runs read-only searches server-side with the OPERATOR'S session, no
     stored creds. Token-charset validated before it touches a header.
   * auth={"username","password"}: explicit basic auth (caller-supplied, never

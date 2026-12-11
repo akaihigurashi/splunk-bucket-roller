@@ -1,5 +1,81 @@
 # Changelog
 
+## v3.0.4
+
+**Corporate-defect fixes (user on 9.4.16 ENTERPRISE clustered indexer, service
+user `rcas`, home `/u01/splunk`: "it doesnt even rename the buckets").**
+
+* **Splunk identity auto-detection**: `SPLUNK_USER`/`SPLUNK_GROUP` no longer
+  blind-default to `splunk` - they are auto-detected from the RUNNING splunkd
+  process owner (`br_splunkd_owner`, shared lib), flag/env/config still wins,
+  `splunk` survives only as the no-splunkd fallback; identity + source logged
+  at INFO. The wrong identity sent `run_splunk` down a `su - splunk` path
+  (user absent -> abort BEFORE any rename) and made stray/chown logic reason
+  against the wrong owner. `check_capabilities` now also emits a LOUD
+  actionable diagnostic when a bucket dir's owner != the effective identity
+  (never a silent skip), and its guidance names the detected user. Worker
+  mirrors the detection (su fallback + root-chown target).
+* **splunkd discovery CASE fix**: the old `pgrep -f Splunkd` (capital S,
+  case-sensitive) NEVER matches the real lowercase `splunkd` - the corporate
+  log read "no running Splunkd process found" while Splunk was up, blinding
+  owner detection. One shared lowercase discovery everywhere now.
+* **Enterprise auth wall (roll-hot-buckets)**: `splunk _internal call` demands
+  auth on enterprise (the 9.2.1 FREE lab never exercised that wall - every lab
+  proof passed without it). The roll now runs a fallback chain: unauthenticated
+  local management REST POST -> operator SESSION KEY (`--auth` /
+  `BUCKET_ROLLER_AUTH`; the app queue path threads the operator session
+  automatically via job spec -> worker -> CLI ENV, charset-validated, never
+  logged/argv past enqueue, blanked before terminal job moves) -> `_internal
+  call`. Failure = CLEAR actionable ERROR naming the command + auth reason +
+  management-port override (`BUCKET_ROLLER_MGMT_REST_BASE`) - never a bare
+  "command failed at line N" - and nothing is renamed. Oneshot delivery runs
+  in the effective service-user context and names the auth wall (401/403
+  probe) + the HEC escape hatch instead of silently spooling.
+* **Dry-run clarity**: a dry run can no longer read like a completed mutation -
+  "N bucket(s) suffixed with GUID" -> "DRY RUN - would suffix N ...; NOTHING
+  was changed"; run_end -> "DRY RUN preview complete; NOTHING changed (0
+  renamed); outcome=dry_run_preview"; the webapp badges every run DRY RUN vs
+  REAL and shows the REAL run's actual renamed count (the audit stream carries
+  the exact refusal/capability error + guidance).
+* **SECURITY - cluster secret redaction**: the guard's conf scan + btool
+  evidence printed FULL conf lines, leaking `pass4SymmKey` (cluster
+  symmetric-key material, "$7$..." blob) into evidence/UI/log. Both emitters
+  now output KEY NAMES ONLY (verdict logic unchanged: name presence =
+  positive).
+
+**Event-count audit: PRE/POST proof that no legacy event is lost (user
+requirement, verbatim: "for auditing a requirement is to have a count of the
+event pre migration (legacy buckets) and after migration (prove all legacy
+events are clustered)").** New module `bin/br_eventcount.py` (agent-B unit,
+live-proved on akasplunk 9.2.1: dbinspect `eventCount` = ONE job ~0.5 s for 53
+buckets, sum == index `totalEventCount` EXACT; tstats per-range double-counts
+overlaps and stays the labeled alternative; bundled py3.7 lacks ssl so the REST
+path runs via `splunk cmd python3`, pure/reconcile paths interpreter-agnostic).
+Contract: `{ok,method,index,total,per_bucket,error}` per count; `reconcile()`
+turns PRE+POST (SAME saved ranges - after the rename the dirs are
+GUID-suffixed) into `{events_before, events_after, delta, verdict}`.
+**unavailable != 0 everywhere** - a failed count renders null/gray, never a
+fabricated zero. Integration: CLI PRE snapshot before `stop_splunk` + POST +
+reconcile after the drains (per-index `event_count` audit line + additive HEC
+keys + `state/runs/<run_id>.<index>.eventcount.json` + job_id-keyed aggregate);
+worker `state/done/<job>.state.json` carries `event_audit` (absent record =>
+honest `verdict=unavailable`); `br_api` GET payload gains `event_audit`
+(new pure parser `br_logparse.event_audit_tail`, run_end aggregate token
+attached to runs) + read-only POST `count` action (operator session key, no
+stored creds); run history gains an events (pre → post Δ) column with verdict
+chips (pass/mismatch/unavailable), the audit screen an Event-audit panel.
+Harness: test 64 wraps `tests/test-eventcount.sh` (14 hermetic sub-tests).
+
+**README: indexer-cluster install guidance (user hit this live).** The app
+runs on INDEXER PEERS (buckets are local; the manager has none); a
+manager-`etc/apps` install does NOT distribute. Two paths documented: per-peer
+direct install (remove old copies from `etc/apps` AND peer-app dirs first,
+unzip → `etc/apps` → chown → RESTART splunkd) vs manager-apps +
+`splunk apply cluster-bundle` (peers restart; remove direct peer copies to
+avoid dual-copy conflict). Run per peer holding legacy buckets; on clustered
+peers the verdict is `clustered` (allowed by default), `--force`/`force=true`
+stays the audited operator bypass when detection is wrong.
+
 ## v3.0.3
 
 Two user-reported defects fixed together, plus the operator-decided force path.

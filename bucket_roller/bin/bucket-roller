@@ -18,7 +18,7 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="3.0.3"
+SCRIPT_VERSION="3.0.4"
 
 # APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT. Everything the tool
 # writes lives under the app folder - layout:
@@ -83,6 +83,9 @@ SPLUNK_DB=""
 SPLUNK_BIN=""
 SPLUNK_USER="$SPLUNK_USER_DEFAULT"
 SPLUNK_GROUP="$SPLUNK_GROUP_DEFAULT"
+SPLUNK_USER_SOURCE="default (not yet resolved)"   # v3.0.4: set in resolve_options
+                                                 # (flag/env/config vs auto-detected
+                                                 # from the running splunkd owner)
 LOG_FILE="$LOG_FILE_DEFAULT"
 CONFIG_FILE="$CONFIG_FILE_DEFAULT"
 LOCK_FILE="$LOCK_FILE_DEFAULT"
@@ -139,6 +142,12 @@ TOTAL_LEGACY=0
 REQUESTED_VIA="cli"   # "cli" | "app" (the worker passes the job's value down)
 JOB_ID=""             # queue job id (app-triggered runs; empty for CLI runs)
 OPERATOR=""           # effective user (SUDO_USER under sudo); resolved in resolve_options
+# v3.0.4 enterprise auth-wall fix: operator Splunk SESSION KEY (flag --auth /
+# env BUCKET_ROLLER_AUTH; the app queue path threads the operator's session
+# automatically). Used for authenticated local management REST (roll-hot-
+# buckets). NEVER logged, never in argv after enqueue (env only); charset-
+# validated in resolve_options.
+SESSION_KEY=""
 # HEC spool/replay (v2.2.0): events that cannot be delivered - because Splunk
 # is stopped during the rename phase, or delivery failed - are appended to a
 # local spool file (NDJSON, dir 0700 / file 0600) and re-POSTed after
@@ -147,6 +156,9 @@ OPERATOR=""           # effective user (SUDO_USER under sudo); resolved in resol
 # the spool for the next run and WARNs with its path.
 HEC_SPOOL_DIR=""      # resolved in resolve_options (default <log-dir>/bucket_roller.hec-spool)
 SPOOL_CAP_WARNED=0
+ONESHOT_AUTH_WALL=0   # v3.0.4: set by oneshot_ingest when local management REST
+                      # answers 401/403 (enterprise auth wall) -> the delivery
+                      # WARN names the reason + the HEC escape hatch.
 RENAMED_TOTAL=0       # buckets actually renamed this run (run_end audit totals)
 SKIPPED_TOTAL=0       # legacy buckets NOT renamed (run_end audit totals)
 HEC_EVENT_EXTRA=""    # pending extra event keys - JSON fragment, see hec_extra()
@@ -219,17 +231,19 @@ on_exit() {
         RUN_END_LOGGED=1
         log INFO run_end "run finished with exit status ${status}; run_id=${RUN_ID}"
     fi
-    if [[ -n "$RUN_ID" && "$DRY_RUN" -eq 1 ]]; then
+    if [[ -n "$RUN_ID" && "$DRY_RUN" -eq 1 && "${RUN_END_LOGGED:-0}" -eq 0 ]]; then
         # v2.6.0 tile fix: dry-run run_end MUST carry a legacy count too, or the
         # "Legacy buckets remaining" tile (latest run_end) renders blank after
         # every dry-run. Counting is read-only - dry-run stays plan-only.
+        # v3.0.4: only when the main flow did NOT already log a (dry) run_end -
+        # aborted dry runs land here with the honest "nothing changed" line.
         local dry_total=0 dry_n dry_i
         for dry_i in "${SELECTED_INDEXES[@]}"; do
             dry_n="$(count_legacy_buckets "$dry_i" 2>/dev/null || printf '0')"
             [[ "$dry_n" =~ ^[0-9]+$ ]] || dry_n=0
             dry_total=$((dry_total + dry_n))
         done
-        log INFO run_end "dry-run mode: no changes were made; total_legacy_buckets=${dry_total}"
+        log INFO run_end "DRY RUN aborted/finished early; NOTHING changed (0 renamed); total_legacy_buckets=${dry_total}; outcome=dry_run_preview"
     fi
     exit "$status"
 }
@@ -319,7 +333,11 @@ oneshot_send_event() {
     fi
     rm -f "$file" 2>/dev/null || true
     oneshot_spool_append "$payload" || true   # never abort the run over ingestion
-    log WARN oneshot_error "oneshot delivery failed (action=${action}); event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; local log remains source of truth"
+    if [[ "${ONESHOT_AUTH_WALL:-0}" -eq 1 ]]; then
+        log WARN oneshot_error "oneshot delivery failed (action=${action}) AND local management REST answers 401/403 (enterprise auth wall): 'splunk add oneshot' is refused without authentication here. Event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>} (it drains on a later successful run); the local log remains source of truth. For delivery on this instance use HEC (set hec_url/hec_token in <app>/conf/bucket-roller.conf) or run the CLI as the Splunk service user."
+    else
+        log WARN oneshot_error "oneshot delivery failed (action=${action}); event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; local log remains source of truth"
+    fi
 }
 
 # json_escape STRING -> JSON-safe string body (no surrounding quotes).
@@ -586,6 +604,43 @@ run_splunk() {
     fi
 }
 
+# v3.0.4 event-count audit: run bundled python (the counting module or a pure
+# json snippet) under `splunk cmd python3` - the ONLY invocation that gets the
+# ssl lib env (bare py3.7 cannot import ssl; pure paths work anywhere). Same
+# dual-path pattern as run_splunk (as splunk user direct, else su). BEST
+# EFFORT: callers must treat a non-zero rc as an honest unavailable record;
+# counting NEVER aborts or fails a migration (additive audit invariant).
+ec_bundled_py() {   # ec_bundled_py <outfile> <python args...>
+    local out="$1"; shift
+    if [[ "$(id -un)" == "$SPLUNK_USER" ]]; then
+        "$SPLUNK_BIN" cmd python3 "$@" > "$out" 2>/dev/null
+    else
+        su - "$SPLUNK_USER" -c "$(printf '%q ' "$SPLUNK_BIN" cmd python3 "$@")" > "$out" 2>/dev/null
+    fi
+}
+
+# eventcount_run METHOD INDEX RANGES_ARG OUT_FILE (RANGES_ARG: --legacy-dirs
+# for PRE, or "--ranges-file <f>" for POST). READ-ONLY counting via the
+# bundled interpreter under `splunk cmd`. A failure writes an honest
+# unavailable JSON (total=null, NEVER 0) and never aborts the run.
+eventcount_run() {
+    local method="$1" idx="$2" ranges_arg="$3" out="$4"
+    local mod="$APP_ROOT/bin/br_eventcount.py"
+    if [[ ! -f "$mod" ]]; then
+        printf '{"ok":false,"method":"unavailable","index":"%s","total":null,"per_bucket":[],"error":"br_eventcount.py missing"}\n' "$idx" > "$out"
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    if ec_bundled_py "$out" "$mod" count --splunk-home "$SPLUNK_HOME" \
+            --index "$idx" --method "$method" $ranges_arg; then
+        return 0
+    fi
+    # non-zero rc: keep whatever honest JSON the module printed (ok=false with
+    # a reason); only fill the gap when nothing landed on disk.
+    [[ -s "$out" ]] || printf '{"ok":false,"method":"unavailable","index":"%s","total":null,"per_bucket":[],"error":"count invocation failed"}\n' "$idx" > "$out"
+    return 0
+}
+
 # ----------------------------------------------------------------------------
 # Splunk stop/start, standard (splunk user) vs optional root (--as-root) path
 # ----------------------------------------------------------------------------
@@ -726,10 +781,63 @@ count_legacy_buckets() {
 #   POST /data/indexes/<index>/roll-hot-buckets
 # (roll-hot-buckets is a documented index maintenance operation; see
 #  https://docs.splunk.com/Documentation/Splunk/latest/RESTAPI/RESTindexes)
+# v3.0.4 enterprise auth-wall fix (user 9.4.16 clustered: REAL run aborted
+# with a bare "command failed at line N" at roll-hot-buckets). `splunk
+# _internal call` DEMANDS auth on enterprise; the 9.2.1 FREE lab never
+# exercised that wall, so every lab proof passed without it. ONE fallback
+# chain, used by BOTH the REAL roll and test mode:
+#   1. local management REST POST via curl - UNAUTHENTICATED first (works on
+#      instances that allow local unauth, e.g. the lab; enterprise 401s and
+#      falls through), THEN with the operator session key when one is threaded
+#      (--auth / BUCKET_ROLLER_AUTH, app queue path rides it automatically).
+#   2. `splunk _internal call` via run_splunk (service-user context; the
+#      historical path - still correct where local CLI trust applies).
+# Every failure ends in a CLEAR actionable ERROR naming the command + the auth
+# reason - never a bare line number. Base URL override: BUCKET_ROLLER_MGMT_REST_BASE.
+splunk_roll_hot_buckets() {   # INDEX -> rc 0 when a roll was issued, 1 when ALL paths failed
+    local index="$1" base url body code rc="" attempt class=""
+    base="${BUCKET_ROLLER_MGMT_REST_BASE:-https://127.0.0.1:8089}"
+    url="$base/services/data/indexes/$index/roll-hot-buckets?output_mode=json"
+    if command -v curl >/dev/null 2>&1; then
+        # attempt 1: unauthenticated local REST (fast path where allowed)
+        code="$(curl -sk -m 10 -o /dev/null -w '%{http_code}' -X POST "$url" 2>/dev/null)" || code=""
+        if [[ "$code" =~ ^2 ]]; then
+            log INFO roll_hot_buckets "roll-hot-buckets issued via local management REST (unauthenticated): HTTP $code" "$index"
+            return 0
+        fi
+        # attempt 2: same POST with the operator session key (enterprise wall)
+        if [[ -n "$SESSION_KEY" ]]; then
+            code="$(curl -sk -m 10 -o /dev/null -w '%{http_code}' -X POST \
+                -H "Authorization: Splunk $SESSION_KEY" "$url" 2>/dev/null)" || code=""
+            if [[ "$code" =~ ^2 ]]; then
+                log INFO roll_hot_buckets "roll-hot-buckets issued via local management REST (operator session key): HTTP $code" "$index"
+                return 0
+            fi
+            class="session-key attempt returned HTTP ${code:-<no answer>}"
+        else
+            class="no operator session key threaded (--auth / BUCKET_ROLLER_AUTH; app queue path rides the operator session automatically)"
+        fi
+    else
+        class="curl not available on this host"
+    fi
+    # attempt 3: the historical service-user CLI path
+    if run_splunk "_internal call /data/indexes/${index}/roll-hot-buckets -method POST" >/dev/null 2>&1; then
+        log INFO roll_hot_buckets "roll-hot-buckets issued via 'splunk _internal call' (service-user CLI)" "$index"
+        return 0
+    fi
+    log ERROR roll_hot_buckets "could NOT roll hot buckets for index ${index}. Tried: (1) local management REST POST ${url} - ${class}; (2) 'splunk _internal call /data/indexes/${index}/roll-hot-buckets' as ${SPLUNK_USER} - refused/failed. On enterprise instances the local CLI/REST management demands authentication: thread the operator session key (--auth KEY or BUCKET_ROLLER_AUTH=KEY), or check the management port (BUCKET_ROLLER_MGMT_REST_BASE, default https://127.0.0.1:8089). The run aborts here - nothing was renamed." "$index"
+    return 1
+}
+
 roll_hot_buckets() {
     local index="$1"
     log INFO roll_hot_buckets "rolling hot buckets for index ${index}" "$index"
-    run_splunk "_internal call /data/indexes/${index}/roll-hot-buckets -method POST"
+    if ! splunk_roll_hot_buckets "$index"; then
+        # The helper logged the CLEAR actionable ERROR (command + auth reason).
+        # exit (not return 1) so set -e's ERR trap cannot add a bare
+        # "command failed at line N" on top; on_exit still restores Splunk.
+        exit 1
+    fi
     log INFO roll_hot_buckets "roll-hot-buckets POST issued for index ${index}; waiting up to ${ROLL_WAIT}s" "$index"
     wait_for_roll "$index"
 }
@@ -755,11 +863,16 @@ test_mode_indexed_count() {
     printf '%s\n' "$n"
 }
 
-# test_mode_roll_post INDEX -> POST roll-hot-buckets via run_splunk; returns
-# the POST rc to the caller WITHOUT aborting it (callers use it in `if !`).
+# test_mode_roll_post INDEX -> issue the roll-hot-buckets POST through the
+# SAME v3.0.4 fallback chain as the REAL path (REST unauth -> session key ->
+# _internal call); returns the POST rc to the caller WITHOUT aborting it
+# (callers use it in `if !`).
 test_mode_roll_post() {
     local idx="$1"
-    run_splunk "_internal call /data/indexes/${idx}/roll-hot-buckets -method POST"
+    splunk_roll_hot_buckets "$idx" >/dev/null 2>&1 || return 1
+    # keep the per-attempt lines for the test-mode diagnostics (they were
+    # logged by the helper); re-emit nothing here.
+    return 0
 }
 
 # test_mode_ensure_legacy_buckets INDEX
@@ -869,7 +982,11 @@ promote_cold() {
             moved=$((moved + 1))
         fi
     done
-    log INFO promote_cold "index ${index}: ${moved} cold bucket(s) promoted" "$index"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        log INFO promote_cold "index ${index}: DRY RUN - would promote ${moved} cold bucket(s); nothing moved" "$index"
+    else
+        log INFO promote_cold "index ${index}: ${moved} cold bucket(s) promoted" "$index"
+    fi
 }
 
 # append_guid_to_buckets INDEX GUID
@@ -905,19 +1022,28 @@ append_guid_to_buckets() {
             renamed=$((renamed + 1))
         fi
     done
-    log INFO guid_append "index ${index}: ${renamed} bucket(s) suffixed with GUID" "$index" "" "$guid"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        # v3.0.4 UX-honesty fix: a dry run must NEVER read like a completed
+        # mutation ("6 bucket(s) suffixed with GUID" was the corporate-user's
+        # exact confusion - nothing was suffixed).
+        log INFO guid_append "index ${index}: DRY RUN - would suffix ${renamed} bucket(s) with GUID; NOTHING was changed" "$index" "" "$guid"
+    else
+        log INFO guid_append "index ${index}: ${renamed} bucket(s) suffixed with GUID" "$index" "" "$guid"
+    fi
 }
 
-# find_stray_dirs INDEX -> newline-separated bucket dirs in db/ NOT owned by
-# the splunk user (empty if none). Used to decide whether the chown safety net
-# is needed at all.
+# find_stray_dirs INDEX -> newline-separated "dirname (owner=X)" entries for
+# bucket dirs in db/ NOT owned by the effective splunk service identity
+# (empty if none). Used to decide whether the chown safety net is needed at
+# all; v3.0.4: the owner rides along so the WARN is actionable, not a guess.
 find_stray_dirs() {
-    local index="$1" db_dir="$SPLUNK_DB/$1/db" b
+    local index="$1" db_dir="$SPLUNK_DB/$1/db" b owner
     [[ -d "$db_dir" ]] || return 0
     for b in "$db_dir"/*; do
         [[ -d "$b" ]] || continue
-        if [[ "$(stat -c '%U' "$b" 2>/dev/null || echo unknown)" != "$SPLUNK_USER" ]]; then
-            printf '%s\n' "$(basename "$b")"
+        owner="$(stat -c '%U' "$b" 2>/dev/null || echo unknown)"
+        if [[ "$owner" != "$SPLUNK_USER" ]]; then
+            printf '%s (owner=%s)\n' "$(basename "$b")" "$owner"
         fi
     done
     return 0
@@ -1031,7 +1157,7 @@ chown_index() {
             log WARN chown "chown failed for ${SPLUNK_DB}/${index}; migration continues (stray dirs: ${strays_joined})" "$index"
         fi
     else
-        log WARN chown "stray non-${SPLUNK_USER}-owned bucket dir(s) in index ${index}: ${strays_joined}- skipped chown (standard splunk-user mode); fixing them needs the root path: sudo $SCRIPT_NAME --as-root --index ${index}" "$index"
+        log WARN chown "stray non-${SPLUNK_USER}-owned bucket dir(s) in index ${index}: ${strays_joined}- skipped chown (standard splunk-user mode; identity in effect: ${SPLUNK_USER}:${SPLUNK_GROUP}, ${SPLUNK_USER_SOURCE}); renames proceed but ownership stays inconsistent - fix with: sudo $SCRIPT_NAME --as-root --index ${index} (chown sweep) or --splunk-user <owner shown above>" "$index"
     fi
 }
 
@@ -1138,7 +1264,7 @@ validate_index() {
 # ownership. We verify exactly that, plus warn (not fail) when Splunkd is
 # managed by someone else. Root (--as-root) is only for documented edge cases.
 check_capabilities() {
-    local rc=0 idx sub dir pid splunkd_owner me
+    local rc=0 idx sub dir pid splunkd_owner me db_owner
     me="$(id -un)"
 
     # 1. Rename capability: write+exec on each selected index's db/ and colddb/.
@@ -1151,19 +1277,33 @@ check_capabilities() {
                 rc=1
             fi
         done
+        # 1b. v3.0.4 ownership consistency: the db/ dir owned by someone OTHER
+        # than the effective splunk service identity is a real hazard (rename
+        # may still succeed but ownership ends up inconsistent, and the chown
+        # safety net only fixes it on the root path). Surface it LOUDLY here -
+        # never a silent skip.
+        dir="$SPLUNK_DB/$idx/db"
+        if [[ -d "$dir" ]]; then
+            db_owner="$(stat -c '%U' "$dir" 2>/dev/null || echo unknown)"
+            if [[ "$db_owner" != "$SPLUNK_USER" ]]; then
+                log WARN capabilities "index ${idx}: db/ owned by '${db_owner}' but the effective splunk service identity is '${SPLUNK_USER}:${SPLUNK_GROUP}' (${SPLUNK_USER_SOURCE}). Renames will still be attempted, but ownership will be inconsistent afterwards. Fix (pick one): sudo $SCRIPT_NAME --as-root --index ${idx} (chown sweep) - or - if '${db_owner}' IS your service user, pass --splunk-user ${db_owner} (or set splunk_user=${db_owner} in the config / BUCKET_ROLLER_SPLUNK_USER=${db_owner})" "$idx"
+            fi
+        fi
     done
 
-    # 2. Splunk management: who owns the Splunkd process?
-    pid="$(pgrep -f Splunkd 2>/dev/null | head -1 || true)"
-    if [[ -n "$pid" ]]; then
-        splunkd_owner="$(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+    # 2. Splunk management: who owns the Splunkd process? (SAME shared
+    #    discovery as the SPLUNK_USER auto-detection - br_splunkd_owner.)
+    local _det=""
+    if _det="$(br_splunkd_owner)"; then
+        splunkd_owner="${_det%% *}"
+        pid="$(pgrep -x splunkd 2>/dev/null | head -1 || true)"
         if [[ -n "$splunkd_owner" && "$splunkd_owner" != "$me" ]]; then
-            log WARN capabilities "Splunkd (pid ${pid}) is owned by '${splunkd_owner}' but we run as '${me}'; 'splunk stop/start' may not work. If Splunk is managed by root (systemd), use the optional root path: sudo $SCRIPT_NAME --as-root. Check: ps -o user= -p \"\$(pgrep -f Splunkd | head -1)\" and systemctl cat $(splunk_service_unit) 2>/dev/null | grep -iE 'User=|Restart='"
+            log WARN capabilities "Splunkd (pid ${pid}) is owned by '${splunkd_owner}' but we run as '${me}'; 'splunk stop/start' runs via su - ${SPLUNK_USER}. If Splunk is managed by root (systemd), use the optional root path: sudo $SCRIPT_NAME --as-root. Check: ps -o user= -p \"\$(pgrep -f Splunkd | head -1)\" and systemctl cat $(splunk_service_unit) 2>/dev/null | grep -iE 'User=|Restart='"
         else
             log INFO capabilities "Splunkd is owned by '${me}' (or not running); standard splunk-user path OK - no sudo needed"
         fi
     else
-        log INFO capabilities "no running Splunkd process found; assuming splunk-user management"
+        log INFO capabilities "no running Splunkd process found; assuming splunk-user management (identity default: ${SPLUNK_USER})"
     fi
 
     # 3. The optional root path really needs root.
@@ -1175,8 +1315,8 @@ check_capabilities() {
     if [[ $rc -ne 0 ]]; then
         echo >&2
         echo "Guidance:" >&2
-        echo "  - Standard deployment: run as the 'splunk' user (no sudo):" >&2
-        echo "      su - splunk -c '$SCRIPT_NAME --index <name>'" >&2
+        echo "  - Standard deployment: run as the Splunk service user (${SPLUNK_USER}, ${SPLUNK_USER_SOURCE}), no sudo:" >&2
+        echo "      su - ${SPLUNK_USER} -c '$SCRIPT_NAME --index <name>'" >&2
         echo "  - Splunk managed by root systemd / aggressive Restart=always / stray root-owned files:" >&2
         echo "      sudo $SCRIPT_NAME --as-root [--splunk-service <unit>] --index <name>" >&2
         echo "  - Inspect ownership: ls -ld $SPLUNK_DB/<index>/db" >&2
@@ -1263,13 +1403,49 @@ resolve_options() {
     SPLUNK_DB="${SPLUNK_HOME}/var/lib/splunk"
     SPLUNK_BIN="${SPLUNK_HOME}/bin/splunk"
 
-    if [[ -n "${FLAG_SPLUNK_USER:-}" ]]; then SPLUNK_USER="$FLAG_SPLUNK_USER"
-    elif [[ -n "${BUCKET_ROLLER_SPLUNK_USER:-}" ]]; then SPLUNK_USER="$BUCKET_ROLLER_SPLUNK_USER"
-    elif [[ -n "${CFG_SPLUNK_USER:-}" ]]; then SPLUNK_USER="$CFG_SPLUNK_USER"
+    # v3.0.4 corporate-defect fix (user: "it doesnt even rename the buckets",
+    # service user rcas on a 9.4.16 cluster): SPLUNK_USER/GROUP must NOT blind
+    # default to "splunk". Explicit flag/env/config still wins; otherwise
+    # AUTO-DETECT from the running splunkd process owner (br_splunkd_owner, the
+    # same discovery basis as the splunkd candidate in the home chain). The
+    # wrong identity made run_splunk take the `su - splunk` path (user absent
+    # -> abort BEFORE any rename), and made find_stray_dirs/chown reason
+    # against the wrong owner. Logged at INFO with its source; the historical
+    # "splunk" default survives only when no splunkd is found.
+    local _su_src="" _sg_src="" _det="" _du="" _dg=""
+    if [[ -n "${FLAG_SPLUNK_USER:-}" ]]; then SPLUNK_USER="$FLAG_SPLUNK_USER"; _su_src="flag --splunk-user"
+    elif [[ -n "${BUCKET_ROLLER_SPLUNK_USER:-}" ]]; then SPLUNK_USER="$BUCKET_ROLLER_SPLUNK_USER"; _su_src="env BUCKET_ROLLER_SPLUNK_USER"
+    elif [[ -n "${CFG_SPLUNK_USER:-}" ]]; then SPLUNK_USER="$CFG_SPLUNK_USER"; _su_src="config splunk_user"
     fi
-    if [[ -n "${FLAG_SPLUNK_GROUP:-}" ]]; then SPLUNK_GROUP="$FLAG_SPLUNK_GROUP"
-    elif [[ -n "${BUCKET_ROLLER_SPLUNK_GROUP:-}" ]]; then SPLUNK_GROUP="$BUCKET_ROLLER_SPLUNK_GROUP"
-    elif [[ -n "${CFG_SPLUNK_GROUP:-}" ]]; then SPLUNK_GROUP="$CFG_SPLUNK_GROUP"
+    if [[ -n "${FLAG_SPLUNK_GROUP:-}" ]]; then SPLUNK_GROUP="$FLAG_SPLUNK_GROUP"; _sg_src="flag --splunk-group"
+    elif [[ -n "${BUCKET_ROLLER_SPLUNK_GROUP:-}" ]]; then SPLUNK_GROUP="$BUCKET_ROLLER_SPLUNK_GROUP"; _sg_src="env BUCKET_ROLLER_SPLUNK_GROUP"
+    elif [[ -n "${CFG_SPLUNK_GROUP:-}" ]]; then SPLUNK_GROUP="$CFG_SPLUNK_GROUP"; _sg_src="config splunk_group"
+    fi
+    if [[ -z "$_su_src" || -z "$_sg_src" ]]; then
+        if _det="$(br_splunkd_owner)"; then
+            _du="${_det%% *}"; _dg="${_det##* }"
+            [[ -n "$_su_src" ]] || { SPLUNK_USER="$_du"; _su_src="auto-detected from running splunkd owner"; }
+            [[ -n "$_sg_src" ]] || { SPLUNK_GROUP="$_dg"; _sg_src="auto-detected from running splunkd owner"; }
+        else
+            [[ -n "$_su_src" ]] || _su_src="default '${SPLUNK_USER}' (no running splunkd found on this host)"
+            [[ -n "$_sg_src" ]] || _sg_src="default '${SPLUNK_GROUP}' (no running splunkd found on this host)"
+        fi
+    fi
+    SPLUNK_USER_SOURCE="${_su_src}; group: ${_sg_src}"
+    # (identity logged at the END of resolve_options - LOG_FILE must be final
+    #  first, or the line lands in the default log instead of --log-file)
+
+    # v3.0.4: operator session key (--auth > env). Charset-validated (Splunk
+    # session keys are alphanumerics); the VALUE is never logged, and the
+    # queue path delivers it via env only (never argv past enqueue).
+    if [[ -n "${FLAG_AUTH:-}" ]]; then SESSION_KEY="$FLAG_AUTH"
+    elif [[ -n "${BUCKET_ROLLER_AUTH:-}" ]]; then SESSION_KEY="$BUCKET_ROLLER_AUTH"
+    fi
+    if [[ -n "$SESSION_KEY" ]]; then
+        [[ "$SESSION_KEY" =~ ^[A-Za-z0-9]{1,200}$ ]] || {
+            echo "ERROR: --auth/BUCKET_ROLLER_AUTH contains unsupported characters (session keys are alphanumeric)" >&2
+            exit 2
+        }
     fi
 
     if [[ -n "${FLAG_LOG_FILE:-}" ]]; then LOG_FILE="$FLAG_LOG_FILE"
@@ -1424,6 +1600,13 @@ resolve_options() {
         for i in "${exc_src[@]}"; do USER_EXCLUDES+=("$i"); done
     fi
 
+    # v3.0.4: identity + auth-presence audit lines, emitted LAST so they land
+    # in the FINAL log file (--log-file/env/config already resolved above).
+    log INFO splunk_user "splunk service identity: ${SPLUNK_USER}:${SPLUNK_GROUP} (${SPLUNK_USER_SOURCE})"
+    if [[ -n "$SESSION_KEY" ]]; then
+        log INFO auth "operator session key present (authenticated local REST available for roll-hot-buckets)"
+    fi
+
     # v2.4.0: root-run auto-chown rule + tool-dir layout (helpers above).
     resolve_root_chown
     ensure_tool_layout
@@ -1457,8 +1640,17 @@ Options:
   -x, --exclude NAME       Additional index to always exclude (repeatable).
       --splunk-home PATH   Splunk installation path (default: auto-detected
                           via the shared chain: env > app-relative > splunkd > defaults).
-      --splunk-user USER   OS user owning Splunk (default: splunk).
-      --splunk-group GRP   OS group owning Splunk (default: splunk).
+      --splunk-user USER   OS user owning Splunk (default: auto-detected from
+                           the running splunkd process owner; falls back to
+                           splunk when no splunkd is found - v3.0.4).
+      --splunk-group GRP   OS group owning Splunk (same auto-detection).
+      --auth KEY           Operator Splunk SESSION KEY for authenticated local
+                           management REST (roll-hot-buckets on enterprise
+                           instances where 'splunk _internal call' demands
+                           auth). Rides the app queue path automatically
+                           (operator session); env BUCKET_ROLLER_AUTH. NEVER
+                           logged; charset-validated. Optional - when absent
+                           the roll falls back to 'splunk _internal call'.
       --log-file PATH      Log file path (default: <app dir>/log/
                            bucket_roller.log; the app dir is the app folder
                            this script ships in, env BUCKET_ROLLER_HOME).
@@ -1536,7 +1728,7 @@ App dir (v2.5.0): the app folder IS the product - ALL tool-written files
 live under it (conf/ log/ state/), derived from this script's location
 (bin/..); override with BUCKET_ROLLER_HOME. Deploy = copy the app folder to
 $SPLUNK_HOME/etc/apps/.
-Env vars: BUCKET_ROLLER_HOME, BUCKET_ROLLER_SPLUNK_HOME, _SPLUNK_USER, _SPLUNK_GROUP, _LOG_FILE,
+Env vars: BUCKET_ROLLER_HOME, BUCKET_ROLLER_SPLUNK_HOME, _SPLUNK_USER, _SPLUNK_GROUP, _AUTH (session key), _LOG_FILE,
   _LOCK_FILE, _DRY_RUN, _YES, _MULTI, _INDEX (comma/space separated),
   _EXCLUDE (comma/space separated), _ROLL_WAIT, _HEC_URL, _HEC_TOKEN,
   _HEC_INDEX, _AS_ROOT, _SPLUNK_SERVICE, _REQUESTED_VIA, _JOB_ID,
@@ -1565,7 +1757,7 @@ EOF
 }
 
 parse_args() {
-    FLAG_SPLUNK_HOME="" FLAG_SPLUNK_USER="" FLAG_SPLUNK_GROUP=""
+    FLAG_SPLUNK_HOME="" FLAG_SPLUNK_USER="" FLAG_SPLUNK_GROUP="" FLAG_AUTH=""
     FLAG_LOG_FILE="" FLAG_LOCK_FILE="" FLAG_DRY_RUN="" FLAG_YES=""
     FLAG_MULTI="" FLAG_ROLL_WAIT="" FLAG_HEC_URL="" FLAG_HEC_TOKEN=""
     FLAG_HEC_INDEX="" FLAG_AS_ROOT="" FLAG_SPLUNK_SERVICE=""
@@ -1587,6 +1779,7 @@ parse_args() {
             --splunk-home)     [[ $# -ge 2 ]] || { echo "ERROR: --splunk-home requires a value" >&2; exit 2; }; FLAG_SPLUNK_HOME="$2"; shift ;;
             --splunk-home=*)   FLAG_SPLUNK_HOME="${1#*=}" ;;
             --splunk-user)     [[ $# -ge 2 ]] || { echo "ERROR: --splunk-user requires a value" >&2; exit 2; }; FLAG_SPLUNK_USER="$2"; shift ;;
+            --auth)            [[ $# -ge 2 ]] || { echo "ERROR: --auth requires a value" >&2; exit 2; }; FLAG_AUTH="$2"; shift ;;
             --splunk-group)    [[ $# -ge 2 ]] || { echo "ERROR: --splunk-group requires a value" >&2; exit 2; }; FLAG_SPLUNK_GROUP="$2"; shift ;;
             --log-file)        [[ $# -ge 2 ]] || { echo "ERROR: --log-file requires a value" >&2; exit 2; }; FLAG_LOG_FILE="$2"; shift ;;
             --log-file=*)      FLAG_LOG_FILE="${1#*=}" ;;
@@ -1799,9 +1992,30 @@ discover_hec_from_httpinput() {
 # the file. The splunk CLI is invoked as the current user (the splunk user in
 # the standard deployment; no -auth needed for the local instance).
 oneshot_ingest() {
-    local file="$1" idx="${2:-bucket_roller}" st="${3:-bucket_roller:cli}"
+    local file="$1" idx="${2:-bucket_roller}" st="${3:-bucket_roller:cli}" code=""
     [[ -x "$SPLUNK_BIN" && -f "$file" ]] || return 1
-    "$SPLUNK_BIN" add oneshot "$file" -index "$idx" -sourcetype "$st" >/dev/null 2>&1
+    # v3.0.4: run through run_splunk so the delivery uses the EFFECTIVE splunk
+    # service identity (auto-detected, corporate deployments included) instead
+    # of blindly exec'ing as whoever launched the CLI.
+    if run_splunk "add oneshot $file -index $idx -sourcetype $st" >/dev/null 2>&1; then
+        return 0
+    fi
+    # Best-effort fallback (the historical path): direct exec when the service
+    # identity differs - delivery is best-effort by design (spool on failure),
+    # and a non-splunk launching user may still write the instance spool.
+    if [[ "$(id -un)" != "$SPLUNK_USER" ]] \
+        && "$SPLUNK_BIN" add oneshot "$file" -index "$idx" -sourcetype "$st" >/dev/null 2>&1; then
+        return 0
+    fi
+    # Enterprise auth-wall probe: a 401/403 on local management REST means the
+    # instance refuses unauthenticated local delivery - name it instead of
+    # letting the event vanish into the spool silently.
+    if command -v curl >/dev/null 2>&1; then
+        code="$(curl -sk -m 5 -o /dev/null -w '%{http_code}' \
+            "${BUCKET_ROLLER_MGMT_REST_BASE:-https://127.0.0.1:8089}/services/server/info?output_mode=json" 2>/dev/null)" || code=""
+        [[ "$code" =~ ^(401|403)$ ]] && ONESHOT_AUTH_WALL=1
+    fi
+    return 1
 }
 
 # oneshot_spool_append PAYLOAD -> append one event JSON line to the oneshot
@@ -2241,6 +2455,26 @@ main() {
     done
     log INFO legacy_count "per-index legacy counts: ${summary% }"
 
+    # v3.0.4 event-count audit PRE snapshot (read-only; Splunk still up).
+    # Ranges come from the legacy dirs NOW; POST reuses the SAME saved ranges
+    # (after the rename the dirs are GUID-suffixed, so --legacy-dirs would
+    # find nothing POST - identical ranges both sides is the delta invariant).
+    declare -A EC_PRE_FILE=() EC_RANGES_FILE=()
+    if [[ $DRY_RUN -eq 0 && $TEST_MODE -eq 0 ]]; then
+        local ec_dir="$APP_ROOT/state/runs"
+        mkdir -p "$ec_dir" 2>/dev/null || true
+        local idx pre rf
+        for idx in "${SELECTED_INDEXES[@]}"; do
+            pre="$ec_dir/${RUN_ID}.${idx}.pre.json"
+            eventcount_run dbinspect "$idx" --legacy-dirs "$pre"
+            EC_PRE_FILE["$idx"]="$pre"
+            # carry the PRE ranges forward verbatim (pure json path, no ssl)
+            rf="$ec_dir/${RUN_ID}.${idx}.ranges.json"
+            ec_bundled_py /dev/null -c 'import json,sys; p=json.load(open(sys.argv[1])); json.dump([{"earliest":b["earliest"],"latest":b["latest"]} for b in p.get("per_bucket",[])], open(sys.argv[2],"w"))' "$pre" "$rf" 2>/dev/null || true
+            EC_RANGES_FILE["$idx"]="$rf"
+        done
+    fi
+
     # Phase 2: stop Splunk, read GUID, rename, chown, start Splunk
     stop_splunk
 
@@ -2287,6 +2521,64 @@ main() {
     # v2.6.0: same drain semantics for the oneshot spool (default path).
     oneshot_spool_drain
 
+    # v3.0.4 event-count audit POST + reconciliation (read-only; Splunk is
+    # back up). Same ranges as PRE; reconcile turns the two counts into the
+    # per-index audit record {events_before, events_after, delta, verdict}.
+    # unavailable renders null/gray everywhere - NEVER a fabricated 0.
+    local ec_dir="$APP_ROOT/state/runs"
+    local EC_WORST="" ec_idx vb va vd vv ec_agg_parts=() ec_sum_b=0 ec_sum_a=0 ec_have=0
+    if [[ $DRY_RUN -eq 0 && $TEST_MODE -eq 0 ]]; then
+        for ec_idx in "${SELECTED_INDEXES[@]}"; do
+            local post="$ec_dir/${RUN_ID}.${ec_idx}.post.json"
+            local rf="${EC_RANGES_FILE[$ec_idx]:-}"
+            if [[ -n "$rf" && -f "$rf" ]]; then
+                eventcount_run dbinspect "$ec_idx" "--ranges-file $rf" "$post"
+            else
+                eventcount_run dbinspect "$ec_idx" --legacy-dirs "$post"
+            fi
+            local audit="$ec_dir/${RUN_ID}.${ec_idx}.eventcount.json"
+            ec_bundled_py "$audit" "$APP_ROOT/bin/br_eventcount.py" reconcile \
+                --before "${EC_PRE_FILE[$ec_idx]}" --after "$post" 2>/dev/null || true
+            # one clean emit of the four audit fields (null-safe), then read them
+            local ecf="$ec_dir/${RUN_ID}.${ec_idx}.fields" ec_fields
+            ec_bundled_py "$ecf" -c 'import json,sys
+try:
+    r = json.load(open(sys.argv[1]))
+except Exception:
+    print("null null null unavailable"); raise SystemExit(0)
+f = lambda x: "null" if x is None else x
+print(f(r.get("events_before")), f(r.get("events_after")), f(r.get("delta")), r.get("verdict", "unavailable"))' "$audit" 2>/dev/null || true
+            ec_fields="$(cat "$ecf" 2>/dev/null || true)"
+            [[ -n "$ec_fields" ]] || ec_fields="null null null unavailable"
+            read -r vb va vd vv <<< "$ec_fields"
+            log INFO event_count "index=${ec_idx} events_before=${vb} events_after=${va} delta=${vd} verdict=${vv}; run_id=${RUN_ID}" "$ec_idx"
+            hec_extra events_before "$vb"; hec_extra events_after "$va"
+            hec_extra event_delta "$vd"; hec_extra event_verdict "$vv"
+            # aggregate: worst verdict + summed counts (null stays null)
+            case "$vv" in
+                mismatch) EC_WORST="mismatch" ;;
+                unavailable) if [[ "$EC_WORST" != "mismatch" ]]; then EC_WORST="unavailable"; fi ;;
+                pass) if [[ -z "$EC_WORST" ]]; then EC_WORST="pass"; fi ;;
+            esac
+            if [[ "$vb" != "null" && "$va" != "null" ]]; then
+                ec_sum_b=$((ec_sum_b + vb)); ec_sum_a=$((ec_sum_a + va)); ec_have=1
+            else
+                ec_have=2   # at least one unavailable -> aggregate null
+            fi
+            ec_agg_parts+=("{\"index\":\"$(json_escape "$ec_idx")\",\"events_before\":$vb,\"events_after\":$va,\"delta\":$vd,\"verdict\":\"$(json_escape "$vv")\"}")
+        done
+        # job_id-keyed aggregate copy so the worker's state/done carries it
+        if [[ -n "$JOB_ID" ]]; then
+            local agg_b="null" agg_a="null" agg_d="null"
+            if [[ $ec_have -eq 1 ]]; then
+                agg_b="$ec_sum_b"; agg_a="$ec_sum_a"; agg_d=$((ec_sum_a - ec_sum_b))
+            fi
+            printf '{"verdict":"%s","events_before":%s,"events_after":%s,"delta":%s,"per_index":[%s]}\n' \
+                "${EC_WORST:-unavailable}" "$agg_b" "$agg_a" "$agg_d" \
+                "$(IFS=,; echo "${ec_agg_parts[*]}")" > "$ec_dir/${JOB_ID}.eventcount.json"
+        fi
+    fi
+
     print_monitor_cmd "$TOTAL_LEGACY" "$guid"
 
     # Audit-rich run_end (v2.2.0, ADDITIVE event keys): totals + the auditor's
@@ -2319,7 +2611,23 @@ main() {
     hec_extra legacy_counted "$TOTAL_LEGACY"
     hec_extra renamed "$RENAMED_TOTAL"
     hec_extra skipped "$SKIPPED_TOTAL"
-    log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}"
+    # v3.0.4: additive event-audit aggregate (worst per-index verdict; empty
+    # for dry-run/test-mode which never count). Trailing token only - the
+    # overview rex splits on total_legacy_buckets= and run_history on outcome=.
+    local ec_run_end_tail=""
+    if [[ -n "$EC_WORST" ]]; then
+        hec_extra event_audit_verdict "$EC_WORST"
+        ec_run_end_tail="; event_audit=${EC_WORST}"
+    fi
+    if [[ $DRY_RUN -eq 1 ]]; then
+        # v3.0.4 UX-honesty fix: the dry-run run_end must be UNMISTAKABLE -
+        # the old line read "migration complete ... outcome=success" which the
+        # corporate auditor read as a completed REAL migration. Tokens kept:
+        # total_legacy_buckets= (overview rex) and outcome= (run_history rex).
+        log INFO run_end "DRY RUN preview complete; NOTHING changed (0 renamed); indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=dry_run_preview; re-run WITHOUT --dry-run to perform the REAL migration"
+    else
+        log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}${ec_run_end_tail}"
+    fi
     HEC_EVENT_EXTRA=""
     RUN_END_LOGGED=1
     echo -e "${GREEN}${BOLD}All done!${NC} 🚀"

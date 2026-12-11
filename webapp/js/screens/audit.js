@@ -27,6 +27,17 @@
         '<div class="kv"><span class="k">last flush</span><span class="v">' + window.BR.esc(s.stats.lastFlush) + '</span></div>' +
         '<div class="kv"><span class="k">local log</span><span class="v ' + (s.logState === "ok" ? "" : "warnv") + '">' + window.BR.esc(s.logState) + '</span></div>' +
         '<div class="hint" style="margin-top:10px">provenance keys (operator, requested_via, job_id) are additive since v2.2.0 — older events lack them; the local log remains the source of truth</div></section>' +
+        '<section class="panel stats" style="animation-delay:.2s"><div class="ph"><h2>Event audit</h2><span class="sub">PRE → POST per index · v3.0.4</span></div>' +
+        (s.eventAudit.length
+          ? s.eventAudit.map(function (e) {
+              var chip = e.verdict === "pass" ? "ok" : e.verdict === "mismatch" ? "err" : "warn";
+              var txt = e.delta == null ? "count unavailable"
+                : window.BR.esc(e.events_before + " → " + e.events_after + " (Δ " + e.delta + ")");
+              return '<div class="kv"><span class="k">' + window.BR.esc(e.index) + '</span>' +
+                '<span class="v"><span class="chip ' + chip + '">' + window.BR.esc(e.verdict.toUpperCase()) + '</span> ' + txt + '</span></div>';
+            }).join("")
+          : '<div class="hint">no event-count records yet — the audit lands with the next REAL run (delta 0 proves no legacy event lost)</div>') +
+        '</section>' +
         '<section class="panel stats" style="animation-delay:.25s"><div class="ph"><h2>Host</h2><span class="sub">' + window.BR.esc(s.guardLabel) + '</span></div>' +
         '<div class="kv"><span class="k">disk free</span><span class="v">' + window.BR.esc(s.host.disk) + '</span></div>' +
         '<div class="kv"><span class="k">splunk_home</span><span class="v">' + window.BR.esc(s.host.home) + '</span></div>' +
@@ -109,6 +120,7 @@
     return {
       logState: logState,
       pool: d.audit,
+      eventAudit: d.event_audit || [],   // v3.0.4 per-index PRE/POST records
       stats: { lines: d.audit_stats.lines, warn: d.audit_stats.warn, error: d.audit_stats.error,
         actions: "run_start " + a.run_start + " · run_end " + a.run_end + " · rolled " + a.rolled,
         lastFlush: d.audit_stats.last_flush },

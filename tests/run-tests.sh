@@ -648,7 +648,7 @@ test_conf_wellformed() {
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
     assert_eq "$confs" "app.conf commands.conf restmap.conf savedsearches.conf searchbnf.conf web.conf " "shipped conf files (v2.9.1: + restmap.conf webapp data endpoint, + web.conf [expose] for the Web-port proxy)" || return 1
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py and its pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_eventcount.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py and its pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; v3.0.4: + event-count audit module br_eventcount.py)" || return 1
     python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
               "$APP_DIR/default/savedsearches.conf" <<'PYEOF'
 import sys
@@ -1521,18 +1521,32 @@ test_testmode_seeding_e2e() {
     mkdir -p "$fakebin"
 
     # Fake curl: records payloads, prints the HTTP code hec_post_testdata reads.
+    # v3.0.4 REST-first roll: a roll-hot-buckets MANAGEMENT POST materializes
+    # the warm bucket dir + records the index (what real Splunk leaves behind
+    # after a REST roll) - the CLI's roll chain now goes REST-first, with
+    # _internal call only as the documented fallback.
     cat > "$fakebin/curl" <<'CURL_EOF'
 #!/usr/bin/env bash
-payload=""
+payload="" url=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --config) shift; [[ "${1:-}" == "-" ]] && cat >/dev/null ;;
         -d) payload="${2:-}"; shift ;;
+        -X|-o|-m|-w|-H|--data-urlencode) shift ;;
+        http*) url="$1" ;;
     esac
     shift
 done
 if [[ -n "${FAKE_CURL_LOG:-}" && -n "$payload" ]]; then
     printf '%s\n' "$payload" >> "$FAKE_CURL_LOG"
+fi
+if [[ "$url" == *roll-hot-buckets* && -n "${FAKE_ROLL_HOME:-}" ]]; then
+    idx="$(printf '%s' "$url" | sed -E 's|.*/data/indexes/([^/]+)/.*|\1|')"
+    [[ -n "${FAKE_ROLL_LOG:-}" ]] && printf '%s\n' "$idx" >> "$FAKE_ROLL_LOG"
+    n=$(cat "${FAKE_ROLL_HOME}/.rollcount" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    printf '%s' "$n" > "${FAKE_ROLL_HOME}/.rollcount"
+    mkdir -p "${FAKE_ROLL_HOME}/var/lib/splunk/${idx}/db/db_170000000${n}_1700000000_${n}"
 fi
 printf '%s' "${FAKE_HTTP_CODE:-200}"
 CURL_EOF
@@ -1547,6 +1561,8 @@ SU_EOF
     curl_log="$TMPDIR_TEST/tm-seed-curl.log"; : > "$curl_log"
     splunk_log="$TMPDIR_TEST/tm-seed-splunk.log"; : > "$splunk_log"
     su_log="$TMPDIR_TEST/tm-seed-su.log"; : > "$su_log"
+    roll_log="$TMPDIR_TEST/tm-seed-roll.log"; : > "$roll_log"
+    rm -f "$fx/.rollcount"
 
     # Fake splunk binary: logs invocations; roll-hot-buckets materializes one
     # legacy-format warm bucket dir for the target index (what real Splunk
@@ -1570,6 +1586,7 @@ SPLUNK_EOF
     out="$(PATH="$fakebin:$PATH" \
         FAKE_CURL_LOG="$curl_log" FAKE_HTTP_CODE=200 \
         FAKE_SPLUNK_LOG_FILE="$splunk_log" FAKE_SU_LOG="$su_log" \
+        FAKE_ROLL_HOME="$fx" FAKE_ROLL_LOG="$roll_log" \
         "$CLI" --test-mode --yes -i testidx --test-buckets 2 --test-events 5 --roll-wait 1 \
         --splunk-home "$fx" --hec-url https://splunk.example.com:8088 --hec-token t \
         --log-file "$TMPDIR_TEST/tm-seed.log" --lock-file "$TMPDIR_TEST/tm-seed.lock" 2>&1)"
@@ -1581,10 +1598,10 @@ SPLUNK_EOF
     n="$(grep -c '"test_mode":true' "$curl_log" || true)"
     [[ "$n" -eq 10 ]] || { printf '  synthetic POSTs: %d (want 10)\n' "$n" >&2; return 1; }
 
-    # roll-hot-buckets issued exactly twice, for the SELECTED index only.
-    n="$(grep -c 'roll-hot-buckets' "$splunk_log" || true)"
-    [[ "$n" -eq 2 ]] || { printf '  roll calls: %d (want 2)\n' "$n" >&2; return 1; }
-    grep -q '/data/indexes/testidx/roll-hot-buckets' "$splunk_log" || { printf '  roll targeted the wrong index\n' >&2; return 1; }
+    # roll-hot-buckets issued exactly twice, for the SELECTED index only
+    # (v3.0.4: via the management REST POST - the REST-first roll chain).
+    n="$(grep -c 'testidx' "$roll_log" || true)"
+    [[ "$n" -eq 2 ]] || { printf '  REST roll calls: %d (want 2)\n' "$n" >&2; return 1; }
 
     # NEVER stops/starts Splunk in test mode.
     if grep -Eq '(^|[[:space:]])(stop|start)([[:space:]]|$)' "$splunk_log"; then
@@ -1622,7 +1639,7 @@ SPLUNK_EOF
 test_selfcontained_structure() {
     local bins f hits paktok
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py + pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; nothing else)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_eventcount.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py + pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; v3.0.4: + event-count audit module br_eventcount.py; nothing else)" || return 1
     for f in bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue brqueue.py brsetup.py; do
         [[ -x "$APP_DIR/bin/$f" ]] || { printf '  not executable: %s\n' "$f" >&2; return 1; }
     done
@@ -2826,7 +2843,7 @@ test_webapp_data_layer() {
     command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
     local lp="$APP_DIR/bin/br_logparse.py" api="$APP_DIR/bin/br_api.py"
     [[ -f "$lp" && -f "$api" ]] || { printf '  br_logparse.py / br_api.py missing\n' >&2; return 1; }
-    python3 -m py_compile "$lp" "$api" || { printf '  py_compile failed\n' >&2; return 1; }
+    python3 -m py_compile "$lp" "$api" "$APP_DIR/bin/br_eventcount.py" || { printf '  py_compile failed\n' >&2; return 1; }
 
     # --- fixture log: one warn-run (closed by migration complete) + one err-run
     # (closed by the exit-status trap line), tokens copied from CLI output.
@@ -4037,6 +4054,319 @@ JSEOF
 
 run_test "62. v3.0.3 shared home resolution: app-relative/env precedence, br_api guard env, worker non-standard home, grep-guard" test_splunk_home_shared_v303
 run_test "63. v3.0.3 force: CLI bypass + audit, queue force e2e, unforced refusal intact, UI payload conditional" test_force_v303
+
+# ----------------------------------------------------------------------------
+# Test 64: v3.0.4 event-count audit module (agent-B unit, standalone harness).
+# ONE wrapper - the 14 sub-tests live in tests/test-eventcount.sh (hermetic,
+# own pass/fail counters, exit 0 on all-pass). Covers coercion (unavailable !=
+# 0), tstats/dbinspect fixtures, reconcile delta-0, cluster-proof honesty
+# (peer receipt never claimed), ssl-free pure paths.
+# ----------------------------------------------------------------------------
+test_eventcount_v304() {
+    bash "$REPO_ROOT/tests/test-eventcount.sh"
+}
+
+run_test "64. v3.0.4 event-count audit: coercion, tstats/dbinspect fixtures, reconcile delta-0, cluster-proof honesty, ssl-free pure paths" test_eventcount_v304
+
+# ----------------------------------------------------------------------------
+# Test 65: v3.0.4 corporate identity fix + dry-run clarity (the "it doesnt
+# even rename the buckets" defect: service user rcas on 9.4.16, SPLUNK_USER
+# blind-defaulted to "splunk" -> su/chown/stray logic reasoned against the
+# wrong user). Covers:
+#   a) br_splunkd_owner: stubbed splunkd owner detection + honest rc 1 when
+#      no splunkd runs (fallback, never a guess);
+#   b) resolve_options: auto-detected identity wins over the default, explicit
+#      flag/env still wins, source logged at INFO;
+#   c) check_capabilities: db/ owner != effective identity -> LOUD actionable
+#      diagnostic (never a silent skip);
+#   d) dry-run wording UNMISTAKABLE: "would suffix", "DRY RUN preview
+#      complete; NOTHING changed", outcome=dry_run_preview - and NO line that
+#      reads like a completed real mutation.
+# ----------------------------------------------------------------------------
+test_splunk_identity_v304() {
+    local fx stubbin rc det out logf old_path
+    fx="$(build_fixture)"
+
+    # --- a) shared detection with a STUBBED splunkd owner (rcas:rcasgrp) ----
+    stubbin="$TMPDIR_TEST/id-stub"; mkdir -p "$stubbin"
+    cat > "$stubbin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+echo 4242
+exit 0
+EOF
+    cat > "$stubbin/ps" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *user=*)  echo "rcas" ;;
+  *group=*) echo "rcasgrp" ;;
+  *) exit 1 ;;
+esac
+EOF
+    chmod +x "$stubbin/pgrep" "$stubbin/ps"
+    old_path="$PATH"; export PATH="$stubbin:$PATH"
+    det="$(br_splunkd_owner)" || { printf '  br_splunkd_owner failed against the stub\n' >&2; export PATH="$old_path"; return 1; }
+    [[ "$det" == "rcas rcasgrp" ]] || { printf '  detected identity %q (want "rcas rcasgrp")\n' "$det" >&2; export PATH="$old_path"; return 1; }
+    # no splunkd running -> honest rc 1 (callers fall back, never guess)
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$stubbin/pgrep"; chmod +x "$stubbin/pgrep"
+    rc=0; br_splunkd_owner >/dev/null 2>&1 || rc=$?
+    [[ $rc -ne 0 ]] || { printf '  br_splunkd_owner claimed an owner with no splunkd\n' >&2; export PATH="$old_path"; return 1; }
+
+    # --- b) resolve_options: auto-detect wins; explicit env wins; fallback --
+    printf '#!/usr/bin/env bash\necho 4242\nexit 0\n' > "$stubbin/pgrep"; chmod +x "$stubbin/pgrep"
+    SPLUNK_USER="$SPLUNK_USER_DEFAULT"; SPLUNK_GROUP="$SPLUNK_GROUP_DEFAULT"
+    SPLUNK_USER_SOURCE=""
+    FLAG_SPLUNK_HOME="$fx"; FLAG_SPLUNK_USER=""; FLAG_SPLUNK_GROUP=""
+    BUCKET_ROLLER_SPLUNK_USER=""; BUCKET_ROLLER_SPLUNK_GROUP=""
+    CFG_SPLUNK_USER=""; CFG_SPLUNK_GROUP=""
+    LOG_FILE="$TMPDIR_TEST/id-resolve.log"; : > "$LOG_FILE"
+    export PATH="$stubbin:$PATH"   # splunkd stub visible (rcas owner)
+    resolve_options
+    [[ "$SPLUNK_USER" == "rcas" && "$SPLUNK_GROUP" == "rcasgrp" ]] \
+        || { printf '  auto-detect did NOT win (got %s:%s)\n' "$SPLUNK_USER" "$SPLUNK_GROUP" >&2; export PATH="$old_path"; return 1; }
+    grep -q "splunk service identity: rcas:rcasgrp (auto-detected" "$LOG_FILE" \
+        || { printf '  identity/source not logged at INFO:\n%s\n' "$(cat "$LOG_FILE")" >&2; export PATH="$old_path"; return 1; }
+    # explicit env beats detection
+    BUCKET_ROLLER_SPLUNK_USER="pinned"
+    SPLUNK_USER="$SPLUNK_USER_DEFAULT"
+    resolve_options >/dev/null 2>&1
+    [[ "$SPLUNK_USER" == "pinned" ]] \
+        || { printf '  explicit env did NOT win over detection (%s)\n' "$SPLUNK_USER" >&2; export PATH="$old_path"; return 1; }
+    BUCKET_ROLLER_SPLUNK_USER=""
+    # no splunkd -> historical default survives, source says so
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$stubbin/ps"; chmod +x "$stubbin/ps"
+    SPLUNK_USER="$SPLUNK_USER_DEFAULT"; SPLUNK_GROUP="$SPLUNK_GROUP_DEFAULT"
+    resolve_options >/dev/null 2>&1
+    if [[ "$SPLUNK_USER" != "splunk" ]] || ! grep -q "no running splunkd found" "$LOG_FILE"; then
+        printf '  no-splunkd fallback did not keep the default + honest source\n' >&2; export PATH="$old_path"; return 1
+    fi
+    export PATH="$old_path"
+
+    # --- c) check_capabilities: owner mismatch -> LOUD actionable diagnostic
+    SPLUNK_DB="$fx/var/lib/splunk"
+    SELECTED_INDEXES=(main)
+    SPLUNK_USER="nobody"   # fixture dirs are owned by the test user -> stray
+    SPLUNK_USER_SOURCE="test fixture"
+    LOG_FILE="$TMPDIR_TEST/id-cap.log"; : > "$LOG_FILE"
+    rc=0; check_capabilities || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  owner-mismatch diagnostic must WARN, not fail the run (rc=%d)\n' "$rc" >&2; return 1; }
+    local real_owner; real_owner="$(stat -c '%U' "$fx/var/lib/splunk/main/db")"
+    if ! grep -q "db/ owned by" "$LOG_FILE" || ! grep -q -- "--splunk-user $real_owner" "$LOG_FILE" || ! grep -q -- "--as-root" "$LOG_FILE"; then
+        printf '  mismatch diagnostic lacks owners/fix guidance:\n%s\n' "$(cat "$LOG_FILE")" >&2; return 1
+    fi
+    # worker mirrors the same shared detection (policy grep)
+    grep -q "br_splunkd_owner" "$APP_DIR/bin/bucket-roller-worker" \
+        || { printf '  worker does not use the shared splunkd-owner detection\n' >&2; return 1; }
+
+    # --- d) dry-run wording is UNMISTAKABLE (full CLI, fixture) -------------
+    logf="$TMPDIR_TEST/id-dryrun.log"
+    out="$("$CLI" --dry-run --yes --index main --splunk-home "$fx" \
+        --log-file "$logf" --lock-file "$TMPDIR_TEST/id-dryrun.lock" 2>&1)" || rc=$?
+    [[ ${rc:-0} -eq 0 ]] || { printf '  dry-run failed (rc=%d):\n%s\n' "$rc" "$out" >&2; return 1; }
+    grep -q "DRY RUN - would suffix" "$logf" \
+        || { printf '  dry summary not reworded ("would suffix"):\n%s\n' "$(cat "$logf")" >&2; return 1; }
+    grep -q "DRY RUN preview complete; NOTHING changed (0 renamed)" "$logf" \
+        || { printf '  dry run_end not reworded:\n%s\n' "$(cat "$logf")" >&2; return 1; }
+    grep -q "outcome=dry_run_preview" "$logf" || { printf '  dry outcome token missing\n' >&2; return 1; }
+    # NO line may read like a completed real mutation
+    if grep -q "migration complete" "$logf" || grep -q "bucket(s) suffixed with GUID" "$logf"; then
+        printf '  dry-run log still contains real-mutation wording:\n%s\n' "$(cat "$logf")" >&2
+        return 1
+    fi
+    grep -q "splunk service identity:" "$logf" \
+        || { printf '  identity line missing from a normal run log\n' >&2; return 1; }
+    return 0
+}
+
+run_test "65. v3.0.4 splunk identity auto-detection (stubbed splunkd owner) + capability consistency + dry-run wording" test_splunk_identity_v304
+
+# ----------------------------------------------------------------------------
+# Test 66: v3.0.4 enterprise auth-wall fix + cluster-secret redaction.
+#   a) roll-hot-buckets fallback chain against an AUTH-ENFORCING stub endpoint
+#      (curl stub: 401 without creds, 200 with the Splunk auth header):
+#      unauth-only => honest rc 1 + CLEAR actionable ERROR (never a bare
+#      "command failed at line N"); session key threaded => roll issued;
+#      a LIVE-hot-bucket fixture so the roll path is genuinely exercised
+#      end-to-end: REAL run proceeds past the wall and RENAMES the legacy
+#      buckets (hot_v1_5 survives, legacy db/ dirs get the GUID suffix).
+#   b) br_splunkd_owner: lowercase splunkd matches; capital-S-only pgrep
+#      never matches (the 9.4.16 "no running Splunkd while up" blindness).
+#   c) SECURITY: br_conf_signal + btool evidence emit KEY NAMES ONLY - a
+#      pass4SymmKey VALUE (the "$7$..." symmetric-key material) must never
+#      appear in evidence/report; verdict logic unchanged (name = positive).
+#   d) worker: blank_hec_token also blanks options.session_key.
+# ----------------------------------------------------------------------------
+test_enterprise_authwall_v304() {
+    local fx stubbin logf rc out base lib
+    fx="$(build_fixture)"
+    base="$fx"
+
+    # fixture splunk stub: _internal call FAILS (the enterprise auth wall);
+    # stop/start/etc. succeed. SPLUNK_USER = current user => direct exec.
+    cat > "$fx/bin/splunk" <<'EOF'
+#!/bin/sh
+case "$1" in
+  _internal) exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+    chmod +x "$fx/bin/splunk"
+
+    # auth-enforcing curl stub: 401 without creds, 200 with the auth header
+    stubbin="$TMPDIR_TEST/aw-stub"; mkdir -p "$stubbin"
+    cat > "$stubbin/curl" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+  [[ "$a" == "Authorization: Splunk "* ]] && { printf '200'; exit 0; }
+done
+printf '401'
+EOF
+    chmod +x "$stubbin/curl"
+
+    local old_path="$PATH"
+
+    # --- a1) NO session key, auth enforced => honest failure, CLEAR error ---
+    SPLUNK_BIN="$fx/bin/splunk"; SPLUNK_DB="$fx/var/lib/splunk"
+    SPLUNK_USER="$(id -un)"; SPLUNK_GROUP="$(id -gn)"
+    SESSION_KEY=""
+    LOG_FILE="$TMPDIR_TEST/aw-nokey.log"; : > "$LOG_FILE"
+    export PATH="$stubbin:$PATH"
+    rc=0; splunk_roll_hot_buckets main || rc=$?
+    [[ $rc -eq 1 ]] || { printf '  unauth-only roll against auth wall did NOT fail honestly (rc=%d)\n' "$rc" >&2; export PATH="$old_path"; return 1; }
+    grep -q "could NOT roll hot buckets for index main" "$LOG_FILE" \
+        || { printf '  no clear actionable ERROR:\n%s\n' "$(cat "$LOG_FILE")" >&2; export PATH="$old_path"; return 1; }
+    if ! grep -q "session key" "$LOG_FILE" || ! grep -q "_internal call" "$LOG_FILE"; then
+        printf '  ERROR does not name both tried paths:\n%s\n' "$(cat "$LOG_FILE")" >&2; export PATH="$old_path"; return 1
+    fi
+    if grep -q "command failed at line" "$LOG_FILE"; then
+        printf '  bare "command failed at line N" leaked into the log\n' >&2
+        export PATH="$old_path"; return 1
+    fi
+
+    # --- a2) session key threaded => roll issued via authenticated REST ----
+    SESSION_KEY="AbC123xYz9"
+    LOG_FILE="$TMPDIR_TEST/aw-key.log"; : > "$LOG_FILE"
+    rc=0; splunk_roll_hot_buckets main || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  keyed roll did NOT succeed against the auth wall (rc=%d)\n' "$rc" >&2; export PATH="$old_path"; return 1; }
+    grep -q "operator session key): HTTP 200" "$LOG_FILE" \
+        || { printf '  keyed-REST issue line missing:\n%s\n' "$(cat "$LOG_FILE")" >&2; export PATH="$old_path"; return 1; }
+    if grep -q "AbC123xYz9" "$LOG_FILE"; then
+        printf '  SESSION KEY VALUE LEAKED into the log\n' >&2
+        export PATH="$old_path"; return 1
+    fi
+
+    # --- a3) LIVE hot-bucket fixture: REAL run past the wall RENAMES -------
+    # (fixture main/db holds 3 legacy dirs + hot_v1_5; colddb holds 1 legacy
+    # cold bucket that promote_cold moves + renames => 4 GUID-suffixed dirs;
+    # roll_wait=1 keeps the wait_for_roll timeout short - the stub cannot
+    # move hot dirs, so the run proceeds with the documented WARN.)
+    printf '{}' > "$TMPDIR_TEST/aw-probe.json"   # unknown verdict => --force needed
+    logf="$TMPDIR_TEST/aw-real.log"
+    out="$(PATH="$stubbin:$PATH" BUCKET_ROLLER_AUTH="AbC123xYz9" BUCKET_ROLLER_CLUSTER_PROBE_FILE="$TMPDIR_TEST/aw-probe.json" \
+        "$CLI" --yes --force --index main --splunk-home "$fx" \
+        --splunk-user "$(id -un)" --splunk-group "$(id -gn)" \
+        --roll-wait 1 --log-file "$logf" --lock-file "$TMPDIR_TEST/aw-real.lock" 2>&1)" || rc=$?
+    [[ ${rc:-0} -eq 0 ]] || { printf '  REAL run past the auth wall failed (rc=%d):\n%s\n' "$rc" "$out" >&2; export PATH="$old_path"; return 1; }
+    grep -q "operator session key): HTTP 200" "$logf" \
+        || { printf '  REAL run did not roll via the keyed REST path:\n%s\n' "$(cat "$logf")" >&2; export PATH="$old_path"; return 1; }
+    local n_guid
+    # 5 = 4 renamed (3 legacy db/ + 1 promoted cold) + 1 PRE-EXISTING migrated
+    # dir the fixture ships with (db_1600000600_1600000200_2_<guid>).
+    n_guid="$(find "$fx/var/lib/splunk/main/db" -maxdepth 1 -type d -name "*_${FIXTURE_GUID}" | wc -l)"
+    [[ $n_guid -eq 5 ]] || { printf '  GUID-suffixed dirs after the wall = %d (want 5 = 4 renamed + 1 pre-migrated)\n' "$n_guid" >&2; export PATH="$old_path"; return 1; }
+    [[ -d "$fx/var/lib/splunk/main/db/hot_v1_5" ]] \
+        || { printf '  hot bucket was renamed!\n' >&2; export PATH="$old_path"; return 1; }
+    grep -q "migration complete" "$logf" || { printf '  REAL run_end missing\n' >&2; export PATH="$old_path"; return 1; }
+    export PATH="$old_path"
+
+    # --- b) splunkd discovery CASE: lowercase matches, capital-S never -----
+    stubbin="$TMPDIR_TEST/aw-case"; mkdir -p "$stubbin"
+    cat > "$stubbin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+# matches ONLY the lowercase process name (reality); capital-S never matches
+for a in "$@"; do [[ "$a" == "splunkd" ]] && { echo 4242; exit 0; }; done
+exit 1
+EOF
+    cat > "$stubbin/ps" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *user=*)  echo "rcas" ;;
+  *group=*) echo "rcasgrp" ;;
+  *) exit 1 ;;
+esac
+EOF
+    chmod +x "$stubbin/pgrep" "$stubbin/ps"
+    out="$(PATH="$stubbin:$PATH" bash -c "source '$APP_DIR/bin/br-splunk-home.sh'; br_splunkd_owner")" || out=""
+    [[ "$out" == "rcas rcasgrp" ]] || { printf '  lowercase splunkd discovery failed (got %q)\n' "$out" >&2; return 1; }
+    # capital-S-only matcher => helper must report NO splunkd (rc 1), not guess
+    cat > "$stubbin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do [[ "$a" == "Splunkd" ]] && { echo 4242; exit 0; }; done
+exit 1
+EOF
+    chmod +x "$stubbin/pgrep"
+    rc=0
+    PATH="$stubbin:$PATH" bash -c "source '$APP_DIR/bin/br-splunk-home.sh'; br_splunkd_owner" >/dev/null 2>&1 || rc=$?
+    [[ $rc -ne 0 ]] || { printf '  capital-S pgrep was trusted (should never match)\n' >&2; return 1; }
+
+    # --- c) SECURITY: key NAMES only, never values --------------------------
+    lib="$APP_DIR/bin/br-cluster-guard.sh"
+    local confdir="$TMPDIR_TEST/aw-conf"; rm -rf "$confdir"; mkdir -p "$confdir/etc/system/local"
+    cat > "$confdir/etc/system/local/server.conf" <<'EOF'
+[clustering]
+mode = master
+master_uri = https://10.0.0.1:8089
+pass4SymmKey = $7$TD16NMXHLwKkvRiYfvU47AFZ39AF9HKgp22oLmLKl1GdaibW+XaBHj76Qbd6PLJiXo8dEvvpxI+/b2wPVHRDheraiXKATpWo7cxXv6E8vVwE8r62NJRcH0Lek6ArhCHQ
+EOF
+    out="$(BUCKET_ROLLER_SPLUNK_HOME="$confdir" bash -c "source '$lib'; br_conf_signal '$confdir/etc/system/local/server.conf'")"
+    [[ "$out" == *"mode"* && "$out" == *"master_uri"* && "$out" == *"pass4SymmKey"* ]] \
+        || { printf '  conf signal lost the key NAMES: %s\n' "$out" >&2; return 1; }
+    local names="${out##*keys=}"
+    if [[ "$names" == *'$7$'* || "$names" == *"10.0.0.1"* || "$names" == *"="* ]]; then
+        printf '  conf signal LEAKED a value: %s\n' "$out" >&2
+        return 1
+    fi
+    # btool evidence path: merged conf with the secret value -> names only
+    local bthome="$TMPDIR_TEST/aw-btool"; rm -rf "$bthome"; mkdir -p "$bthome/bin" "$bthome/etc"
+    printf 'guid = TESTGUID\n' > "$bthome/etc/instance.cfg"
+    cat > "$bthome/bin/splunk" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "btool" ]]; then
+  cat <<'BT'
+[clustering]
+mode = master
+pass4SymmKey = $7$SECRETBLOBDO_NOT_LEAK_9f8e7d6c5b4a
+BT
+  exit 0
+fi
+exit 0
+EOF
+    chmod +x "$bthome/bin/splunk"
+    printf '{}' > "$TMPDIR_TEST/aw-btool-probe.json"
+    out="$(BUCKET_ROLLER_SPLUNK_HOME="$bthome" BUCKET_ROLLER_CLUSTER_PROBE_FILE="$TMPDIR_TEST/aw-btool-probe.json" \
+        bash -c "source '$lib'; br_cluster_probe; printf '%s\n' \"\${BR_EVIDENCE[*]}\"; echo MODE=\$BR_MODE")"
+    if [[ "$out" == *'SECRETBLOBDO_NOT_LEAK'* || "$out" == *'$7$'* ]]; then
+        printf '  btool evidence LEAKED the secret value:\n%s\n' "$out" >&2
+        return 1
+    fi
+    [[ "$out" == *"pass4SymmKey"* && "$out" == *"MODE=clustered"* ]] \
+        || { printf '  btool verdict/name logic changed (must stay positive on key NAME):\n%s\n' "$out" >&2; return 1; }
+
+    # --- d) worker blanks options.session_key like the HEC token -----------
+    local jf="$TMPDIR_TEST/aw-job.json"
+    printf '{"job_id":"j1","options":{"hec_token":"tok123","session_key":"AbC123xYz9"}}\n' > "$jf"
+    ( source "$APP_DIR/bin/bucket-roller-worker" >/dev/null 2>&1
+      blank_hec_token "$jf"
+      cat "$jf" ) > "$TMPDIR_TEST/aw-blanked.out" 2>/dev/null
+    if grep -q "AbC123xYz9\|tok123" "$TMPDIR_TEST/aw-blanked.out"; then
+        printf '  session_key/hec_token NOT blanked:\n%s\n' "$(cat "$TMPDIR_TEST/aw-blanked.out")" >&2
+        return 1
+    fi
+    grep -q '"session_key":""' "$TMPDIR_TEST/aw-blanked.out" \
+        || { printf '  session_key key dropped entirely (must blank to ""):\n%s\n' "$(cat "$TMPDIR_TEST/aw-blanked.out")" >&2; return 1; }
+    return 0
+}
+
+run_test "66. v3.0.4 enterprise auth-wall: roll fallback chain (auth-enforcing stub + live-hot rename), splunkd case fix, cluster-secret redaction, session-key blanking" test_enterprise_authwall_v304
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

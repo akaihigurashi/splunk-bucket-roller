@@ -28,6 +28,28 @@ br_validate_splunk_home() {
     [[ -n "$d" && -f "$d/etc/instance.cfg" && -x "$d/bin/splunk" ]]
 }
 
+# br_splunkd_owner -> echoes "<user> <group>" of the RUNNING splunkd process;
+# rc 1 when no splunkd is found (callers fall back, never guess). v3.0.4
+# corporate-defect fix: deployments where the Splunk service user is NOT
+# literally "splunk" (e.g. "rcas" on 9.4.16 clusters) need the REAL process
+# owner for su/chown/stray logic - same discovery basis as the /proc/<pid>/exe
+# candidate in br_resolve_splunk_home below.
+br_splunkd_owner() {
+    local pid user group
+    # v3.0.4: the process name is "splunkd" (lowercase). A case-sensitive
+    # `pgrep -f Splunkd` NEVER matches the real process (the corporate-user's
+    # 9.4.16 log read "no running Splunkd process found" while Splunk was up)
+    # - one shared discovery, lowercase, never a capital-S guess.
+    pid="$(pgrep -x splunkd 2>/dev/null | head -1 || true)"   # rc 1 when none
+    [[ -n "$pid" ]] || return 1
+    user="$(ps -o user= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+    [[ -n "$user" ]] || return 1
+    group="$(ps -o group= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+    [[ -n "$group" ]] || group="$user"
+    printf '%s %s\n' "$user" "$group"
+    return 0
+}
+
 # br_app_relative_splunk_home -> "<home>" derived from the APP dir: the app
 # lives in <home>/etc/apps/<app>, so home = <app dir>/../../.. Correct for ANY
 # install location. Prefers the caller-set APP_ROOT (CLI/worker/enqueue set it

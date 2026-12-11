@@ -377,9 +377,10 @@ job_indexes() {
 # ----------------------------------------------------------------------------
 # State files
 # ----------------------------------------------------------------------------
-# write_state FILE STATUS EXIT_CODE MESSAGE IDX_CSV REQUESTED_VIA STARTED FINISHED
+# write_state FILE STATUS EXIT_CODE MESSAGE IDX_CSV REQUESTED_VIA STARTED FINISHED [EVENT_AUDIT_JSON]
 write_state() {
     local file="$1" status="$2" exit_code="$3" message="$4" idx_csv="$5" via="$6" started="$7" finished="$8"
+    local event_audit="${9:-}"
     local idx_json="" i
     if [[ -n "$idx_csv" ]]; then
         local IFS=','
@@ -389,13 +390,19 @@ write_state() {
             idx_json+="\"$(json_escape "$i")\""
         done
     fi
-    printf '{"job_id":"%s","status":"%s","started_at":%s,"finished_at":%s,"exit_code":%d,"indexes":[%s],"requested_via":"%s","message":"%s"}\n' \
+    # v3.0.4: additive event-audit object (PRE/POST counts, delta, verdict).
+    # Empty => key omitted entirely (old consumers unaffected); never a
+    # fabricated 0 - absent audit renders as verdict=unavailable upstream.
+    local ec_slot=""
+    [[ -n "$event_audit" ]] && ec_slot=",\"event_audit\":${event_audit}"
+    printf '{"job_id":"%s","status":"%s","started_at":%s,"finished_at":%s,"exit_code":%d,"indexes":[%s],"requested_via":"%s","message":"%s"%s}\n' \
         "$(json_escape "${JOB_ID_CUR:-unknown}")" \
         "$(json_escape "$status")" \
         "${started:-0}" "${finished:-0}" "$exit_code" \
         "$idx_json" \
         "$(json_escape "$via")" \
-        "$(json_escape "$message")" > "$file"
+        "$(json_escape "$message")" \
+        "$ec_slot" > "$file"
     worker_root_chown "$file"
 }
 
@@ -459,6 +466,11 @@ process_job() {
     hec_token="$(json_field "$job_file" hec_token)"
     hec_index="$(json_field "$job_file" hec_index)"
     log_file="$(json_field "$job_file" log_file)"
+    # v3.0.4: operator session key (enterprise auth-wall fix). Charset-checked
+    # here even though enqueue validated it (job files can be hand-edited);
+    # rides to the CLI via ENV only, never argv; blanked before terminal moves.
+    session_key="$(json_field "$job_file" session_key)"
+    [[ "$session_key" =~ ^[A-Za-z0-9]{1,200}$ ]] || session_key=""
 
     # Job-level HEC options win over worker-side defaults for job events.
     local saved_url="$HEC_URL" saved_token="$HEC_TOKEN" saved_index="$HEC_INDEX"
@@ -659,7 +671,12 @@ process_job() {
 
     worker_log INFO "job ${job_id}: running ${CLI_CMD[*]} ${cli_args[*]}"
     set +e
-    "${CLI_CMD[@]}" "${cli_args[@]}"
+    if [[ -n "$session_key" ]]; then
+        # ENV only - the key never appears in argv (ps-visible) or in logs.
+        BUCKET_ROLLER_AUTH="$session_key" "${CLI_CMD[@]}" "${cli_args[@]}"
+    else
+        "${CLI_CMD[@]}" "${cli_args[@]}"
+    fi
     rc=$?
     set -e
     send_hec "$run_id" INFO job_step "$job_id" "$via" "CLI finished with exit code ${rc}"
@@ -762,15 +779,18 @@ ensure_splunk_up() {
     fi
 }
 
-# blank_hec_token FILE - replace options.hec_token with "" in a job JSON.
-# Terminal files (done/, failed/) must not persist the token in plaintext.
+# blank_hec_token FILE - replace options.hec_token AND options.session_key
+# with "" in a job JSON (v3.0.4: the session key is secret material like the
+# HEC token - terminal files must not persist either in plaintext).
 # Safe sed blanking is guaranteed by the enqueue-side token charset policy
 # (no escaped quotes can occur inside the token value).
 blank_hec_token() {
     local file="$1" tmp
     [[ -f "$file" ]] || return 0
     tmp="${file}.blank.$$"
-    if sed -E 's/("hec_token"[[:space:]]*:[[:space:]]*")[^"]*(")/\1\2/' "$file" > "$tmp" 2>/dev/null; then
+    if sed -E -e 's/("hec_token"[[:space:]]*:[[:space:]]*")[^"]*(")/\1\2/' \
+              -e 's/("session_key"[[:space:]]*:[[:space:]]*")[^"]*(")/\1\2/' \
+              "$file" > "$tmp" 2>/dev/null; then
         chmod 0600 "$tmp" 2>/dev/null || true
         mv "$tmp" "$file"
     else
@@ -789,7 +809,18 @@ finalize_job() {
     blank_hec_token "$job_file"
     mv "$job_file" "$destdir/" 2>/dev/null || true
     worker_root_chown "$destdir/$(basename "$job_file")"
-    write_state "$destdir/${JOB_ID_CUR}.state.json" "$status" "$exit_code" "$message" "$idx_csv" "$JOB_VIA_CUR" "$started" "$finished"
+    # v3.0.4: carry the CLI's event-count audit record into state/done so the
+    # queue path ships the same PRE/POST evidence as the CLI path. Best effort:
+    # absent record => honest unavailable verdict (never a fabricated 0).
+    local ec_agg=""
+    local ec_rec="$APP_ROOT/state/runs/${JOB_ID_CUR}.eventcount.json"
+    if [[ -f "$ec_rec" ]]; then
+        local ec_body
+        ec_body="$(cat "$ec_rec" 2>/dev/null || true)"
+        if [[ "$ec_body" == \{* && "$ec_body" == *\} ]]; then ec_agg="$ec_body"; fi
+    fi
+    [[ -n "$ec_agg" ]] || ec_agg='{"verdict":"unavailable","events_before":null,"events_after":null,"delta":null,"per_index":[]}'
+    write_state "$destdir/${JOB_ID_CUR}.state.json" "$status" "$exit_code" "$message" "$idx_csv" "$JOB_VIA_CUR" "$started" "$finished" "$ec_agg"
     worker_log INFO "job ${JOB_ID_CUR}: state written to ${destdir}/${JOB_ID_CUR}.state.json (status=${status})"
 }
 
@@ -940,6 +971,22 @@ main() {
         else
             SPLUNK_HOME=""
             worker_log WARN "no valid Splunk base dir (shared chain exhausted); REAL jobs will fail until --splunk-home or a job splunk_home is set"
+        fi
+    fi
+    # v3.0.4 corporate-defect fix (mirrors the CLI): the worker's splunk
+    # identity (su fallback for status/start + the root-chown target for state
+    # artifacts) must follow the REAL splunkd process owner when the env does
+    # not pin it - "splunk" survives only as the no-splunkd fallback.
+    if [[ -z "${BUCKET_ROLLER_SPLUNK_USER:-}" || -z "${BUCKET_ROLLER_SPLUNK_GROUP:-}" ]]; then
+        local _wdet="" _wdu="" _wdg=""
+        if _wdet="$(br_splunkd_owner)"; then
+            _wdu="${_wdet%% *}"; _wdg="${_wdet##* }"
+            if [[ -z "${BUCKET_ROLLER_SPLUNK_USER:-}" ]]; then SPLUNK_USER="$_wdu"; WORKER_CHOWN_USER="$_wdu"; fi
+            if [[ -z "${BUCKET_ROLLER_SPLUNK_GROUP:-}" ]]; then WORKER_CHOWN_GROUP="$_wdg"; fi
+            WORKER_CHOWN_STATE=0
+            worker_log INFO "splunk service identity (su/chown target): ${SPLUNK_USER}:${WORKER_CHOWN_GROUP} (auto-detected from running splunkd owner)"
+        else
+            worker_log INFO "splunk service identity: ${SPLUNK_USER} (default; no running splunkd found on this host)"
         fi
     fi
     # v3.0.2 hardening (lab clean-room evidence): a mode-DROPPING extractor

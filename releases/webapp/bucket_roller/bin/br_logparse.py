@@ -22,12 +22,22 @@ from datetime import datetime, timedelta
 
 LINE_RE = re.compile(r"^\[([^\]]+)\] \[([A-Z]+)\] (.*)$")
 RUN_START_RE = re.compile(r"starting; run id: (\S+?);")
-RUN_END_RE = re.compile(r"run finished with exit status (\d+)|migration complete|rehearsal complete|dry-run mode")
+RUN_END_RE = re.compile(r"run finished with exit status (\d+)|migration complete|rehearsal complete|dry-run mode|DRY RUN preview complete|DRY RUN aborted")
 INDEXES_RE = re.compile(r"(?<![A-Za-z0-9_])indexes=([^;]+);")
 RENAMED_RE = re.compile(r"renamed=(\d+)")
 TOTAL_LEGACY_RE = re.compile(r"total_legacy_buckets=(\d+)")
 SKIPPED_RE = re.compile(r"skipped_indexes=([^;]+)")
 OUTCOME_RE = re.compile(r"outcome=(\w+)")
+# v3.0.4 UX-honesty fix: dry runs must be UNMISTAKABLE. The run_start token
+# dry_run=1 is the primary mode signal; the dry run_end wording is the
+# authoritative fallback (older logs / aborted runs).
+DRY_RUN_FLAG_RE = re.compile(r"dry_run=(\d)")
+DRY_PREVIEW_RE = re.compile(r"outcome=dry_run_preview|DRY RUN preview complete")
+# v3.0.4 event-count audit: the CLI's per-index PRE/POST line + the run_end
+# aggregate token. Numbers arrive as strings (or "null"); coercion lives in
+# event_audit_tail (unavailable != 0 - never a fabricated zero).
+EVENT_COUNT_RE = re.compile(r"index=(\S+) events_before=(\S+) events_after=(\S+) delta=(\S+) verdict=(\w+)(?:; run_id=(\S+))?")
+EVENT_AUDIT_RE = re.compile(r"event_audit=(\w+)")
 LEGACY_PREFIX_RE = re.compile(r"^(db|rb|tb)_")
 GUID_DIR_RE = re.compile(r"_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 
@@ -112,10 +122,13 @@ def group_runs(lines, now=None, window_days=30):
         if m:
             if open_run:
                 runs.append(_close(open_run))
+            md = DRY_RUN_FLAG_RE.search(msg)   # v3.0.4: mode from run_start
             open_run = {"run_id": m.group(1), "start": ts, "end": None,
                         "exit": None, "indexes": [], "buckets": 0,
                         "skipped": "none", "status": "ok", "warned": False,
-                        "errored": False}
+                        "errored": False, "event_verdict": None,
+                        "mode": "dry" if (md and md.group(1) == "1") else "real",
+                        "renamed": None}
             continue
         if open_run:
             if ev["level"] == "WARN":
@@ -135,14 +148,23 @@ def group_runs(lines, now=None, window_days=30):
                 mt = TOTAL_LEGACY_RE.search(msg)
                 if mr:
                     open_run["buckets"] = int(mr.group(1))
+                    open_run["renamed"] = int(mr.group(1))   # explicit REAL outcome
                 elif mt:
                     open_run["buckets"] = int(mt.group(1))
                 ms = SKIPPED_RE.search(msg)
                 if ms:
                     open_run["skipped"] = ms.group(1)
                 mo = OUTCOME_RE.search(msg)
-                if mo and mo.group(1) != "success":
+                # v3.0.4: outcome=dry_run_preview is NOT a warning - it is the
+                # honest "nothing changed" preview verdict (mode badge carries
+                # it); any other non-success outcome still warns.
+                if mo and mo.group(1) not in ("success", "dry_run_preview"):
                     open_run["status"] = "warn"
+                if DRY_PREVIEW_RE.search(msg):   # authoritative dry token at run_end
+                    open_run["mode"] = "dry"
+                ma = EVENT_AUDIT_RE.search(msg)   # v3.0.4 trailing aggregate token
+                if ma:
+                    open_run["event_verdict"] = ma.group(1)
                 runs.append(_close(open_run))
                 open_run = None
     if open_run:
@@ -172,6 +194,11 @@ def _close(r, unfinished=False):
         "duration_s": dur,
         "duration_str": _hms(dur), "indexes": r["indexes"], "buckets": r["buckets"],
         "skipped": r["skipped"], "status": status,
+        "event_verdict": r.get("event_verdict"),   # v3.0.4 (None when uncounted)
+        # v3.0.4 UX-honesty: mode badge (dry vs REAL) + the REAL run's actual
+        # outcome (renamed=N; None for dry previews / unfinished runs).
+        "mode": r.get("mode", "real"),
+        "renamed": r.get("renamed"),
     }
 
 
@@ -191,7 +218,12 @@ def audit_tail(lines, n=40):
     out = []
     for ev in reversed(lines):
         lvl = ev["level"]
-        if lvl == "ERROR":
+        # v3.0.4: an explicit verdict=mismatch is an ERROR-grade signal even on
+        # an INFO/WARN line (the console must colour it err, not green-by-default)
+        mvc = re.search(r"verdict=(\w+)", ev["msg"])
+        if mvc and mvc.group(1) == "mismatch":
+            chip = "err"
+        elif lvl == "ERROR":
             chip = "err"
         elif lvl == "WARN":
             chip = "warn"
@@ -208,6 +240,38 @@ def audit_tail(lines, n=40):
             rid = m.group(1)
         out.append({"t": ev["ts"].strftime("%H:%M:%S") if ev["ts"] else "--:--:--",
                     "level": chip, "runid": rid, "msg": ev["msg"]})
+        if len(out) >= n:
+            break
+    return out
+
+
+def event_audit_tail(lines, n=40):
+    """Newest-first per-index event-count audit records (v3.0.4).
+
+    Parses the CLI's `event_count` lines ("index=X events_before=A events_after=B
+    delta=D verdict=V"). Number tokens coerce via int() with try/except -> None;
+    "null"/missing stays None - NEVER a fabricated 0 (the standing
+    string-payload rule: unavailable != 0).
+    """
+    def _num(tok):
+        if tok in ("null", "None", ""):
+            return None
+        try:
+            return int(tok)
+        except ValueError:
+            return None
+
+    out = []
+    for ev in reversed(lines):
+        m = EVENT_COUNT_RE.search(ev["msg"])
+        if not m:
+            continue
+        out.append({"index": m.group(1),
+                    "events_before": _num(m.group(2)),
+                    "events_after": _num(m.group(3)),
+                    "delta": _num(m.group(4)),
+                    "verdict": m.group(5),
+                    "run_id": m.group(6)})
         if len(out) >= n:
             break
     return out

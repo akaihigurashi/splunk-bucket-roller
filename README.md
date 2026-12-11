@@ -153,6 +153,35 @@ systemd unit, no cron, no apt-style OS integration.
    `hec_url`/`hec_token` may still be set via `<app>/conf/bucket-roller.conf`
    or `--hec-url`/`--hec-token` for a DIFFERENT remote collector.
 
+### Indexer cluster: where the app actually runs (read before installing)
+
+The migration renames **local** bucket directories, so the app belongs on the
+**indexer peers** - the machines whose `var/lib/splunk/<index>/db/` hold the
+legacy buckets. The cluster **manager has no local buckets to migrate**;
+installing the app only under the manager's `etc/apps/` does **NOT** distribute
+it to the peers, and a manager-side run migrates nothing.
+
+Two supported deployment paths (pick one, per cluster):
+
+1. **Per-peer direct install** - on EVERY peer that holds legacy buckets:
+   remove any old copy first (`$SPLUNK_HOME/etc/apps/bucket_roller` AND the
+   peer-app copies under the cluster peer-app dirs - a dual copy shadows the
+   direct one), then unzip/copy the app to `$SPLUNK_HOME/etc/apps/`,
+   `chown -R splunk:splunk`, and **restart that peer's splunkd** (the app's
+   statics and views load at startup).
+2. **Manager app + cluster bundle** - install under the manager's
+   `manager-apps/` (or deploy via your config-provider path) and run
+   `splunk apply cluster-bundle`: peers pick the app up and restart. In this
+   path REMOVE any direct per-peer copies first - a peer holding both a
+   bundled and a direct copy can load the stale one.
+
+Then run the migration **per peer that holds legacy buckets** (the queue /
+CLI on that peer renames that peer's dirs). On clustered peers the guard
+verdict is `clustered` = REAL runs allowed by default; if detection lands on
+`unknown` (e.g. an auth-walled REST probe - see the evidence chain from
+`brsetup -action cluster_check`), the operator bypass is `--force` (CLI) or
+`force=true` (queue/API/UI, audited loudly) - never a silent override.
+
 That is the whole install. The worker is **auto-spawned**: every time a job
 is queued (Start Migration view, the `brqueue` search command, or
 a manual enqueue), `bucket_roller-enqueue` launches a detached one-shot
@@ -237,10 +266,26 @@ bucket-roller --test-mode -i mytestindex --test-buckets 5 --test-events 500
 | `-y, --yes` | `BUCKET_ROLLER_YES` | `yes` | off | Skip confirmation |
 | `-x, --exclude NAME` (repeatable) | `BUCKET_ROLLER_EXCLUDE` | `exclude=` | — | Extra always-excluded index |
 | `--splunk-home PATH` | `BUCKET_ROLLER_SPLUNK_HOME` | `splunk_home` | `/opt/splunk` | Splunk installation path |
-| `--splunk-user USER` | `BUCKET_ROLLER_SPLUNK_USER` | `splunk_user` | `splunk` | OS user owning Splunk |
-| `--splunk-group GRP` | `BUCKET_ROLLER_SPLUNK_GROUP` | `splunk_group` | `splunk` | OS group owning Splunk |
+| `--splunk-user USER` | `BUCKET_ROLLER_SPLUNK_USER` | `splunk_user` | auto-detected¹ | OS user owning Splunk |
+| `--splunk-group GRP` | `BUCKET_ROLLER_SPLUNK_GROUP` | `splunk_group` | auto-detected¹ | OS group owning Splunk |
+| `--auth KEY` | `BUCKET_ROLLER_AUTH` | — | — | Operator Splunk session key for authenticated local management REST (enterprise roll-hot-buckets; the app queue path threads it automatically)² |
 | `--log-file PATH` | `BUCKET_ROLLER_LOG_FILE` | `log_file` | `<app dir>/log/bucket_roller.log` | Log file |
 | `--lock-file PATH` | `BUCKET_ROLLER_LOCK_FILE` | `lock_file` | `<app dir>/state/bucket-roller.lock` | Concurrency lock |
+
+¹ **v3.0.4:** the Splunk service identity is AUTO-DETECTED from the running
+`splunkd` process owner (`br_splunkd_owner`) when no flag/env/config pins it —
+corporate deployments where the service user is not literally `splunk` (e.g.
+`rcas`) work without configuration. Falls back to `splunk` only when no
+`splunkd` is found; the detected identity + its source are logged at INFO.
+
+² **v3.0.4 enterprise auth wall:** on enterprise instances `splunk _internal
+call` and unauthenticated local management REST demand auth, so the
+roll-hot-buckets step uses a fallback chain: unauthenticated local REST →
+operator session key (`--auth`/`BUCKET_ROLLER_AUTH`; the app queue path threads
+the operator's session automatically, never stored/logged) → `_internal call`.
+A failure names the command + auth reason and aborts cleanly (nothing renamed).
+Management base override: `BUCKET_ROLLER_MGMT_REST_BASE` (default
+`https://127.0.0.1:8089`).
 | `--config FILE` | — | — | `<app dir>/conf/bucket-roller.conf` (optional) | Config file (safe `key=value` parse, never eval'd) |
 | *(app dir)* | `BUCKET_ROLLER_HOME` | — | the app folder (`$SPLUNK_HOME/etc/apps/bucket_roller`) | App root; all scripts derive it from their own location (`bin/..`) — everything tool-written lives under it (`conf/ log/ state/`) |
 | `--hec-url URL` | `BUCKET_ROLLER_HEC_URL` | `hec_url` | — | OPTIONAL remote HEC endpoint (default ingestion is on-instance `splunk add oneshot`; auto-discovery fills token+URL from the `bucket_roller_app` input) |

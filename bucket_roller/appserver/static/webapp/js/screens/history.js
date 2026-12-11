@@ -20,8 +20,8 @@
         '<section class="panel" style="animation-delay:.15s;flex:1"><div class="ph"><h2>Runs</h2><span class="sub">newest first</span></div>' +
         '<div class="frow"><button class="pill on" data-f="all">all</button><button class="pill" data-f="ok">ok</button><button class="pill" data-f="warn">warn</button>' +
         '<span class="sp">30-day window · run ids group the log window</span></div>' +
-        '<div class="scroll"><table class="runs"><thead><tr><th>time</th><th>run_id</th><th>duration</th><th>buckets</th><th>index</th><th>skipped (run_end)</th><th>status</th></tr></thead><tbody id="tbody"></tbody></table></div>' +
-        '<div class="hint">skipped_indexes=&lt;index&gt;:&lt;reason&gt; token from run_end · zero-legacy picks report nothing_to_migrate · pre-v2.7.1 events show (not recorded)</div></section>' +
+        '<div class="scroll"><table class="runs"><thead><tr><th>time</th><th>run_id</th><th>duration</th><th>buckets</th><th>index</th><th>skipped (run_end)</th><th>mode · status</th><th>events (pre → post)</th></tr></thead><tbody id="tbody"></tbody></table></div>' +
+        '<div class="hint">skipped_indexes=&lt;index&gt;:&lt;reason&gt; token from run_end · zero-legacy picks report nothing_to_migrate · pre-v2.7.1 events show (not recorded) · events column: v3.0.4 PRE/POST audit, Δ 0 = pass, mismatch flagged, unavailable grey · DRY RUN rows are previews — NOTHING changed; REAL rows show the actual renamed count (or the refusal/error in the audit stream)</div></section>' +
         '<div class="foot" style="position:fixed;left:48px;bottom:14px;z-index:10">© 2026 Calaguard · <a href="https://github.com/akaihigurashi/splunk-bucket-roller">github.com/akaihigurashi/splunk-bucket-roller</a> · runs grouped by run_id · 30-day window</div>';
     },
     init: function (root, s) {
@@ -29,9 +29,26 @@
       s.runs.forEach(function (r) {
         var tr = document.createElement("tr"); tr.dataset.lv = r[5];
         var sk = r[6] && r[6] !== "none" ? r[6] : null;
+        // v3.0.4 UX-honesty: DRY RUN vs REAL badge + the REAL run's actual
+        // outcome (renamed=N). A dry preview reads "nothing changed", never
+        // like a completed migration.
+        var modeBadge = r[8] === "dry"
+          ? '<span class="chip">DRY RUN</span> '
+          : '<span class="chip">REAL</span> ';
+        var outcomeTxt = r[8] === "dry"
+          ? ' <span class="dim">preview — nothing changed</span>'
+          : (r[9] != null ? " renamed " + r[9] : "");
+        // v3.0.4 event-count audit cell: chip + before → after (Δ). delta ==
+        // null renders "count unavailable" - NEVER a fabricated 0.
+        var ea = r[7];
+        var eaChip = !ea ? "" : ea.verdict === "pass" ? "ok" : ea.verdict === "mismatch" ? "err" : "warn";
+        var eaTxt = !ea ? "—"
+          : ea.delta == null ? "count unavailable"
+          : window.BR.esc(ea.before + " → " + ea.after + " (Δ " + ea.delta + ")");
         tr.innerHTML = '<td>' + window.BR.esc(r[0]) + '</td><td class="id">' + window.BR.esc(r[1]) + '</td><td>' + window.BR.esc(r[2]) + '</td><td>' + r[3] + '</td><td>' + window.BR.esc(r[4]) + '</td>' +
           '<td class="' + (sk ? "" : "dim") + '">' + window.BR.esc(sk || "—") + '</td>' +
-          '<td><span class="chip ' + r[5] + '">' + window.BR.esc(r[5].toUpperCase()) + '</span></td>';
+          '<td>' + modeBadge + '<span class="chip ' + r[5] + '">' + window.BR.esc(r[5].toUpperCase()) + '</span>' + outcomeTxt + '</td>' +
+          '<td>' + (ea ? '<span class="chip ' + eaChip + '">' + window.BR.esc(ea.verdict.toUpperCase()) + '</span> ' : '') + eaTxt + '</td>';
         tb.appendChild(tr);
       });
       root.querySelectorAll(".frow .pill").forEach(function (p) {
@@ -44,6 +61,23 @@
       });
     }
   };
+
+  // v3.0.4: per-run aggregate of the event-count audit records (joined by
+  // run_id). Null numbers stay null (unavailable != 0); worst verdict wins.
+  function eventAgg(records, r) {
+    if (!records || !records.length || !r.run_id) return null;
+    var recs = records.filter(function (e) { return e.run_id === r.run_id; });
+    if (!recs.length) return null;
+    var worst = "pass", vb = 0, va = 0, ok = true;
+    recs.forEach(function (e) {
+      if (e.verdict === "mismatch") worst = "mismatch";
+      else if (e.verdict !== "pass" && worst === "pass") worst = "unavailable";
+      if (e.events_before == null || e.events_after == null || e.delta == null) ok = false;
+      else { vb += Number(e.events_before); va += Number(e.events_after); }
+    });
+    if (!ok) return { verdict: "unavailable", before: null, after: null, delta: null };
+    return { verdict: worst, before: vb, after: va, delta: va - vb };
+  }
 
   function map(d) {
     var runs = d.runs; // newest first
@@ -63,7 +97,7 @@
     });
     if (!runs.length) ln = "M 10,100 L 1190,100", ln2 = "M 10,110 L 1190,110";
     return {
-      runs: runs.map(function (r) { return [r.time, r.run_id, r.duration_str, r.buckets, (r.indexes || []).join(" ") || "-", r.status, r.skipped]; }),
+      runs: runs.map(function (r) { return [r.time, r.run_id, r.duration_str, r.buckets, (r.indexes || []).join(" ") || "-", r.status, r.skipped, eventAgg(d.event_audit, r), r.mode, r.renamed]; }),
       failed: failed,
       median: (med != null ? "median " + Math.floor(med / 60) + " m " + ("0" + (med % 60)).slice(-2) + " s · " : "") + "oldest " + oldest,
       sparkLn: ln, sparkLn2: ln2

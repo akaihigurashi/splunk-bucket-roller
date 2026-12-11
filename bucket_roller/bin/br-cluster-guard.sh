@@ -77,10 +77,15 @@ br_csv_safe() {
     printf '%s' "$1" | tr ',\n' ';  ' | tr -s ' '
 }
 
-# br_conf_signal FILE -> "readable=<yes/no> keys=<none|mode= ... >" (never fails)
+# br_conf_signal FILE -> "readable=<yes/no> keys=<none|mode manager_uri ...>" (never fails)
 # v3.0.3: operative key set widened to the DOCUMENTED [clustering] variants
 # (Splunk 9.2/9.3/9.4 indexer-cluster docs + `splunk edit cluster-config`):
 # mode, manager_uri, master_uri (legacy spelling in the wild), pass4SymmKey.
+# v3.0.4 SECURITY: emit KEY NAMES ONLY - everything from '=' onward is
+# stripped. pass4SymmKey is cluster symmetric-key material and MUST NEVER
+# reach evidence/UI/log (the corporate screenshot showed the full "$7$..."
+# value printed by the old whole-line awk). Verdict logic unchanged: the key
+# NAME's presence is still the positive signal.
 br_conf_signal() {
     local f="$1" keys=""
     if [[ ! -r "$f" ]]; then
@@ -88,7 +93,8 @@ br_conf_signal() {
         return 0
     fi
     keys="$(awk '/^[[:space:]]*\[clustering\]/{inf=1; next} /^[[:space:]]*\[/{inf=0} \
-        inf && /^[[:space:]]*(mode|manager_uri|master_uri|pass4SymmKey)[[:space:]]*=/{sub(/^[[:space:]]*/,""); print}' \
+        inf && /^[[:space:]]*(mode|manager_uri|master_uri|pass4SymmKey)[[:space:]]*=/{ \
+            sub(/^[[:space:]]*/,""); sub(/[[:space:]]*=.*$/,""); print }' \
         "$f" 2>/dev/null | head -4 | tr '\n' ' ')"
     printf 'readable=yes keys=%s' "${keys:-none}"
 }
@@ -154,8 +160,11 @@ br_cluster_probe() {
         if [[ -z "$bt" ]]; then
             BR_EVIDENCE+=("btool: no [clustering] keys (or btool unavailable) - inconclusive")
         else
+            # v3.0.4 SECURITY: KEY NAMES ONLY (strip "= ..." values - the
+            # merged btool output can carry pass4SymmKey material).
             keys="$(printf '%s\n' "$bt" | grep -v '^[[:space:]]*#' \
-                | awk '/^[[:space:]]*(mode|manager_uri|master_uri|pass4SymmKey)[[:space:]]*=/{sub(/^[[:space:]]*/,""); print}' \
+                | awk '/^[[:space:]]*(mode|manager_uri|master_uri|pass4SymmKey)[[:space:]]*=/{ \
+                    sub(/^[[:space:]]*/,""); sub(/[[:space:]]*=.*$/,""); print }' \
                 | head -4 | tr '\n' ' ')"
             if [[ -n "$keys" ]]; then
                 BR_EVIDENCE+=("$(br_csv_safe "btool: operative [clustering] keys in merged conf: $keys")")
