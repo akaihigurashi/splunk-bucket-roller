@@ -48,6 +48,9 @@
         '<button class="btn ember" id="qbtn"></button>' +
         '<button class="btn ghost" id="drybtn">Dry run selection (--dry-run)</button>' +
         '<button class="btn ghost" id="testbtn">Test mode run (-test_mode true)</button>' +
+        '<label class="force-row"><input type="checkbox" id="forcechk"> ' +
+        '<span><b>Force past cluster guard</b> — REAL runs only. Bypasses the guard verdict ' +
+        'for ANY membership; needs a second click to confirm. Audited loudly.</span></label>' +
         '<div class="meta">dry run previews the plan · changes nothing<br>test mode seeds synthetic legacy buckets · Splunk is NOT stopped<br>a REAL run flips -dry_run false deliberately — backup first</div></div></section>' +
         '<section class="panel" style="animation-delay:.18s"><div class="ph"><h2>Queue options</h2><span class="sub">one line each · defaults inline</span></div>' +
         '<pre class="blk">| brqueue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true|false]\n  [-roll_wait 10] [-test_mode true] [-test_buckets 3] [-test_events 200]</pre>' +
@@ -95,6 +98,8 @@
       // runs bin/bucket-roller-enqueue server-side with the same allowlist +
       // guard policy the CLI enforces; refusals come back as JSON errors.
       var meta = root.querySelector(".act .meta");
+      var forcechk = root.querySelector("#forcechk");
+      var forceArmed = false;   // v3.0.3: force needs an explicit confirm click
       function selected() {
         return cbs.filter(function (c) { return c.checked; })
           .map(function (c) { return s.indexes[+c.dataset.i][0]; });
@@ -103,10 +108,28 @@
         b.addEventListener("click", function () {
           var sel = selected();
           if (!sel.length) { meta.innerHTML = "tick at least one index first"; return; }
+          var forceOn = !!(forcechk && forcechk.checked);
+          if (b === qbtn && forceOn && !forceArmed) {
+            // confirm step: first click ONLY arms; second click queues.
+            forceArmed = true;
+            meta.innerHTML = "<b>FORCE armed</b> — REAL run past the cluster guard; " +
+              "click Queue again to confirm (verdict + evidence in the Cluster guard panel)";
+            setTimeout(function () {
+              if (forceArmed) {
+                forceArmed = false;
+                meta.innerHTML = "force confirmation expired — tick + click again to re-arm";
+              }
+            }, 10000);
+            return;
+          }
+          if (b !== qbtn) forceArmed = false;
           var mode = b === dry ? "dry run" : b === test ? "test-mode run" : "REAL run";
           [qbtn, dry, test].forEach(function (p) { p.disabled = true; });
           meta.innerHTML = mode + " — queueing on the server…";
-          D.post("queue", { indexes: sel, dry_run: b === dry, test_mode: b === test })
+          var payload = { indexes: sel, dry_run: b === dry, test_mode: b === test };
+          // v3.0.3: force rides the payload ONLY when selected (REAL button)
+          if (b === qbtn && forceOn) payload.force = true;
+          D.post("queue", payload)
             .then(function (j) {
               meta.innerHTML = "<b>" + window.BR.esc(j.job_id || "job") + "</b> queued (" +
                 mode + ") — the worker drains it within seconds; watch run history / audit";
@@ -136,8 +159,8 @@
     var body = guard.mode === "standalone"
       ? "This is a standalone instance. REAL migrations are REFUSED — the GUID suffix exists to give cluster peers a replication target, and without peers there is nothing to replicate to. Dry runs and test mode are unaffected."
       : guard.mode === "clustered"
-        ? "Clustered instance: REAL migrations are allowed (the GUID suffix gives peers a replication target). One instance at a time."
-        : "Guard verdict unavailable — run the CLI guard (brsetup -action cluster_check) before any REAL run.";
+        ? "Clustered instance: REAL migrations allowed (the GUID suffix gives peers a replication target). One instance at a time."
+        : "Guard verdict unavailable — run the CLI guard (brsetup -action cluster_check) for the evidence chain. Bypass when you know the box: tick Force past cluster guard (REAL only, confirm click) or the CLI --force.";
     var lastSkip = null;
     for (var i = 0; i < d.runs.length; i++) { if (d.runs[i].skipped && d.runs[i].skipped !== "none") { lastSkip = d.runs[i]; break; } }
     return {
@@ -149,7 +172,7 @@
           ["escape hatch", "--i-know-standalone · CLI-only, queue path has no override", ""],
           ["skipped · last run", lastSkip ? lastSkip.skipped : "none in window", lastSkip ? "warnv" : ""]
         ],
-        fn: "override + refusals recorded in /opt/splunk/var/log/bucket_roller/audit.log · zero-legacy picks appear in run_end as skipped_indexes (see run history)"
+        fn: "override + refusals recorded in " + (d.host && d.host.splunk_home ? d.host.splunk_home : "<SPLUNK_HOME>") + "/var/log/bucket_roller/audit.log · zero-legacy picks appear in run_end as skipped_indexes (see run history)"
       },
       cleanCount: clean,
       indexes: idx.map(function (r) {

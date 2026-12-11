@@ -35,7 +35,20 @@
 
 set -Eeuo pipefail
 
-SPLUNK_HOME_DIR="${SPLUNK_HOME:-/opt/splunk}"
+# v3.0.3: ONE shared Splunk base-dir resolution (br-splunk-home.sh) - the app
+# must not assume /opt/splunk; a wrong home also blinds the cluster guard's
+# conf scan + btool signal (user defect, root-cause of the 9.4 "inconclusive").
+# shellcheck disable=SC1091
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/br-splunk-home.sh"
+
+SPLUNK_HOME_DIR=""
+if [[ -n "${SPLUNK_HOME:-}" ]] && br_validate_splunk_home "$SPLUNK_HOME"; then
+    SPLUNK_HOME_DIR="$SPLUNK_HOME"
+else
+    if _sh_home="$(br_resolve_splunk_home "")"; then
+        SPLUNK_HOME_DIR="${_sh_home%%$'\t'*}"
+    fi
+fi
 REST="https://localhost:8089"   # local management port; splunk user: no auth needed (verified 9.2)
 CURL_OPTS=(-sk -m 10)
 
@@ -99,37 +112,28 @@ esac
 if [[ "$action" == "cluster_check" ]]; then
     # shellcheck disable=SC1091
     source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/br-cluster-guard.sh"
-    _cmode="$(br_detect_cluster_mode)"
-    row cluster_check "$_cmode" "$(br_cluster_detail "$_cmode")"
+    # v3.0.3: report = mode line + CSV-safe evidence lines; the evidence goes
+    # into the detail column (commas are CSV-safe by construction) so ONE row
+    # read explains WHY the box landed on its verdict (user report 9.4.16).
+    mapfile -t _crep < <(br_cluster_report)
+    _cmode="${_crep[0]:-unknown}"
+    _cev=""
+    if (( ${#_crep[@]} > 1 )); then
+        _cev=" | evidence: $(printf '%s ' "${_crep[@]:1}")"
+    fi
+    row cluster_check "$_cmode" "$(br_cluster_detail "$_cmode")${_cev}"
     exit 0
 fi
 
 # --- detect: resolved Splunk base dir + detection source (v2.6.0 fast-ship) --
+# v3.0.3: the shared chain (env > app-relative > running splunkd > defaults),
+# every candidate validated; the tried-list goes to stderr on failure.
 if [[ "$action" == "detect" ]]; then
-    _cand="" _src="" _tried="" _pid="" _bin=""
-    _apprel="$(cd "$(dirname "$0")/../../.." 2>/dev/null && pwd -P || printf '%s' "$(dirname "$0")/../../..")"
-    for _c in "${SPLUNK_HOME:-}|env SPLUNK_HOME" "${_apprel}|app-relative (script location)" "/opt/splunk|default /opt/splunk" "/opt/splunkforwarder|default /opt/splunkforwarder"; do
-        _src="${_c#*|}"; _cand="${_c%%|*}"
-        [[ -n "$_cand" ]] || continue
-        _cand="$(readlink -f "$_cand" 2>/dev/null || printf '%s' "$_cand")"
-        _tried+="$_cand ($_src); "
-        if [[ -f "$_cand/etc/instance.cfg" && -x "$_cand/bin/splunk" ]]; then
-            row detect "$_cand" "detected via $_src (validation: etc/instance.cfg + bin/splunk)"
-            exit 0
-        fi
-    done
-    _pid="$(pgrep -x splunkd 2>/dev/null | head -1 || true)"   # rc 1 when none: not an error
-    if [[ -n "$_pid" ]]; then
-        _bin="$(readlink -f "/proc/$_pid/exe" 2>/dev/null || true)"
-        if [[ -n "$_bin" ]]; then
-            _cand="$(dirname "$(dirname "$_bin")")"
-            if [[ -f "$_cand/etc/instance.cfg" && -x "$_cand/bin/splunk" ]]; then
-                row detect "$_cand" "detected via running splunkd process /proc/$_pid/exe"
-                exit 0
-            fi
-        fi
+    if _sh="$(br_resolve_splunk_home "")"; then
+        row detect "${_sh%%$'\t'*}" "detected via ${_sh#*$'\t'} (validation: etc/instance.cfg + bin/splunk)"
+        exit 0
     fi
-    row error not_detected "no valid Splunk base dir (need etc/instance.cfg + bin/splunk); tried: $_tried"
+    row error not_detected "no valid Splunk base dir (need etc/instance.cfg + bin/splunk); see stderr tried-list"
     exit 2
 fi
 

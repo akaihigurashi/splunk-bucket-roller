@@ -1,5 +1,54 @@
 # Changelog
 
+## v3.0.3
+
+Two user-reported defects fixed together, plus the operator-decided force path.
+
+**1. The app must NOT assume /opt/splunk (user defect, verbatim: "ADN THE
+ISSUE IS: ITS NOT NECESSARY /opt/splunk the location!!!!").** Four places
+hard-assumed the install dir: the worker's bare `SPLUNK_HOME` default, the
+webapp REST handler's `or "/opt/splunk"` fallback, hardcoded audit-log copy in
+the UI, and per-script private detection loops. Fix: ONE shared resolution
+implementation (`bin/br-splunk-home.sh`, sourced - same pattern as the cluster
+guard lib) used by CLI, worker, enqueue, setup CSC and br_api.py. Precedence:
+explicit flag/config > `BUCKET_ROLLER_SPLUNK_HOME` > `SPLUNK_HOME` >
+**app-relative** (`<app>/../../..` - correct for ANY install location) >
+running-splunkd `/proc/<pid>/exe` discovery > `/opt/splunk` >
+`/opt/splunkforwarder` > `$HOME/splunk`; EVERY candidate validated
+(`etc/instance.cfg` + `bin/splunk`), nothing ever guessed silently. br_api
+passes the resolved home to the guard subprocess EXPLICITLY (splunkd does not
+reliably export env to handler contexts). This is very likely the ROOT CAUSE
+of the 9.4.16 guard complaint: a wrong/empty home blinded the conf scan and
+the btool signal => "inconclusive" => unknown verdict on a genuinely clustered
+instance. Harness: test 62 (app-relative wins with env unset, br_api guard env,
+worker drains against a non-standard fake home, grep-guard against bare
+`/opt/splunk` fallbacks).
+
+**2. Evidence-rich cluster detection (continues).** The guard now reports WHY:
+HTTP status + ~200-char body snippet, confs scanned (system/local AND
+system/default) with the `[clustering]` keys found (widened: `mode`,
+`manager_uri`, `master_uri`, `pass4SymmKey`), btool signal
+(`splunk btool server list clustering`) as a credless CLI fallback, and the
+full evidence chain in `brsetup -action cluster_check` + the guard detail. A
+401/login-HTML body is explicitly classified "inconclusive: authentication
+required" - never a guess. Harness: test 48 extended (auth-HTML classifier,
+system/default scan, btool stub).
+
+**3. Force past the cluster guard (operator decision).** The machine still has
+to be clustered to run by default (standalone/unknown REAL runs refuse;
+dry-run and test mode never do), but detection can be wrong - so there is now
+an explicit, audited bypass for ANY verdict on every path: CLI `--force`
+(loud WARN audit line + stderr warning naming the verdict and summarising the
+evidence); queue path `--force` / job spec `"force":true` (worker honours it,
+logs LOUDLY, re-passes `--force` to the CLI; old jobs without the key = false);
+REST API `queue` with `force=true` (guard bypassed only then; app log records
+verdict + forced flag on every queue attempt); webapp "Force past cluster
+guard" checkbox (warning styling, two-click confirm, `force` rides the payload
+ONLY when selected). The legacy `--i-know-standalone` hatch is unchanged
+(standalone verdicts only, CLI only). Harness: test 63 (CLI bypass + audit,
+forced queue e2e drain, unforced refusal intact on all verdicts, UI payload
+conditional).
+
 ## v3.0.2
 
 Three lab/user-reported fixes.

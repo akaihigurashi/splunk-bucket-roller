@@ -22,6 +22,9 @@
 # Options:
 #   --index NAME        index to migrate (repeatable; validated)
 #   --dry-run           job runs in dry-run mode
+#   --force             v3.0.3 operator bypass: queue the REAL job past the
+#                       cluster guard for ANY verdict (job spec records
+#                       force=true; worker logs loudly; no silent override)
 #   --test-mode         job SEEDS synthetic test data (no migration; needs >=1 --index)
 #   --test-buckets N    warm-bucket cycles in test mode (int 1..50, default 3)
 #   --test-events M     synthetic events per cycle in test mode (int 1..10000, default 200)
@@ -30,8 +33,8 @@
 #   --hec-token TOKEN   HEC token (optional)
 #   --hec-index NAME    index for HEC events (default: bucket_roller)
 #   --log-file PATH     log file for the migration run (optional)
-#   --splunk-home PATH  Splunk base dir for the job (optional; e.g.
-#                       /opt/splunk - defaults to the worker/CLI default)
+#   --splunk-home PATH  Splunk base dir for the job (optional; empty = the
+#                       worker/CLI shared resolution chain decides, v3.0.3)
 #   --state-dir DIR     state/queue root (default: <app dir>/state; env
 #                       BUCKET_ROLLER_STATE_DIR; app dir = BUCKET_ROLLER_HOME)
 #   --requested-via V   provenance tag: "app" (Splunk UI) or "cli" (default)
@@ -74,6 +77,7 @@ declare -a JOB_INDEXES=()
 JOB_DRY_RUN=0
 JOB_ROLL_WAIT=10
 JOB_TEST_MODE=0      # v2.6.0: seed synthetic test data instead of migrating
+JOB_FORCE=0          # v3.0.3 operator bypass: REAL job past the cluster guard
 JOB_TEST_BUCKETS=3   # warm-bucket cycles (CLI default)
 JOB_TEST_EVENTS=200  # synthetic events per cycle (CLI default)
 JOB_HEC_URL=""
@@ -187,6 +191,7 @@ parse_args() {
             --index)      [[ $# -ge 2 ]] || { echo "ERROR: --index requires a value" >&2; exit 2; }; JOB_INDEXES+=("$2"); shift ;;
             --index=*)    JOB_INDEXES+=("${1#*=}") ;;
             --dry-run)    JOB_DRY_RUN=1 ;;
+            --force)      JOB_FORCE=1 ;;
             --test-mode)    JOB_TEST_MODE=1 ;;
             --test-mode=*)  v="${1#*=}"
                             case "$v" in
@@ -229,7 +234,7 @@ build_job_json() {
         [[ -n "$idx_json" ]] && idx_json+=", "
         idx_json+="\"$(json_escape "$i")\""
     done
-    printf '{"job_id":"%s","created_at":%d,"created_by":"%s","requested_via":"%s","indexes":[%s],"options":{"dry_run":%s,"roll_wait":%d,"test_mode":%s,"test_buckets":%d,"test_events":%d,"hec_url":"%s","hec_token":"%s","hec_index":"%s","log_file":"%s","splunk_home":"%s"},"status":"queued"}' \
+    printf '{"job_id":"%s","created_at":%d,"created_by":"%s","requested_via":"%s","indexes":[%s],"options":{"dry_run":%s,"roll_wait":%d,"test_mode":%s,"force":%s,"test_buckets":%d,"test_events":%d,"hec_url":"%s","hec_token":"%s","hec_index":"%s","log_file":"%s","splunk_home":"%s"},"status":"queued"}' \
         "$(json_escape "$job_id")" \
         "$(date +%s)" \
         "$(json_escape "${USER:-unknown}")" \
@@ -238,6 +243,7 @@ build_job_json() {
         "$([[ $JOB_DRY_RUN -eq 1 ]] && echo true || echo false)" \
         "$JOB_ROLL_WAIT" \
         "$([[ $JOB_TEST_MODE -eq 1 ]] && echo true || echo false)" \
+        "$([[ $JOB_FORCE -eq 1 ]] && echo true || echo false)" \
         "$JOB_TEST_BUCKETS" \
         "$JOB_TEST_EVENTS" \
         "$(json_escape "$JOB_HEC_URL")" \
@@ -289,18 +295,25 @@ main() {
     done
 
     # v2.7.1 cluster guard: queued REAL jobs are refused on non-clustered (or
-    # unknown) instances BEFORE any state-dir side effect. NO override exists
-    # in the queue path - the UI must stay clean; a standalone REAL run can
-    # only go through the documented CLI escape hatch (--i-know-standalone).
-    # Dry runs and test mode are unaffected (they never rename live data).
+    # unknown) instances BEFORE any state-dir side effect.
+    # v3.0.3 (operator decision): the job spec carries force (default false);
+    # --force / force=true is the explicit queue-path bypass for ANY verdict
+    # (the CLI --force equivalent - loud stderr warning, job spec records it,
+    # worker logs loudly). Without force the v2.7.1 policy stands: REAL jobs
+    # need a clustered verdict; dry runs and test mode are unaffected.
     if [[ $JOB_DRY_RUN -eq 0 && $JOB_TEST_MODE -eq 0 ]]; then
         local cluster_mode
         cluster_mode="$(br_detect_cluster_mode)"
-        if [[ "$cluster_mode" != "clustered" ]]; then
-            echo "ERROR: cluster guard - refusing to queue a REAL migration job: $(br_cluster_detail "$cluster_mode")" >&2
-            echo "The queue path has no override. For a documented standalone exception use the CLI directly:" >&2
-            echo "  bucket-roller --i-know-standalone ..." >&2
+        if [[ "$cluster_mode" != "clustered" && $JOB_FORCE -eq 0 ]]; then
+            echo "ERROR: cluster guard - refusing to queue a REAL migration job (verdict: ${cluster_mode})." >&2
+            echo "  v3.0.3 policy: REAL migrations need a clustered verdict, or an explicit" >&2
+            echo "  force=true in the job spec (operator bypass, logged loudly). For the CLI" >&2
+            echo "  equivalents see --force / --i-know-standalone:" >&2
+            echo "    bucket-roller --force ..." >&2
             exit 1
+        fi
+        if [[ $JOB_FORCE -eq 1 ]]; then
+            echo "WARNING: --force - queueing a REAL migration job past the cluster guard (verdict: ${cluster_mode}); the job spec records force=true and the worker logs loudly." >&2
         fi
     fi
 

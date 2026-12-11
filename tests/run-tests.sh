@@ -282,6 +282,7 @@ test_shellcheck() {
     local scripts=(
         "$CLI"
         "$APP_DIR/bin/br-cluster-guard.sh"
+        "$APP_DIR/bin/br-splunk-home.sh"  # v3.0.3: shared home-resolution lib
         "$APP_DIR/bin/bucket-roller-enqueue"
         "$APP_DIR/bin/bucket-roller-worker"
         "$APP_DIR/bin/bucket_roller_queue"
@@ -395,7 +396,9 @@ test_enqueue_rejects_bad_names() {
     n="$(find "$state/queue" -name '*.json' | wc -l)"
     assert_eq "$n" "0" "no job file written for rejected names" || return 1
     # a valid name (and a valid splunk_home) in the same state dir still works
-    "$APP_DIR/bin/bucket-roller-enqueue" --index main --splunk-home /opt/splunk --state-dir "$state" >/dev/null || return 1
+    # (v3.0.3: harness stub verdict is clustered => REAL would pass; --dry-run
+    # keeps the positive path explicit about what it proves)
+    "$APP_DIR/bin/bucket-roller-enqueue" --index main --splunk-home /opt/splunk --dry-run --state-dir "$state" >/dev/null || return 1
     return 0
 }
 
@@ -645,7 +648,7 @@ test_conf_wellformed() {
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
     assert_eq "$confs" "app.conf commands.conf restmap.conf savedsearches.conf searchbnf.conf web.conf " "shipped conf files (v2.9.1: + restmap.conf webapp data endpoint, + web.conf [expose] for the Web-port proxy)" || return 1
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "br-cluster-guard.sh br_api.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py and its pure parser br_logparse.py)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py and its pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh)" || return 1
     python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
               "$APP_DIR/default/savedsearches.conf" <<'PYEOF'
 import sys
@@ -1619,7 +1622,7 @@ SPLUNK_EOF
 test_selfcontained_structure() {
     local bins f hits paktok
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "br-cluster-guard.sh br_api.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py + pure parser br_logparse.py; nothing else)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py + pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; nothing else)" || return 1
     for f in bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue brqueue.py brsetup.py; do
         [[ -x "$APP_DIR/bin/$f" ]] || { printf '  not executable: %s\n' "$f" >&2; return 1; }
     done
@@ -2092,7 +2095,10 @@ test_setup_csc() {
         || { printf '  detect row missing: %s\n' "$out" >&2; return 1; }
     # status: index dirs present in the fixture tree => filesystem truth (no REST)
     fx="$TMPDIR_TEST/setup-fx"
-    mkdir -p "$fx/var/lib/splunk/bucket_roller" "$fx/var/lib/splunk/bucket_roller_snapshot"
+    mkdir -p "$fx/etc" "$fx/bin" "$fx/var/lib/splunk/bucket_roller" "$fx/var/lib/splunk/bucket_roller_snapshot"
+    # v3.0.3: SPLUNK_HOME candidates are VALIDATED (etc/instance.cfg + bin/splunk)
+    printf 'guid = setup-fx\n' > "$fx/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$fx/bin/splunk"; chmod +x "$fx/bin/splunk"
     out="$(SPLUNK_HOME="$fx" "$APP_DIR/bin/bucket_roller_setup" -action status 2>&1)"; rc=$?
     [[ $rc -eq 0 ]] || { printf '  status exit %d (want 0)\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
     printf '%s' "$out" | grep -q $'bucket_roller,present' || { printf '  bucket_roller not present\n' >&2; return 1; }
@@ -2751,15 +2757,21 @@ test_enqueue_cluster_guard() {
         "$APP_DIR/bin/bucket-roller-enqueue" --index main --test-mode --state-dir "$state" 2>/dev/null)" || rc=$?
     [[ $rc -eq 0 && -n "$out" ]] || { printf '  standalone test-mode enqueue failed (rc=%d)\n' "$rc" >&2; return 1; }
 
-    # 4. REAL job on clustered => allowed.
+    # 4. REAL job on clustered => allowed (the machine has to be clustered to
+    #    run by default - v3.0.3 operator decision).
     rc=0
     out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$stubs/clustered.json" \
         "$APP_DIR/bin/bucket-roller-enqueue" --index main --state-dir "$state" 2>/dev/null)" || rc=$?
     [[ $rc -eq 0 && -n "$out" ]] || { printf '  clustered REAL enqueue failed (rc=%d)\n' "$rc" >&2; return 1; }
+    # 5. dry-run on clustered => allowed too (never renames live data)
+    rc=0
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$stubs/clustered.json" \
+        "$APP_DIR/bin/bucket-roller-enqueue" --index main --dry-run --state-dir "$state" 2>/dev/null)" || rc=$?
+    [[ $rc -eq 0 && -n "$out" ]] || { printf '  clustered dry-run enqueue failed (rc=%d)\n' "$rc" >&2; return 1; }
     return 0
 }
 
-run_test "49. enqueue cluster guard: REAL refused on standalone (no override); dry-run/test-mode/clustered pass" test_enqueue_cluster_guard
+run_test "49. enqueue cluster guard: REAL refused on standalone/unknown (no override); clustered + dry-run/test-mode pass" test_enqueue_cluster_guard
 
 # ----------------------------------------------------------------------------
 # Test 50: webapp mirror sync (v2.9.0) - the repo-root webapp/ is the SINGLE
@@ -2992,10 +3004,17 @@ assert scan["os"]["legacy_db"] == 1 and "kvstore" not in scan
 # indexes as candidates; the full scan ships separately as "buckets".
 home = os.path.join(os.path.dirname(db), "home_splunk")
 os.makedirs(os.path.join(home, "var", "lib"), exist_ok=True)
+# v3.0.3: home candidates are VALIDATED (etc/instance.cfg + bin/splunk)
+os.makedirs(os.path.join(home, "etc"), exist_ok=True)
+os.makedirs(os.path.join(home, "bin"), exist_ok=True)
+open(os.path.join(home, "etc", "instance.cfg"), "w").write("guid = t52\n")
+_sp = os.path.join(home, "bin", "splunk")
+open(_sp, "w").write("#!/bin/sh\nexit 0\n"); os.chmod(_sp, 0o755)
 link = os.path.join(home, "var", "lib", "splunk")
 if not os.path.lexists(link):
     os.symlink(db, link)
 os.environ["SPLUNK_HOME"] = home
+os.environ["BUCKET_ROLLER_SPLUNK_HOME"] = home  # v3.0.3 chain: this env outranks SPLUNK_HOME
 os.environ["BUCKET_ROLLER_CLUSTER_PROBE_FILE"] = os.path.join(os.path.dirname(db), "probe_stub")
 with open(os.environ["BUCKET_ROLLER_CLUSTER_PROBE_FILE"], "w") as fh:
     fh.write("free license features gate\n")
@@ -3260,7 +3279,12 @@ assert ba.guard_refusal("standalone", False, False)
 assert ba.guard_refusal("unknown", False, False)
 assert ba.guard_refusal("standalone", True, False) is None
 assert ba.guard_refusal("standalone", False, True) is None
+# v3.0.3: clustered is the ALLOWED verdict by default; force=true bypasses
+# everything (operator decision); dry/test never refuse.
 assert ba.guard_refusal("clustered", False, False) is None
+assert ba.guard_refusal("clustered", True, False) is None
+assert ba.guard_refusal("unknown", False, False, True) is None
+assert ba.guard_refusal("standalone", False, False, True) is None
 # role gate fails closed for destructive actions
 assert not ba.roles_ok(None, True) and not ba.roles_ok([], True)
 assert ba.roles_ok(["admin"], True) and not ba.roles_ok(["user"], True)
@@ -3478,10 +3502,17 @@ for kind, count, prefix in (("db", 600, "db_%010d_1"), ("colddb", 120, "db_%010d
                 fh.write(b"x" * 64)
 dbdir = os.path.dirname(os.path.dirname(os.path.dirname(idx)))  # <tmp>/var/lib
 home = os.path.dirname(dbdir)                                  # <tmp> = SPLUNK_HOME
+# v3.0.3: home candidates are VALIDATED (etc/instance.cfg + bin/splunk)
+os.makedirs(os.path.join(home, "etc"), exist_ok=True)
+os.makedirs(os.path.join(home, "bin"), exist_ok=True)
+open(os.path.join(home, "etc", "instance.cfg"), "w").write("guid = t57\n")
+_sp = os.path.join(home, "bin", "splunk")
+open(_sp, "w").write("#!/bin/sh\nexit 0\n"); os.chmod(_sp, 0o755)
 t0 = time.time(); lp.scan_indexes(dbdir); cold = time.time() - t0
 t0 = time.time(); lp.scan_indexes(dbdir); warm = time.time() - t0
 assert cold < 4.0 and warm <= cold, (cold, warm)
 os.environ["SPLUNK_HOME"] = home
+os.environ["BUCKET_ROLLER_SPLUNK_HOME"] = home  # v3.0.3 chain: this env outranks SPLUNK_HOME
 ba.LOG_FILE = os.path.join(tmp, "absent.log")
 probe = os.path.join(tmp, "probe")
 with open(probe, "w") as fh:
@@ -3698,6 +3729,7 @@ STUB_EOF
     cp "$APP_DIR/bin/bucket-roller-enqueue" "$sb2/bin/bucket-roller-enqueue"
     cp "$APP_DIR/bin/br-cluster-guard.sh" "$sb2/bin/br-cluster-guard.sh"
     cp "$APP_DIR/bin/bucket-roller-worker" "$sb2/bin/bucket-roller-worker"
+    cp "$APP_DIR/bin/br-splunk-home.sh" "$sb2/bin/br-splunk-home.sh"   # v3.0.3: worker sources it
     chmod 644 "$sb2/bin/bucket-roller-worker"
     cat > "$sb2/bin/bucket-roller" <<'CLI_EOF'
 #!/usr/bin/env bash
@@ -3764,6 +3796,247 @@ test_launcher_v302() {
 }
 
 run_test "61. v3.0.2 webapp launcher: form version=1.1 (no 9.x banner), dark viewport cover, sanitiser-safe tags only" test_launcher_v302
+
+# ----------------------------------------------------------------------------
+# Test 62: v3.0.3 shared Splunk base-dir resolution (user defect: the app must
+# NOT assume /opt/splunk). One sourced lib (br-splunk-home.sh); precedence env >
+# app-relative > defaults, every candidate validated; br_api passes the resolved
+# home to the guard subprocess EXPLICITLY; worker drains against a non-standard
+# fake home; no bare /opt/splunk fallback left outside the lib's candidate list.
+# ----------------------------------------------------------------------------
+test_splunk_home_shared_v303() {
+    local lib="$APP_DIR/bin/br-splunk-home.sh" fx="$TMPDIR_TEST/home62" out rc
+    rm -rf "$fx"; mkdir -p "$fx/etc/apps/bucket_roller/bin" "$fx/etc" "$fx/bin"
+    touch "$fx/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$fx/bin/splunk"; chmod +x "$fx/bin/splunk"
+    cp "$lib" "$fx/etc/apps/bucket_roller/bin/br-splunk-home.sh"
+
+    # 1. app-relative wins when both env vars are unset (ANY install location)
+    out="$(env -u BUCKET_ROLLER_SPLUNK_HOME -u SPLUNK_HOME \
+        bash -c "source '$fx/etc/apps/bucket_roller/bin/br-splunk-home.sh'; br_resolve_splunk_home ''")" || {
+            printf '  app-relative resolution failed\n' >&2; return 1; }
+    [[ "${out%%$'\t'*}" == "$fx" ]] || { printf '  app-relative gave %s (want %s)\n' "$out" "$fx" >&2; return 1; }
+    [[ "$out" == *app-relative* ]] || { printf '  source label missing: %s\n' "$out" >&2; return 1; }
+
+    # 2. explicit env beats app-relative
+    mkdir -p "$fx/envhome/etc" "$fx/envhome/bin"
+    touch "$fx/envhome/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$fx/envhome/bin/splunk"; chmod +x "$fx/envhome/bin/splunk"
+    out="$(BUCKET_ROLLER_SPLUNK_HOME="$fx/envhome" \
+        bash -c "source '$fx/etc/apps/bucket_roller/bin/br-splunk-home.sh'; br_resolve_splunk_home ''")" || return 1
+    [[ "${out%%$'\t'*}" == "$fx/envhome" ]] || { printf '  env did not win: %s\n' "$out" >&2; return 1; }
+
+    # 3. br_api passes the resolved home to the guard subprocess (stub lib echoes env)
+    local fx2="$TMPDIR_TEST/home62-api"
+    rm -rf "$fx2"; mkdir -p "$fx2/etc/apps/br/bin" "$fx2/etc" "$fx2/bin"
+    touch "$fx2/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$fx2/bin/splunk"; chmod +x "$fx2/bin/splunk"
+    cp "$APP_DIR/bin/br_logparse.py" "$fx2/etc/apps/br/bin/"
+    cp "$APP_DIR/bin/br_api.py" "$fx2/etc/apps/br/bin/"
+    cat > "$fx2/etc/apps/br/bin/br-cluster-guard.sh" <<'STUB_EOF'
+br_cluster_report() { printf 'standalone\nenv=%s\n' "${BUCKET_ROLLER_SPLUNK_HOME:-UNSET}"; }
+br_cluster_detail() { printf 'detail-line\n'; }
+STUB_EOF
+    out="$(python3 - "$fx2/etc/apps/br/bin/br_api.py" "$fx2" <<'PYEOF'
+import importlib.util, sys, os
+# the harness globally exports BUCKET_ROLLER_SPLUNK_HOME - clear BOTH env tiers
+# so the app-relative candidate (fx2) is the one that must win
+os.environ.pop("BUCKET_ROLLER_SPLUNK_HOME", None)
+os.environ.pop("SPLUNK_HOME", None)
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+ba._GUARD_CACHE[0] = 0.0; ba._GUARD_CACHE[1] = None
+g = ba._guard()
+assert g["mode"] == "standalone", g
+assert ("env=" + sys.argv[2]) in g["detail"], g["detail"]   # env SEEN by sourced lib
+print("ok")
+PYEOF
+    )" || { printf '  br_api did not pass home to guard: %s\n' "$out" >&2; return 1; }
+
+    # 4. worker drains against a NON-STANDARD fake home via the shared chain
+    local fh="$TMPDIR_TEST/home62-fake" mark="$TMPDIR_TEST/home62-cli.mark" st
+    rm -rf "$fh"; mkdir -p "$fh/etc/apps/bucket_roller/bin" "$fh/etc" "$fh/bin" "$fh/var/lib/splunk/os/db"
+    touch "$fh/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$fh/bin/splunk"; chmod +x "$fh/bin/splunk"
+    cp "$APP_DIR/bin/bucket-roller-enqueue" "$fh/etc/apps/bucket_roller/bin/"
+    cp "$APP_DIR/bin/br-cluster-guard.sh" "$fh/etc/apps/bucket_roller/bin/"
+    cp "$lib" "$fh/etc/apps/bucket_roller/bin/"
+    cp "$APP_DIR/bin/bucket-roller-worker" "$fh/etc/apps/bucket_roller/bin/"
+    chmod 755 "$fh/etc/apps/bucket_roller/bin/"*
+    cat > "$fh/etc/apps/bucket_roller/bin/bucket-roller" <<'CLI_EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >> "${CLI_MARK:?cli marker not set}"
+exit 0
+CLI_EOF
+    chmod +x "$fh/etc/apps/bucket_roller/bin/bucket-roller"
+    st="$TMPDIR_TEST/home62-state"; rm -rf "$st"; mkdir -p "$st/queue"
+    : > "$mark"
+    BUCKET_ROLLER_CLUSTER_PROBE_FILE="$TMPDIR_TEST/cluster-stub.json" \
+        "$fh/etc/apps/bucket_roller/bin/bucket-roller-enqueue" --index os --dry-run \
+        --state-dir "$st" --log-file "$TMPDIR_TEST/home62-job.log" >/dev/null || return 1
+    # env -u: the harness's global BUCKET_ROLLER_SPLUNK_HOME would outrank the
+    # fake home's app-relative candidate - this test proves app-relative wins
+    env -u BUCKET_ROLLER_SPLUNK_HOME -u SPLUNK_HOME CLI_MARK="$mark" \
+        "$fh/etc/apps/bucket_roller/bin/bucket-roller-worker" --once --quiet-secs 0 \
+        --state-dir "$st" --lock-file "$TMPDIR_TEST/home62.lock" >/dev/null 2>&1 || return 1
+    grep -q -- "--splunk-home" "$mark" || { printf '  worker did not pass the resolved home to the CLI:\n%s\n' "$(cat "$mark")" >&2; return 1; }
+    grep -q "$fh" "$mark" || { printf '  resolved home wrong in CLI argv:\n%s\n' "$(cat "$mark")" >&2; return 1; }
+
+    # 5. grep-guard: no bare /opt/splunk FALLBACK syntax outside the lib
+    local f
+    for f in bucket-roller bucket-roller-worker bucket-roller-enqueue bucket_roller_setup; do
+        if grep -n ':-/opt/splunk\|SPLUNK_HOME_DEFAULT\|or "/opt/splunk"' "$APP_DIR/bin/$f" >/dev/null 2>&1; then
+            printf '  bare /opt/splunk fallback left in %s\n' "$f" >&2; return 1
+        fi
+    done
+    if grep -n 'or "/opt/splunk"' "$APP_DIR/bin/br_api.py" >/dev/null 2>&1; then
+        printf '  bare /opt/splunk fallback left in br_api.py\n' >&2; return 1
+    fi
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 63: v3.0.3 force selection (operator decision: the machine has to be
+# clustered to run by default; --force / force=true is the explicit, audited
+# bypass for ANY verdict). CLI bypass + audit line; queue force e2e drain;
+# unforced refusal intact; UI sends force only when selected.
+# ----------------------------------------------------------------------------
+test_force_v303() {
+    local unknown="$TMPDIR_TEST/force-unknown.json" logf="$TMPDIR_TEST/force-cli.log" out rc
+    printf '{}' > "$unknown"
+
+    # 1. CLI: unforced REAL on unknown => refused; --force => past the guard
+    rc=0
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$unknown" \
+        "$CLI" --yes --index main --splunk-home "$FIXTURE" \
+        --log-file "$logf" 2>&1)" || rc=$?
+    [[ $rc -ne 0 && "$out" == *"refus"* ]] \
+        || { printf '  unforced REAL on unknown was NOT refused (rc=%d)\n' "$rc" >&2; return 1; }
+    : > "$logf"
+    rc=0
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$unknown" \
+        "$CLI" --yes --force --index main --splunk-home "$FIXTURE" \
+        --log-file "$logf" 2>&1)" || rc=$?
+    [[ "$out" != *"REAL run refused"* ]] \
+        || { printf '  --force did NOT bypass the guard refusal\n' >&2; return 1; }
+    # log() writes the message text (the action tag rides HEC ingest, not the
+    # file) - assert the loud ESCAPE line instead
+    grep -q "ESCAPE --force" "$logf" \
+        || { printf '  no cluster_force audit line:\n%s\n' "$(cat "$logf")" >&2; return 1; }
+    grep -qi -- "--force" "$logf" || true   # audit names the escape
+
+    # 2. queue path: --force on an UNKNOWN verdict => job queued with
+    #    force:true; the worker drains it end-to-end, logs loudly and passes
+    #    --force to the CLI. Unforced REAL on unknown => refused (regression).
+    local fh="$TMPDIR_TEST/force-fh" st="$TMPDIR_TEST/force-state" mark="$TMPDIR_TEST/force-cli.mark" job_id jf
+    rm -rf "$fh" "$st"; mkdir -p "$fh/etc/apps/bucket_roller/bin" "$st/queue"
+    cp "$APP_DIR/bin/bucket-roller-enqueue" "$fh/etc/apps/bucket_roller/bin/"
+    cp "$APP_DIR/bin/br-cluster-guard.sh" "$fh/etc/apps/bucket_roller/bin/"
+    cp "$APP_DIR/bin/br-splunk-home.sh" "$fh/etc/apps/bucket_roller/bin/"
+    cp "$APP_DIR/bin/bucket-roller-worker" "$fh/etc/apps/bucket_roller/bin/"
+    chmod 755 "$fh/etc/apps/bucket_roller/bin/"*
+    cat > "$fh/etc/apps/bucket_roller/bin/bucket-roller" <<'CLI_EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >> "${CLI_MARK:?cli marker not set}"
+exit 0
+CLI_EOF
+    chmod +x "$fh/etc/apps/bucket_roller/bin/bucket-roller"
+    : > "$mark"
+    rc=0
+    job_id="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$unknown" \
+        "$fh/etc/apps/bucket_roller/bin/bucket-roller-enqueue" --index main --force \
+        --state-dir "$st" --log-file "$TMPDIR_TEST/force-job.log" 2>/dev/null)" || rc=$?
+    [[ $rc -eq 0 && -n "$job_id" ]] \
+        || { printf '  forced REAL enqueue on unknown refused (rc=%d)\n' "$rc" >&2; return 1; }
+    jf="$st/queue/${job_id}.json"
+    if [[ ! -f "$jf" ]] || ! grep -q '"force":true' "$jf"; then
+        printf '  job spec lacks force:true\n' >&2; return 1
+    fi
+    # unforced REAL on unknown => refused (regression)
+    rc=0
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$unknown" \
+        "$fh/etc/apps/bucket_roller/bin/bucket-roller-enqueue" --index main \
+        --state-dir "$st" 2>&1 >/dev/null)" || rc=$?
+    [[ $rc -ne 0 && "$out" == *"cluster guard"* ]] \
+        || { printf '  unforced REAL enqueue not refused\n' >&2; return 1; }
+    # worker drains the forced job; loud WARN + --force in the CLI argv
+    CLI_MARK="$mark" \
+        "$fh/etc/apps/bucket_roller/bin/bucket-roller-worker" --once --quiet-secs 0 \
+        --state-dir "$st" --lock-file "$TMPDIR_TEST/force.lock" >/dev/null 2>&1 || return 1
+    grep -q -- "--force" "$mark" \
+        || { printf '  forced job did not reach the CLI with --force:\n%s\n' "$(cat "$mark")" >&2; return 1; }
+    grep -q "FORCED REAL run" "$fh/etc/apps/bucket_roller/log/worker.log" \
+        || { printf '  no loud FORCED WARN in worker.log\n' >&2; return 1; }
+
+    # 3. UI: force rides the payload ONLY when selected (confirm click arms)
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary\n' >&2; return 1; }
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/migration.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+function el(extra) {
+  return Object.assign({ innerHTML: "", textContent: "", disabled: false, checked: false,
+    className: "", dataset: {}, classList: { add() {}, remove() {} },
+    appendChild() {},
+    addEventListener(ev, fn) { this._h = fn; }, querySelector() { return el(); },
+    querySelectorAll() { return []; } }, extra || {});
+}
+const document = { createElement() { return el(); } };
+const handlers = {};
+function btn(id) { const e = el(); e.addEventListener = (ev, fn) => { handlers[id] = fn; }; return e; }
+const qbtn = btn("q"), drybtn = btn("d"), testbtn = btn("t");
+const forcechk = el(); forcechk.checked = false;
+const rows = el(); const cb = el(); cb.dataset.i = "0"; cb.checked = true;
+rows.querySelectorAll = () => [cb];
+const meta = el();
+const root = {
+  querySelector(s) {
+    if (s === "#qbtn") return qbtn; if (s === "#drybtn") return drybtn;
+    if (s === "#testbtn") return testbtn; if (s === "#forcechk") return forcechk;
+    if (s === ".act .meta") return meta; if (s === "#idxrows") return rows;
+    return el();
+  },
+  querySelectorAll() { return []; },
+};
+const posts = [];
+const win = {
+  BRData: { api() { return Promise.resolve({ indexes: [], buckets: [], runs: [], audit: [] }); },
+            gb(n) { return String(n); },
+            post(a, p) { posts.push(p); return Promise.resolve({ ok: true, job_id: "j" }); } },
+  BR: { esc: (s) => String(s) }, BRScreens: {},
+};
+vm.runInNewContext(src, { window: win, document, console, setTimeout });
+const s = { indexes: [["os", 5, 5, "ok", "tag"]], runs: [], audit: [], cleanCount: 0 };
+win.BRScreens.migration.init(root, s);
+if (!handlers.q) { console.error("ui FAIL: qbtn handler missing"); process.exit(1); }
+// unselected: single click queues WITHOUT a force key
+handlers.q();
+setTimeout(() => {
+  if (posts.length !== 1) { console.error("ui FAIL: posts=" + posts.length); process.exit(1); }
+  if ("force" in posts[0]) { console.error("ui FAIL: force sent unselected"); process.exit(1); }
+  // selected + armed: first click arms (NO post), second click sends force:true
+  forcechk.checked = true; posts.length = 0;
+  handlers.q();
+  setTimeout(() => {
+    if (posts.length !== 0) { console.error("ui FAIL: armed click queued immediately"); process.exit(1); }
+    handlers.q();
+    setTimeout(() => {
+      if (posts.length !== 1 || posts[0].force !== true) {
+        console.error("ui FAIL: confirmed force payload wrong: " + JSON.stringify(posts)); process.exit(1);
+      }
+      console.log("ok");
+    }, 20);
+  }, 20);
+}, 20);
+JSEOF
+    return 0
+}
+
+run_test "62. v3.0.3 shared home resolution: app-relative/env precedence, br_api guard env, worker non-standard home, grep-guard" test_splunk_home_shared_v303
+run_test "63. v3.0.3 force: CLI bypass + audit, queue force e2e, unforced refusal intact, UI payload conditional" test_force_v303
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

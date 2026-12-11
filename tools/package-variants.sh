@@ -44,6 +44,7 @@ mkdir -p "$C"
 cp -a "$SRC/." "$C/"
 rm -rf "$C/appserver/static/webapp"
 rmdir "$C/appserver/static" "$C/appserver" 2>/dev/null || true
+strip_pycache "$C"
 # strip the open-webapp nav anchors from the six views (classic has no SPA)
 sed -i '/br-nav-home.*webapp\/index\.html/d' "$C"/default/data/ui/views/*.xml
 # edition metadata (description line only; version untouched)
@@ -65,6 +66,7 @@ cp -a "$SRC/." "$W/"
 rm -rf "$W/appserver/static/webapp"
 mkdir -p "$W/appserver/static"
 cp -a "$WEBAPP_SRC/." "$W/appserver/static/webapp/"
+strip_pycache "$W"
 # ONE minimal launcher view replaces the six dashboards: wordmark + a single
 # out-link to the SPA. Simple-XML-safe: no fieldset, no input, no nav tags.
 rm -f "$W"/default/data/ui/views/*.xml
