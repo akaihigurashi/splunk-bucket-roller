@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.0.7
+
+Index read uses per-field spath `event{}.key` (9.2.x-proven); post-wipe
+index-read lab-proven 6/6.
+
 ## v3.0.6
 
 **Index-persistent run/audit records: survive cluster-bundle overwrite; app
