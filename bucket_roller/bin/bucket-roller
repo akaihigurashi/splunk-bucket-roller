@@ -121,6 +121,8 @@ ONESHOT_INDEX=""         # index for oneshot-ingested audit events (default: HEC
 SNAPSHOT_INDEX="bucket_roller_snapshot"   # env BUCKET_ROLLER_SNAPSHOT_INDEX overrides
 DELIVERED_COUNT=0        # v3.0.6: run-record delivery accounting (run_end tokens)
 SPOOLED_COUNT=0          # v3.0.6: records spooled this run (undelivered yet)
+REST_WARNED=0            # v3.0.6: WARN once per run when the REST ingest channel fails
+DRAINED_COUNT=0          # v3.0.6: spooled events RE-DELIVERED via drain this run (run_end token)
 
 # Privilege model (v2.1): standard case runs as the `splunk` user with NO sudo
 # - splunk owns its instance and can stop/start it and rename its own buckets.
@@ -240,7 +242,7 @@ on_exit() {
     # Nothing logged yet (e.g. --help/--version before init): stay quiet.
     if [[ -n "$RUN_ID" && "${RUN_END_LOGGED:-0}" -eq 0 ]]; then
         RUN_END_LOGGED=1
-        log INFO run_end "run finished with exit status ${status}; run_id=${RUN_ID}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT}"
+        log INFO run_end "run finished with exit status ${status}; run_id=${RUN_ID}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}"
     fi
     if [[ -n "$RUN_ID" && "$DRY_RUN" -eq 1 && "${RUN_END_LOGGED:-0}" -eq 0 ]]; then
         # v2.6.0 tile fix: dry-run run_end MUST carry a legacy count too, or the
@@ -310,7 +312,7 @@ ingest_log_event() {
     #    recurse, and a drained run's own log line would regenerate the spool
     #    forever (each drain re-spooling its own success line).
     case "$action" in
-        hec_error|oneshot_error)
+        hec_error|oneshot_error|rest_error)
             if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
                 hec_spool_append "$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg")" || true
             else
@@ -319,8 +321,15 @@ ingest_log_event() {
             return 0 ;;
         hec_spool|oneshot_spool|hec_discovery) return 0 ;;
     esac
+    # Channel chain (v3.0.6): HEC when configured (token-authenticated) ->
+    # authenticated receivers/simple with the operator session key (zero-config
+    # on auth-enforcing instances; corrects the "no session-key ingest" claim)
+    # -> oneshot under the effective service identity (which spools durably on
+    # its own failure - the chain never drops an event silently).
     if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
         hec_send_event "$level" "$action" "$idx" "$bkt" "$g" "$msg"
+    elif rest_send_event "$level" "$action" "$idx" "$bkt" "$g" "$msg"; then
+        :
     else
         oneshot_send_event "$level" "$action" "$idx" "$bkt" "$g" "$msg"
     fi
@@ -455,6 +464,94 @@ hec_curl_post() {
         "$url" >/dev/null 2>&1
 }
 
+# ----------------------------------------------------------------------------
+# v3.0.6: AUTHENTICATED RAW INGEST via the management REST - the zero-config
+# primary channel on auth-enforcing instances (no HEC token to configure).
+#
+#   POST ${MGMT_BASE}/services/receivers/simple?index=<idx>&sourcetype=<st>
+#        &source=bucket-roller            (standard raw-ingest endpoint)
+#   Authorization: Splunk <operator session key>
+#
+# The session key is the standard /services/ credential (same header form the
+# roll-hot-buckets chain already uses against 8089 - see splunk_roll_hot_buckets
+# attempt 2); it authenticates RAW event ingest, correcting the earlier
+# "no session-key ingest endpoint" assumption. Body = the SAME NDJSON envelope
+# line the oneshot/HEC/spool channels carry (byte-identical event content per
+# run record, one event per POST - deterministic line semantics). The key rides
+# curl --config (stdin) and NEVER the argv (ps-visible); SESSION_KEY is
+# validated at resolve_options (v3.0.6: whitespace/control chars rejected,
+# any other printable charset accepted - real Splunk keys carry ^ * + / =). On 401/403 the namespaced context
+# /servicesNS/<effective user>/bucket_roller/receivers/simple is tried once
+# (context-scoped variant of the same endpoint).
+# ----------------------------------------------------------------------------
+
+# rest_ingest_curl PAYLOAD URL -> echoes the HTTP status code ("" = no answer).
+# Auth header via curl --config stdin (key never in argv). No -f: the code is
+# the contract (2xx = landed; 401/403 = auth wall -> namespaced retry).
+rest_ingest_curl() {
+    local payload="$1" url="$2" code=""
+    command -v curl >/dev/null 2>&1 || { printf ''; return; }
+    code="$(
+        {
+            printf 'header = "Authorization: Splunk %s"\n' "$(hec_cfg_escape "$SESSION_KEY")"
+        } | curl -sS -m 10 --config - \
+            -o /dev/null -w '%{http_code}' \
+            -d "$payload" \
+            "$url" 2>/dev/null
+    )" || code=""
+    printf '%s' "$code"
+}
+
+# rest_send_event LEVEL ACTION INDEX BUCKET GUID MESSAGE [TARGET_IDX SOURCETYPE]
+# -> rc 0 when the event LANDED in the index via authenticated receivers/simple
+# (counted in DELIVERED_COUNT - run_end tokens reflect real index landing),
+# rc 1 when the channel is unavailable/failed (caller falls through to the
+# oneshot service-identity fallback, which spools durably on its own failure).
+rest_send_event() {
+    local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
+    local tidx="${7:-}" st="${8:-}" payload base url code ns_url attempt delay max_attempts
+    [[ -n "${SESSION_KEY:-}" ]] || return 1
+    command -v curl >/dev/null 2>&1 || return 1
+    # Stopped window: the management port is down with Splunk - delivery cannot
+    # succeed; the caller's fallback spools durably (mirrors the HEC/oneshot
+    # stopped-window semantics).
+    [[ "${SPLUNK_STOPPED:-0}" -eq 1 && "${SPLUNK_STARTED:-0}" -eq 0 ]] && return 1
+    [[ -n "$st" ]] || st="bucket_roller:cli"
+    tidx="${tidx:-$HEC_INDEX}"
+    payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st")"
+    base="${BUCKET_ROLLER_MGMT_REST_BASE:-https://127.0.0.1:8089}"
+    url="${base}/services/receivers/simple?index=${tidx}&sourcetype=${st}&source=bucket-roller"
+    max_attempts=2
+    [[ "${IN_TRAP:-0}" -eq 1 ]] && max_attempts=1
+    delay=1
+    for (( attempt=1; attempt<=max_attempts; attempt++ )); do
+        code="$(rest_ingest_curl "$payload" "$url")"
+        if [[ "$code" =~ ^2 ]]; then
+            DELIVERED_COUNT=$((DELIVERED_COUNT + 1))
+            return 0
+        fi
+        # Auth wall on the plain context: try the namespaced variant once
+        # (best-effort context = the effective splunk service user).
+        if [[ "$code" =~ ^(401|403)$ && -n "${SPLUNK_USER:-}" ]]; then
+            ns_url="${base}/servicesNS/${SPLUNK_USER}/bucket_roller/receivers/simple?index=${tidx}&sourcetype=${st}&source=bucket-roller"
+            code="$(rest_ingest_curl "$payload" "$ns_url")"
+            if [[ "$code" =~ ^2 ]]; then
+                DELIVERED_COUNT=$((DELIVERED_COUNT + 1))
+                return 0
+            fi
+        fi
+        if [[ "$attempt" -lt "$max_attempts" ]]; then sleep "$delay"; delay=$((delay * 2)); fi
+    done
+    # Failed: WARN ONCE per run (routed to the durable spool by ingest_log_event's
+    # guarded-action list - the warning itself reaches the index on a later drain);
+    # every event still falls through to the fallback chain, so nothing is dropped.
+    if [[ "$REST_WARNED" -eq 0 ]]; then
+        REST_WARNED=1
+        log WARN rest_error "authenticated REST ingest (receivers/simple, session key) failed (last HTTP ${code:-<no answer>}); falling back to oneshot service-identity delivery + durable spool for this run"
+    fi
+    return 1
+}
+
 # hec_spool_append PAYLOAD - append one event JSON line to the spool file.
 # Dir 0700 / file 0600, NDJSON (one JSON object per line), append-only. The
 # payload NEVER contains the HEC token (build_hec_json carries no credentials).
@@ -529,6 +626,7 @@ hec_spool_drain() {
     if [[ "$ok" -eq "$total" ]]; then
         : > "$file" 2>/dev/null || true   # truncate; the 0600 file stays for reuse
         if [[ "$total" -gt 0 ]]; then
+            DRAINED_COUNT=$((DRAINED_COUNT + total))
             log INFO hec_spool "drained spool: re-POSTed ${total} event(s) after Splunk start"
         fi
     else
@@ -2152,6 +2250,7 @@ oneshot_spool_drain() {
     if oneshot_ingest "$file" "$idx" "$st"; then
         : > "$file" 2>/dev/null || true   # truncate; the file stays for reuse
         if [[ "$total" -gt 0 ]]; then
+            DRAINED_COUNT=$((DRAINED_COUNT + total))
             log INFO oneshot_spool "drained spool: re-delivered ${total} event(s) via oneshot (index=${idx})"
         fi
     else
@@ -2165,12 +2264,15 @@ oneshot_spool_drain() {
 # ----------------------------------------------------------------------------
 # The app dir is a CACHE: `splunk apply cluster-bundle` overwrites it, so every
 # run record (full audit stream) and the per-bucket state inventory are INDEX
-# events, delivered through: HEC when configured (token-authenticated - the
-# enterprise-proven channel) -> oneshot under the effective service identity
-# -> durable var/-anchored spool, re-delivered until landed. The operator
-# session key authenticates the management-REST layers (roll, dbinspect count,
-# inventory enrichment); raw-event ingest has NO session-key REST endpoint
-# (v3.0.4 live finding - HEC token + oneshot identity are the ingest channels).
+# events, delivered through the channel chain: HEC when configured
+# (token-authenticated - the enterprise-proven channel) -> authenticated
+# receivers/simple raw ingest with the operator session key (the zero-config
+# primary on auth-enforcing instances - Authorization: Splunk <key> is the
+# standard /services/ credential; corrects the earlier "no session-key ingest
+# endpoint" assumption) -> oneshot under the effective service identity ->
+# durable var/-anchored spool, re-delivered until landed. The operator session
+# key additionally authenticates the management-REST layers (roll, dbinspect
+# count, inventory enrichment).
 # The SCHEDULED writer (savedsearches.conf bucket_roller_replication_snapshot,
 # `collect index=bucket_roller_snapshot` - internal search, always authenticated)
 # keeps landing per-index aggregates; the CLI adds run-linked per-bucket rows +
@@ -2228,8 +2330,12 @@ session_key_file() {
 # (caller sets HEC_EVENT_EXTRA for structured keys).
 snapshot_dispatch() {
     local level="$1" action="$2" idx="$3" msg="$4"
+    # Same channel chain as the audit stream (v3.0.6): HEC -> authenticated
+    # receivers/simple (session key) -> oneshot service identity + durable spool.
     if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
         hec_send_event "$level" "$action" "$idx" "" "" "$msg" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
+    elif rest_send_event "$level" "$action" "$idx" "" "" "$msg" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"; then
+        :
     else
         oneshot_send_event "$level" "$action" "$idx" "" "" "$msg" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
     fi
@@ -2904,9 +3010,9 @@ print(f(r.get("events_before")), f(r.get("events_after")), f(r.get("delta")), r.
         # the old line read "migration complete ... outcome=success" which the
         # corporate auditor read as a completed REAL migration. Tokens kept:
         # total_legacy_buckets= (overview rex) and outcome= (run_history rex).
-        log INFO run_end "DRY RUN preview complete; NOTHING changed (0 renamed); indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=dry_run_preview; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT}; re-run WITHOUT --dry-run to perform the REAL migration"
+        log INFO run_end "DRY RUN preview complete; NOTHING changed (0 renamed); indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=dry_run_preview; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}; re-run WITHOUT --dry-run to perform the REAL migration"
     else
-        log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT}${ec_run_end_tail}"
+        log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${ec_run_end_tail}"
     fi
     HEC_EVENT_EXTRA=""
     RUN_END_LOGGED=1

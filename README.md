@@ -317,13 +317,18 @@ above; the polling technique itself is an inference from that naming, labeled
 as such in the code). If hot buckets are still present after the timeout, it
 proceeds with a warning rather than blocking.
 
-## Event ingestion (default: on-instance oneshot; optional: HEC)
+## Event ingestion (default: on-instance authenticated REST / oneshot; optional: HEC)
 
-**Default (v2.6.0, zero configuration):** every event is delivered on-instance
-via `splunk add oneshot <file> -index bucket_roller -sourcetype
-bucket_roller:cli`, run under the auto-detected effective splunk service
-identity (v3.0.4). Undeliverable events (Splunk stopped, CLI missing, refused)
-are spooled to the **durable** root `$SPLUNK_HOME/var/lib/bucket_roller/spool/
+**Default (v3.0.6, zero configuration):** every event is delivered
+on-instance. With an operator session key threaded (`--auth` /
+`BUCKET_ROLLER_AUTH`; the app queue path rides it automatically) the primary
+channel is authenticated raw ingest — `POST /services/receivers/simple` with
+`Authorization: Splunk <key>` — which works on auth-enforcing instances with
+no token to configure. Without a key (or when REST fails) delivery falls
+through to `splunk add oneshot <file> -index bucket_roller -sourcetype
+bucket_roller:cli` under the auto-detected effective splunk service identity
+(v3.0.4). Undeliverable events (Splunk stopped, CLI missing, refused) are
+spooled to the **durable** root `$SPLUNK_HOME/var/lib/bucket_roller/spool/
 oneshot.ndjson` (v3.0.6 — see below) and re-delivered on a later successful
 run.
 
@@ -372,14 +377,18 @@ a record is delivered or durably spooled — never silently dropped.
    per-index aggregates in the same index — it is an internal search, always
    authenticated.
 
-Delivery channels, in order of reliability for your instance: **HEC** when
-`hec_url`+`hec_token` are configured (token-authenticated — the
-enterprise-proven channel; scope the token to BOTH indexes), else **oneshot**
-under the effective service identity. The operator session key (threaded
-app→job→worker→CLI env) authenticates the management-REST layers (roll,
-dbinspect counts, inventory enrichment); raw-event ingest has no session-key
-REST endpoint (v3.0.4 live finding) — unauthenticated local is used only when
-it actually works.
+Delivery channels, in order: **HEC** when `hec_url`+`hec_token` are configured
+(token-authenticated — the enterprise-proven channel; scope the token to BOTH
+indexes); else **authenticated raw ingest via `POST /services/receivers/simple`
+with `Authorization: Splunk <operator session key>`** — the zero-config primary
+on auth-enforcing instances (no token to configure; a 401/403 retries once in
+the namespaced `/servicesNS/<user>/bucket_roller/` context; the key rides curl
+`--config` stdin, never the process argv); else **oneshot** under the effective
+service identity. Whatever the channel, the same NDJSON event line is carried,
+and failure of one falls through to the next — with the durable spool as the
+last stop. The operator session key (threaded app→job→worker→CLI env) also
+authenticates the management-REST layers (roll, dbinspect counts, inventory
+enrichment).
 
 ### Audit trail (v2.2.0)
 

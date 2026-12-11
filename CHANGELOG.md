@@ -22,14 +22,15 @@ must reach an INDEX (replicated; survives bundle pushes + peer rebuilds).
   session-key REST; honest filesystem-only degradation when REST is down) +
   rename before/after pairs + cold-promotion pairs, run-linked via run_id.
 * **Delivery reliable + authenticated + PRIMARY**: HEC when configured
-  (token-authenticated - the enterprise-proven channel), else oneshot under
-  the auto-detected effective service identity (v3.0.4). The operator session
-  key (threaded app->job->worker->CLI env) authenticates the management-REST
-  layers: roll, dbinspect event counts and the new inventory enrichment
-  (`--session-key-file` handoff; argv is ps-visible). Honest limitation (v3.0.4
-  live finding): raw-event ingest has NO session-key REST endpoint - HEC token
-  + oneshot identity are the ingest channels; unauthenticated local is used
-  only when it actually works.
+  (token-authenticated - the enterprise-proven channel); else
+  **authenticated raw ingest via `POST /services/receivers/simple` with
+  `Authorization: Splunk <operator session key>`** - the zero-config primary
+  on auth-enforcing instances (namespaced `/servicesNS/<user>/bucket_roller/`
+  context retried on 401/403; the key rides curl `--config` stdin, never argv);
+  else oneshot under the auto-detected effective service identity (v3.0.4).
+  The operator session key (threaded app->job->worker->CLI env) authenticates
+  the management-REST layers too: roll, dbinspect event counts and the new
+  inventory enrichment (`--session-key-file` handoff; argv is ps-visible).
 * **Spool durability**: spool defaults moved OUT of the app dir into
   `$SPLUNK_HOME/var/lib/bucket_roller/spool` (var/ is never bundled, so it
   survives `apply cluster-bundle`); pre-v3.0.6 app-dir spools are migrated on
@@ -41,9 +42,10 @@ must reach an INDEX (replicated; survives bundle pushes + peer rebuilds).
   */10, `collect index=bucket_roller_snapshot`) is an internal search - always
   authenticated, lands cluster-wide; the CLI events add run-linked per-bucket
   rows + rename pairs to the same index family.
-* Additive run_end tokens only; br_api payload keys UNCHANGED (the UI
+* Additive run_end tokens only (`index_delivered=N index_spooled=M` +
+  `index_drained=N` - spooled records RE-delivered via drain this run, so the
+  triple reflects real index landing); br_api payload keys UNCHANGED (the UI
   source-of-truth swap to index reads is drop-in on the br_api/webapp side).
-
 * **Session-key charset fix (v3.0.5 regression, operator-reported)**: the
   alphanumeric-only guard REFUSED legitimate operator keys - real Splunk
   session keys carry `^ * + / =` and other base64-ish characters - so REAL
@@ -57,6 +59,7 @@ must reach an INDEX (replicated; survives bundle pushes + peer rebuilds).
   against an auth-enforcing stub); `$(...)`/backtick injection payloads are
   never executed (delivered literally); worker blanking of hand-edited unsafe
   keys intact.
+
 ## v3.0.5
 
 **Hygiene/leak fix: purge runtime run/spool artifacts from the repo AND the
