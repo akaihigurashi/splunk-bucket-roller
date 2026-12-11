@@ -116,13 +116,32 @@ _SNAP_IDX_CACHE = [0.0, None]    # (ts, (records|None, error|None))
 # would be None. Flatten explicitly: extract event{} into ev, then spath ev into
 # flat keys. A bare `| spath input=_raw` ALSO runs so a FLAT _raw (HEC-collector
 # style, no envelope) still yields its fields - both delivery shapes read.
-_SPL_FLATTEN = "| spath input=_raw | spath input=_raw path=event{} output=ev | spath input=ev "
+# v3.0.6 read-seam (lab-proven 9.2.1): bare / two-stage spath leaves event{} keys
+# NULL; the WORKING idiom is PER-FIELD `spath input=_raw output=<k> path=event{}.<k>`.
+# Extract each event{} key into ev_<k>, then coalesce with the bare-spath <k> so a
+# FLAT _raw (HEC-collector style, no envelope) still reads. _time is metadata;
+# time is the envelope top-level field (bare spath) - both outside the per-field list.
+_AUDIT_FIELDS = ("run_id", "level", "action", "message")
+_SNAP_FIELDS = ("run_id", "action", "index", "bucket_index", "bucket", "guid",
+                "state", "migrated", "event_count", "size_on_disk_mb",
+                "earliest", "latest", "old_name", "new_name", "message")
+
+
+def _spath_flatten(fields):
+    parts = ["| spath input=_raw "]
+    for k in fields:
+        parts.append("| spath input=_raw output=ev_%s path=event{}.%s " % (k, k))
+    for k in fields:
+        parts.append("| eval %s=coalesce(ev_%s, %s) " % (k, k, k))
+    return "".join(parts)
+
+
 AUDIT_SPL = (
-    "search index=%s sourcetype=%s earliest=-30d " + _SPL_FLATTEN +
+    "search index=%s sourcetype=%s earliest=-30d " + _spath_flatten(_AUDIT_FIELDS) +
     "| sort 0 -_time | head %d | table _time, time, run_id, level, action, message"
 ) % (AUDIT_INDEX, AUDIT_SOURCETYPE, LOG_MAX_LINES)
 SNAPSHOT_SPL = (
-    "search index=%s sourcetype=%s earliest=-30d " + _SPL_FLATTEN +
+    "search index=%s sourcetype=%s earliest=-30d " + _spath_flatten(_SNAP_FIELDS) +
     "| where action=\"snapshot_bucket\" | sort 0 -_time | head %d "
     "| table _time, time, run_id, index, bucket_index, bucket, guid, state, "
     "migrated, event_count, size_on_disk_mb, earliest, latest, old_name, new_name, message"
