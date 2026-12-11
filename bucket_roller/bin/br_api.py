@@ -90,7 +90,7 @@ LOG_MAX_LINES = 20000
 # auth proven for the v3.0.4 count action):
 #   bucket_roller           full audit/event stream (sourcetype bucket_roller:cli)
 #                           -> runs / audit tail / audit_stats / event_audit
-#   bucket_roller_snapshot  per-bucket state inventory (bucket_roller:bucket)
+#   bucket_roller_snapshot  per-bucket state inventory (bucket_roller:snapshot)
 #                           -> bucket_state detail (names/guid/state/size/
 #                              eventCount/earliest/latest/migrated/run_id)
 # The app-local log/state is a LABELED FALLBACK CACHE only, used when an index
@@ -99,7 +99,10 @@ LOG_MAX_LINES = 20000
 AUDIT_INDEX = "bucket_roller"
 SNAPSHOT_INDEX = "bucket_roller_snapshot"
 AUDIT_SOURCETYPE = "bucket_roller:cli"
-SNAPSHOT_SOURCETYPE = "bucket_roller:bucket"
+# v3.0.6 merge-seam: the CLI writer (bin/bucket-roller snapshot_emit) is
+# authoritative - sourcetype bucket_roller:snapshot, action snapshot_bucket
+# (matches the savedsearches family). NOT bucket_roller:bucket.
+SNAPSHOT_SOURCETYPE = "bucket_roller:snapshot"
 INDEX_READ_TTL = 30          # same cadence as the guard/scan caches (3 s polls)
 INDEX_READ_ENABLED = True    # tests disable to force the labeled local fallback
 INDEX_MGMT_URI = None        # test override; None => resolve from splunk home
@@ -111,9 +114,9 @@ AUDIT_SPL = (
     "| head %d | table _time, time, level, message, run_id, action"
     % (AUDIT_INDEX, AUDIT_SOURCETYPE, LOG_MAX_LINES))
 SNAPSHOT_SPL = (
-    "search index=%s sourcetype=%s earliest=-30d | spath | sort 0 -_time "
-    "| head %d | table _time, time, run_id, index, bucket, guid, state, "
-    "size_bytes, event_count, earliest, latest, migrated, subdir"
+    "search index=%s sourcetype=%s action=snapshot_bucket earliest=-30d | spath | sort 0 -_time "
+    "| head %d | table _time, time, run_id, index, bucket_index, bucket, guid, state, "
+    "migrated, event_count, size_on_disk_mb, earliest, latest, old_name, new_name, message"
     % (SNAPSHOT_INDEX, SNAPSHOT_SOURCETYPE, LOG_MAX_LINES))
 
 
@@ -465,20 +468,71 @@ def _coerce_bool(v):
     return False
 
 
+def _coerce_float(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        s = v.strip()
+        if s in ("", "null", "None"):
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _guid_from_name(name):
+    """GUID suffix is derivable from the bucket dir name (A emits no guid field
+    for snapshot_bucket). Returns '' when the name carries no GUID (legacy)."""
+    m = lp.GUID_DIR_RE.search(name or "")
+    return name[m.start() + 1:] if m else ""
+
+
+def _name_from_message(msg):
+    """A's snapshot_bucket message is 'bucket state: <name> index=...'. The
+    event 'bucket' key can be shadowed by the empty standard bucket field, so
+    the message is the robust name source (never fabricated)."""
+    m = re.search(r"bucket state: (\S+)", msg or "")
+    return m.group(1) if m else ""
+
+
 def _norm_bucket_record(r):
-    """One snapshot row -> a normalized per-bucket state record (coerced)."""
+    """One snapshot row -> normalized per-bucket record, mapped to A's ACTUAL
+    emitted fields (bin/bucket-roller snapshot_emit, sourcetype
+    bucket_roller:snapshot, action snapshot_bucket):
+      bucket(name), bucket_index/index(data index), state, migrated(0/1),
+      event_count, size_on_disk_mb (MB - NOT invented bytes), earliest/latest
+      (present only when dbinspect-enriched), run_id.
+    guid/subdir are NOT emitted by A: guid is derived from the name's GUID
+    suffix when present (else None); subdir stays None (not derivable from the
+    name - never fabricated). old_name/new_name exist only on snapshot_rename
+    pairs (None for inventory rows). Missing numbers stay None (unavailable != 0).
+    """
+    name = r.get("bucket") if isinstance(r.get("bucket"), str) and r.get("bucket") else ""
+    if not name:
+        name = _name_from_message(r.get("message"))
+    idx = r.get("bucket_index") if isinstance(r.get("bucket_index"), str) and r.get("bucket_index") else r.get("index")
+    idx = idx if isinstance(idx, str) else ""
+    guid = r.get("guid") if isinstance(r.get("guid"), str) and r.get("guid") else ""
+    if not guid:
+        guid = _guid_from_name(name)
     return {
-        "index": r.get("index") if isinstance(r.get("index"), str) else "",
-        "bucket": r.get("bucket") if isinstance(r.get("bucket"), str) else "",
-        "guid": r.get("guid") if isinstance(r.get("guid"), str) else "",
+        "index": idx,
+        "bucket": name,
+        "guid": guid or None,
         "state": r.get("state") if isinstance(r.get("state"), str) else "",
-        "subdir": r.get("subdir") if isinstance(r.get("subdir"), str) else "",
-        "size_bytes": _coerce_int(r.get("size_bytes")),
+        "subdir": None,                       # A emits no subdir; not derivable
+        "size_on_disk_mb": _coerce_float(r.get("size_on_disk_mb")),
         "event_count": _coerce_int(r.get("event_count")),
         "earliest": _coerce_int(r.get("earliest")),
         "latest": _coerce_int(r.get("latest")),
         "migrated": _coerce_bool(r.get("migrated")),
         "run_id": r.get("run_id") if isinstance(r.get("run_id"), str) else "",
+        "old_name": r.get("old_name") if isinstance(r.get("old_name"), str) else None,
+        "new_name": r.get("new_name") if isinstance(r.get("new_name"), str) else None,
     }
 
 
@@ -555,12 +609,14 @@ def _fs_bucket_detail(home):
                 gm = lp.GUID_DIR_RE.search(name)
                 if gm:
                     guid = name[gm.start() + 1:]
-                out.append({"index": idx, "bucket": name, "guid": guid,
+                out.append({"index": idx, "bucket": name, "guid": guid or None,
                             "state": state, "subdir": sub,
-                            "size_bytes": lp._dir_bytes(p), "event_count": None,
+                            "size_on_disk_mb": round(lp._dir_bytes(p) / 1e6, 6),
+                            "event_count": None,
                             "earliest": rng[0] if rng else None,
                             "latest": rng[1] if rng else None,
-                            "migrated": migrated, "run_id": ""})
+                            "migrated": migrated, "run_id": "",
+                            "old_name": None, "new_name": None})
     return out
 
 
@@ -592,6 +648,9 @@ def publish_snapshot(session_key, run_id=None, user=None):
                 row = by_path.get(rec["bucket"])
                 if row:
                     rec["event_count"] = _coerce_int(row.get("eventCount"))
+                    rec["size_on_disk_mb"] = _coerce_float(row.get("sizeOnDiskMB"))
+                    rec["earliest"] = _coerce_int(row.get("startEpoch"))
+                    rec["latest"] = _coerce_int(row.get("endEpoch"))
                     if isinstance(row.get("state"), str):
                         rec["state"] = row["state"]
     except Exception:
@@ -602,13 +661,27 @@ def publish_snapshot(session_key, run_id=None, user=None):
     host = os.environ.get("HOSTNAME", "localhost")
     lines = []
     for rec in records:
-        evt = dict(rec)
-        evt["run_id"] = run_id or ""
-        evt["requested_via"] = "app"
-        evt["published_by"] = user or ""
+        # Emit A's snapshot_bucket schema (bin/bucket-roller snapshot_emit) so
+        # the read side is uniform whether the CLI or this action wrote it.
+        mig = 1 if rec["migrated"] else 0
+        msg = "bucket state: %s index=%s state=%s migrated=%d" % (
+            rec["bucket"], rec["index"], rec["state"], mig)
+        inner = {"run_id": run_id or "", "level": "INFO", "action": "snapshot_bucket",
+                 "index": rec["index"], "bucket": rec["bucket"],
+                 "bucket_index": rec["index"], "guid": "", "state": rec["state"],
+                 "migrated": mig, "requested_via": "app", "published_by": user or ""}
+        if rec.get("event_count") is not None:
+            inner["event_count"] = rec["event_count"]; msg += " events=%s" % rec["event_count"]
+        if rec.get("size_on_disk_mb") is not None:
+            inner["size_on_disk_mb"] = rec["size_on_disk_mb"]; msg += " size_on_disk_mb=%s" % rec["size_on_disk_mb"]
+        if rec.get("earliest") is not None:
+            inner["earliest"] = rec["earliest"]; msg += " earliest=%s" % rec["earliest"]
+        if rec.get("latest") is not None:
+            inner["latest"] = rec["latest"]; msg += " latest=%s" % rec["latest"]
+        inner["message"] = msg
         lines.append(json.dumps({"time": now, "host": host, "index": SNAPSHOT_INDEX,
                                  "source": "bucket-roller", "sourcetype": SNAPSHOT_SOURCETYPE,
-                                 "event": evt}))
+                                 "event": inner}))
     tmp = None
     try:
         import tempfile

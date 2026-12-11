@@ -381,19 +381,38 @@ test_no_silent_drop() {
 import importlib.util, os
 spec = importlib.util.spec_from_file_location("br_api", os.environ["IDX_API"])
 ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
-# string-typed snapshot numbers coerce; junk -> None (never a fabricated 0)
-rec = ba._norm_bucket_record({"index": "main", "bucket": "db_1_2_3", "size_bytes": "123",
-                              "event_count": "456", "earliest": "100", "latest": "200", "migrated": "true"})
-assert rec["size_bytes"] == 123 and rec["event_count"] == 456 and rec["migrated"] is True, rec
-bad = ba._norm_bucket_record({"index": "main", "bucket": "b", "event_count": "lots", "size_bytes": None})
-assert bad["event_count"] is None and bad["size_bytes"] is None, bad
+GUID = os.environ["IDX_GUID"]
+# sourcetype pinned to A's authoritative writer family
+assert ba.SNAPSHOT_SOURCETYPE == "bucket_roller:snapshot", ba.SNAPSHOT_SOURCETYPE
+assert "action=snapshot_bucket" in ba.SNAPSHOT_SPL, ba.SNAPSHOT_SPL
+# A's ACTUAL snapshot_bucket fields: name=bucket, data index=bucket_index,
+# size_on_disk_mb (MB float), migrated 0/1, event_count, earliest/latest, run_id.
+rec = ba._norm_bucket_record({"bucket_index": "main", "bucket": "db_1600001200_1600000600_2_" + GUID,
+                              "state": "warm", "migrated": "1", "event_count": "456",
+                              "size_on_disk_mb": "12.5", "earliest": "1600000600",
+                              "latest": "1600001200", "run_id": "br_idx_001"})
+assert rec["index"] == "main" and rec["bucket"].endswith(GUID), rec
+assert rec["size_on_disk_mb"] == 12.5 and rec["event_count"] == 456 and rec["migrated"] is True, rec
+assert rec["guid"] == GUID and rec["subdir"] is None, rec   # guid derived from name; subdir NOT fabricated
+assert "size_bytes" not in rec, "must NOT invent size_bytes"
+assert rec["old_name"] is None and rec["new_name"] is None, rec  # rename-pair fields absent on inventory
+# legacy bucket: no GUID suffix -> guid None, migrated 0 -> False, missing numbers None
+leg = ba._norm_bucket_record({"bucket_index": "main", "bucket": "db_1600000600_1599999600_1", "migrated": "0"})
+assert leg["guid"] is None and leg["migrated"] is False and leg["event_count"] is None, leg
+# name shadowed by the empty standard bucket field -> recovered from A's message
+shadow = ba._norm_bucket_record({"bucket": "", "bucket_index": "main", "migrated": "0",
+                                 "message": "bucket state: db_1600000600_1599999600_1 index=main state=warm migrated=0"})
+assert shadow["bucket"] == "db_1600000600_1599999600_1", shadow
+# junk numbers -> None (never a fabricated 0)
+bad = ba._norm_bucket_record({"bucket_index": "main", "bucket": "b", "event_count": "lots", "size_on_disk_mb": "x"})
+assert bad["event_count"] is None and bad["size_on_disk_mb"] is None, bad
 # rows->lines coerces/skips hostile payloads, never invents a line
 lines = ba._rows_to_lines([{"message": "ok", "level": "info", "time": 1796900000},
                            {"message": 123, "level": "INFO"}, "notadict", {"level": "INFO"}])
 assert len(lines) == 1 and lines[0]["msg"] == "ok" and lines[0]["level"] == "INFO", lines
 # dedup keeps newest per (index,bucket)
-d = ba._dedup_snapshot([{"index": "main", "bucket": "b", "state": "warm", "_time": 2},
-                        {"index": "main", "bucket": "b", "state": "hot", "_time": 1}])
+d = ba._dedup_snapshot([{"bucket_index": "main", "bucket": "b", "state": "warm", "_time": 2},
+                        {"bucket_index": "main", "bucket": "b", "state": "hot", "_time": 1}])
 assert len(d) == 1 and d[0]["state"] == "warm", d
 PYEOF
     # node --check gate on the shipped screens
@@ -402,7 +421,7 @@ PYEOF
     done
     python3 -m py_compile "$API" || return 1
 }
-run_test "ip8. no silent drop: string coercion, hostile rows skipped, dedup newest, node/py gates" test_no_silent_drop
+run_test "ip8. no silent drop: A-field-map coercion, guid-from-name, no invented bytes, hostile skip, dedup, gates" test_no_silent_drop
 
 # ---------------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

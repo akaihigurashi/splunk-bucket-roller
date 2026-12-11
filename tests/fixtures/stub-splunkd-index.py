@@ -4,7 +4,7 @@
 HERMETIC: binds 127.0.0.1 only, no real Splunk, no external network. Mimics the
 ENTERPRISE auth wall (401 without a valid operator session) and the two indexes:
   bucket_roller           (sourcetype bucket_roller:cli)    full audit stream
-  bucket_roller_snapshot  (sourcetype bucket_roller:bucket) per-bucket inventory
+  bucket_roller_snapshot  (sourcetype bucket_roller:snapshot) per-bucket inventory
 
 The event store lives in THIS server process (persisted to a JSON file), i.e.
 server-side INDEX data - independent of the app's local log/state. Deleting the
@@ -118,11 +118,14 @@ def run_spl(spl):
     # search index=X sourcetype=Y ... | spath | sort 0 -_time | head N | table ...
     mi = re.search(r"index=(\S+)", spl)
     ms = re.search(r"sourcetype=(\S+)", spl)
+    ma = re.search(r"action=(\S+)", spl)
     idx = mi.group(1) if mi else None
     st = ms.group(1) if ms else None
+    ac = ma.group(1) if ma else None
     events = STORE.get(idx, []) if idx else []
     rows = [flatten(e) for e in events
-            if (st is None or e.get("sourcetype") == st)]
+            if (st is None or e.get("sourcetype") == st)
+            and (ac is None or (e.get("event") or {}).get("action") == ac)]
     desc = bool(re.search(r"sort\s+0\s+-_time", spl))
     rows.sort(key=lambda r: (r.get("_time") or 0), reverse=desc)
     mh = re.search(r"\|\s*head\s+(\d+)", spl)
