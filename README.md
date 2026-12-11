@@ -155,6 +155,9 @@ systemd unit, no cron, no apt-style OS integration.
 
 ### Indexer cluster: where the app actually runs (read before installing)
 
+Step-by-step procedures (install paths, guard bypass, service-user/auth
+unblock, verification): **[docs/runbook.md](docs/runbook.md)**.
+
 The migration renames **local** bucket directories, so the app belongs on the
 **indexer peers** - the machines whose `var/lib/splunk/<index>/db/` hold the
 legacy buckets. The cluster **manager has no local buckets to migrate**;
@@ -198,7 +201,10 @@ Privileges).
 reinstalling the app folder wipes them, and bundle / search-head-cluster
 deployment may propagate or clobber them. Treat the app folder as
 immutable-after-deploy, or back up `conf/` + `state/` before any app
-replacement.
+replacement. The **durable** record is the two indexes (v3.0.6 index
+persistence) — what survives what, retention/replication considerations, and
+SPL to query audit + bucket state + run history from the indexes alone:
+**[docs/cluster-durability.md](docs/cluster-durability.md)**.
 
 ## Usage
 
@@ -359,7 +365,9 @@ Two complementary trails, by design:
    `hostname`, `splunk_home`, `tool_version`, `requested_via` (+ `job_id` on
    app-triggered runs); every `guid_append` rename carries `old_name` +
    `new_name`; `run_end` carries the counted/renamed/skipped totals. All keys
-   are additive — the schema never renames or removes.
+   are additive — the schema never renames or removes. Full field reference
+   for both indexes (audit stream + per-bucket snapshot inventory):
+   **[docs/index-schema.md](docs/index-schema.md)**.
 
 **Spool guarantees:** HEC lives on the instance being migrated, so events
 emitted while Splunk is stopped (the rename phase) or on delivery failure are
