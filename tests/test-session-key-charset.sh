@@ -88,8 +88,15 @@ url=""; authval=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --config) shift; cfg="$(cat)"
-                  [[ "$cfg" == *"Authorization: Splunk "* ]] \
-                      && authval="${cfg#*Authorization: Splunk }" ;;
+                  if [[ "$cfg" == *"Authorization: Splunk "* ]]; then
+                      authval="${cfg#*Authorization: Splunk }"
+                      # curl --config quoted-string semantics: strip the closing
+                      # quote + undo hec_cfg_escape (\\" -> ", \\\\ -> \\) so the
+                      # captured value is BYTE-IDENTICAL to the caller's key
+                      authval="${authval%\"}"
+                      authval="${authval//\\\"/\"}"
+                      authval="${authval//\\\\/\\}"
+                  fi ;;
         -H) shift; h="${1:-}"
             [[ "$h" == "Authorization: Splunk "* ]] && authval="${h#Authorization: Splunk }" ;;
         -d|-o|-m|-w) shift ;;

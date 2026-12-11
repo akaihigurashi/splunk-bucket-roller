@@ -4212,12 +4212,19 @@ EOF
     chmod +x "$fx/bin/splunk"
 
     # auth-enforcing curl stub: 401 without creds, 200 with the auth header
+    # (v3.0.6 hardening: the keyed roll passes the header via --config STDIN,
+    # never argv — the stub must read both channels, like the charset harness)
     stubbin="$TMPDIR_TEST/aw-stub"; mkdir -p "$stubbin"
     cat > "$stubbin/curl" <<'EOF'
 #!/usr/bin/env bash
+cfg=""
+prev=""
 for a in "$@"; do
+  if [[ "$prev" == "--config" && "$a" == "-" ]]; then cfg="$(cat)"; fi
   [[ "$a" == "Authorization: Splunk "* ]] && { printf '200'; exit 0; }
+  prev="$a"
 done
+[[ "$cfg" == *"Authorization: Splunk "* ]] && { printf '200'; exit 0; }
 printf '401'
 EOF
     chmod +x "$stubbin/curl"
@@ -4429,6 +4436,20 @@ test_index_persist_v306() {
 }
 
 run_test "68. v3.0.6 index-persistence: two-index read via operator session, drop-in keys, wipe-survival, labeled fallback, spool re-delivery, UI badges" test_index_persist_v306
+
+# ----------------------------------------------------------------------------
+# Test 69: v3.0.6 session-key charset relaxation (A's standalone harness).
+# Real Splunk operator keys are NOT alphanumeric-only (^ * + / = ...): the
+# v3.0.5 charset guard refused legitimate keys before any work. Covers the
+# realistic-key round-trip (enqueue->worker->CLI->keyed roll, byte-identical),
+# --auth/env acceptance, injection opacity, whitespace/control rejection,
+# worker blanking of hand-edited unsafe keys.
+# ----------------------------------------------------------------------------
+test_session_key_charset_v306() {
+    bash "$REPO_ROOT/tests/test-session-key-charset.sh"
+}
+
+run_test "69. v3.0.6 session-key charset: realistic non-alnum key round-trip, injection opacity, control-char refusal, worker blanking" test_session_key_charset_v306
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

@@ -959,10 +959,15 @@ splunk_roll_hot_buckets() {   # INDEX -> rc 0 when a roll was issued, 1 when ALL
             log INFO roll_hot_buckets "roll-hot-buckets issued via local management REST (unauthenticated): HTTP $code" "$index"
             return 0
         fi
-        # attempt 2: same POST with the operator session key (enterprise wall)
+        # attempt 2: same POST with the operator session key (enterprise wall).
+        # v3.0.6 hardening: key via curl --config STDIN (same discipline as
+        # receivers/simple + HEC) - never in argv (local ps must not see it).
         if [[ -n "$SESSION_KEY" ]]; then
-            code="$(curl -sk -m 10 -o /dev/null -w '%{http_code}' -X POST \
-                -H "Authorization: Splunk $SESSION_KEY" "$url" 2>/dev/null)" || code=""
+            code="$(
+                {
+                    printf 'header = "Authorization: Splunk %s"\n' "$(hec_cfg_escape "$SESSION_KEY")"
+                } | curl -sk -m 10 --config - -o /dev/null -w '%{http_code}' -X POST "$url" 2>/dev/null
+            )" || code=""
             if [[ "$code" =~ ^2 ]]; then
                 log INFO roll_hot_buckets "roll-hot-buckets issued via local management REST (operator session key): HTTP $code" "$index"
                 return 0
