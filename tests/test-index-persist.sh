@@ -384,7 +384,9 @@ ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
 GUID = os.environ["IDX_GUID"]
 # sourcetype pinned to A's authoritative writer family
 assert ba.SNAPSHOT_SOURCETYPE == "bucket_roller:snapshot", ba.SNAPSHOT_SOURCETYPE
-assert "action=snapshot_bucket" in ba.SNAPSHOT_SPL, ba.SNAPSHOT_SPL
+# action is a JSON key in _raw (NOT an indexed field) -> filtered POST-spath
+assert '| where action="snapshot_bucket"' in ba.SNAPSHOT_SPL, ba.SNAPSHOT_SPL
+assert "snapshot action=" not in ba.SNAPSHOT_SPL, "action must NOT be in the search clause"
 # A's ACTUAL snapshot_bucket fields: name=bucket, data index=bucket_index,
 # size_on_disk_mb (MB float), migrated 0/1, event_count, earliest/latest, run_id.
 rec = ba._norm_bucket_record({"bucket_index": "main", "bucket": "db_1600001200_1600000600_2_" + GUID,
