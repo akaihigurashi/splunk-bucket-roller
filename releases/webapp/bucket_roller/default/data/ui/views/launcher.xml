@@ -1,22 +1,33 @@
-<dashboard>
-  <label>Bucket Roller — webapp UI</label>
+<form version="1.1" label="Bucket Roller — webapp UI">
   <row>
     <panel>
       <html>
-        <div style="font-family:'Helvetica Neue',Arial,sans-serif;color:#faf8f7;background:linear-gradient(180deg,#3a1030,#140812);border:1px solid rgba(194,179,191,.2);border-radius:16px;padding:28px 32px;max-width:760px">
-          <img src="/static/app/bucket_roller/webapp/logos/calaguard-logo-horizontal-on-dark.svg?v=3.0.1" alt="calaguard" style="height:40px;display:block;margin-bottom:18px" />
-          <p style="font-size:16px;line-height:26px;color:#c2b3bf;margin:0 0 18px">
-            This edition ships the Bucket Roller webapp: six screens over one
-            same-origin REST endpoint. Open it from here — the Simple-XML
-            dashboards are not part of this variant.
-          </p>
-          <a href="/static/app/bucket_roller/webapp/index.html?v=3.0.1"
-             style="display:inline-block;font-size:15px;font-weight:600;color:#fff;text-decoration:none;
-                    background:linear-gradient(180deg,#e0602f,#c9202a);border-radius:12px;padding:12px 22px">
-            open the webapp →
-          </a>
+        <!-- v3.0.2: root is <form version="1.1"> - Splunk >=9.0 (jQuery 3.5
+             enforcement) renders "This dashboard version is missing" over ANY
+             version-less dashboard root (the old <dashboard> tag). Same
+             attribute as the six classic views.
+             v3.0.2: dark-brand cover - the outer div is position:fixed over
+             the WHOLE viewport (aubergine -> near-black, brand tokens), so no
+             white Splunk page chrome shows around the card. View-XML-safe:
+             only div/p/a/img survive Simple-XML sanitising - no fieldset,
+             input, nav, script or meta tags. Palette matches the SPA
+             (scene.css tokens; CTA = .btn.ember gradient). -->
+        <div style="position:fixed;top:0;left:0;right:0;bottom:0;z-index:1;background:linear-gradient(180deg,#3a1030 0%,#140812 60%,#0d060c 100%);display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;font-family:'Archivo','Helvetica Neue',Arial,sans-serif">
+          <div style="background:linear-gradient(180deg,rgba(58,16,48,.78),rgba(20,8,18,.84));border:1px solid rgba(194,179,191,.2);border-radius:16px;padding:28px 32px;max-width:760px;width:100%;box-sizing:border-box">
+            <img src="/static/app/bucket_roller/webapp/logos/calaguard-logo-horizontal-on-dark.svg?v=3.0.2" alt="calaguard" style="height:40px;display:block;margin-bottom:18px" />
+            <p style="font-size:16px;line-height:26px;color:#c2b3bf;margin:0 0 18px">
+              This edition ships the Bucket Roller webapp: six screens over one
+              same-origin REST endpoint. Open it from here — the Simple-XML
+              dashboards are not part of this variant.
+            </p>
+            <a href="/static/app/bucket_roller/webapp/index.html?v=3.0.2"
+               style="display:inline-block;font-size:15px;font-weight:600;color:#fff;text-decoration:none;
+                      background:linear-gradient(180deg,#e0602f,#c9202a);border-radius:12px;padding:12px 22px">
+              open the webapp →
+            </a>
+          </div>
         </div>
       </html>
     </panel>
   </row>
-</dashboard>
+</form>

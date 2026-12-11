@@ -1,5 +1,49 @@
 # Changelog
 
+## v3.0.2
+
+Three lab/user-reported fixes.
+
+**1. Setup screen: index status stuck on MISSING after "Create indexes" (lab
+bug report).** Two layers, both fixed at the root: the SPA rendered the index
+table once per route and its action handler only updated the status line, so
+the table kept the pre-action MISSING chips; and even a re-fetch would have
+been stale — the 30 s scan TTL cache served the pre-create filesystem and
+write actions never invalidated it. Now: `webapp/js/screens/setup.js` shares
+one row renderer between initial render and the post-action refresh, and on a
+successful action flips the touched rows to the CLI's AUTHORITATIVE result
+(its CSV `step,result,detail` lines — `created`/`present` → PRESENT) with no
+manual reload; if no authoritative rows come back it re-fetches fresh state.
+Server side: `br_api.py` gains `invalidate_scan_cache()`, called on every
+successful write action (admin actions + queue) so the next scan sees the real
+tree. Harness test 59: node-driven setup.js action→table consistency + server
+cache-invalidation contract.
+
+**2. Exec-bit hardening (clean-room finding).** The /dl zips store correct unix
+modes, but a mode-DROPPING extractor (e.g. `python3 -m zipfile`, which has no
+`unzip` on the box) strips exec bits from `bin/`. The old
+`[[ -x "$worker" ]] || return 0` guard in enqueue then SILENTLY skipped the
+worker spawn — the job sat in queue/ forever with no diagnostic (lab-proven).
+Now both spawn sites fall back to the interpreter (`bash "$worker"`, and
+`bash`/`python3` for a non-exec `--cli-bin` in the worker) and log a LOUD WARN
+to the app log so operators know to `chmod +x <app>/bin/*` or re-extract with
+`unzip`. Harness test 60: non-exec worker still drains the queue via fallback
+with the WARN present, plus the enqueue spawn-fallback shape.
+
+**3. Webapp launcher view on Splunk 9.4 (user report).** Two defects: the red
+"This dashboard version is missing" banner, and white Splunk page chrome
+around the branded card. Root cause of the banner: the launcher's root was a
+version-less `<dashboard>` tag — Splunk ≥ 9.0 (jQuery-3.5 enforcement) renders
+that banner over ANY version-less dashboard root; the documented requirement
+is a `version` attribute (the six classic views already carry
+`<form version="1.1">`). The launcher now uses the same root, and its outer
+div is `position:fixed` over the whole viewport (brand aubergine → near-black
+gradient, SPA-matched card + CTA) so no white chrome shows. Still
+sanitiser-safe (div/p/a/img only). Harness test 61 pins all three properties.
+Final visual proof of the banner fix needs a 9.4 instance (lab is 9.2.1,
+where the banner never renders); the attribute requirement itself is pinned
+per Splunk's documented behavior.
+
 ## v3.0.1
 
 Release packaging — tracked variant trees for /dl distribution. `tools/

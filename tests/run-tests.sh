@@ -3554,6 +3554,217 @@ PYEOF
 
 run_test "58. v3.0.1 releases: tracked variant trees for /dl - version lockstep, classic zero-webapp, webapp launcher-only, xml x3 trees, git-archive visible" test_releases_v301
 
+# ----------------------------------------------------------------------------
+# Test 59: v3.0.2 setup-status bug - action result must flip the index table
+# to REAL server state with no manual reload (lab bug: stale MISSING after
+# "Create indexes" succeeded). Server half: scan-cache invalidation contract.
+# Client half: the real setup.js under node flips touched rows from the CLI's
+# authoritative CSV, and re-fetches when no authoritative rows come back.
+# ----------------------------------------------------------------------------
+test_setup_status_v302() {
+    local node_bin="" c n
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary\n' >&2; return 1; }
+
+    # --- server: _SCAN_CACHE serves stale within TTL; invalidate resets it ---
+    python3 - "$APP_DIR/bin/br_api.py" "$TMPDIR_TEST/cache59" <<'PYEOF' || return 1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+db = os.path.join(sys.argv[2], "var", "lib", "splunk")
+os.makedirs(os.path.join(db, "main", "db"))
+first = ba._scan(sys.argv[2])
+assert ba._SCAN_CACHE[1] is not None, "scan did not prime the cache"
+os.makedirs(os.path.join(db, "os", "db"))          # a create lands on disk
+assert ba._scan(sys.argv[2]) is first, "scan ignored its 30 s TTL cache"
+assert {r["index"] for r in first} == {"main"}, first
+ba.invalidate_scan_cache()                          # what write actions call
+assert ba._SCAN_CACHE[1] is None, "invalidate did not reset the memo"
+second = ba._scan(sys.argv[2])
+assert second is not first and {r["index"] for r in second} == {"main", "os"}, second
+print("ok")
+PYEOF
+
+    # structural: definition + BOTH write-action call sites invalidate
+    n="$(grep -c 'invalidate_scan_cache()' "$APP_DIR/bin/br_api.py")"
+    [[ "$n" -ge 3 ]] || { printf '  expected def + 2 call sites (admin + queue), found %d\n' "$n" >&2; return 1; }
+
+    # --- client: real setup.js, action -> table flip (no reload) ---
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/setup.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+function el(extra) {
+  return Object.assign({ innerHTML: "", textContent: "", disabled: false, dataset: {},
+    classList: { add() {}, remove() {} },
+    addEventListener() {}, querySelector() { return el(); }, querySelectorAll() { return []; } },
+    extra || {});
+}
+let clickHandler = null;
+const btn = el(); btn.dataset.act = "create_indexes"; btn.addEventListener = (ev, fn) => { clickHandler = fn; };
+const tbody = el(), sline = el(), stxt = el();
+const root = {
+  querySelector(s) { return s === "#idxbody" ? tbody : s === "#sline" ? sline : s === "#stxt" ? stxt : null; },
+  querySelectorAll() { return [btn]; },
+};
+let apiCalls = 0, postCalls = 0;
+// REAL payload shape (what D.api() resolves): buckets + guard + host
+const fresh = {
+  buckets: [{ index: "bucket_roller" }, { index: "bucket_roller_snapshot" }],
+  guard: { mode: "clustered", detail: "lab" }, host: { splunk_home: "/opt/splunk" },
+};
+const win = {
+  BRData: {
+    api() { apiCalls++; return Promise.resolve(fresh); },
+    post() {
+      postCalls++;
+      // first action: authoritative CSV flips ONLY os; second: no rows -> refetch
+      return Promise.resolve(postCalls === 1
+        ? { ok: true, output: "step,result,detail\nos,created,ok\n" }
+        : { ok: true, output: "" });
+    },
+  },
+  BR: { esc: (s) => String(s) },
+  BRScreens: {},
+};
+vm.runInNewContext(src, { window: win, console });
+const scr = win.BRScreens.setup;
+scr.init(root, { indexes: [["os", "MISSING", "legacy"], ["main", "MISSING", "legacy"]],
+                 settings: [], guardLabel: "standalone" });
+if (!clickHandler) { console.error("setup FAIL: no action handler wired"); process.exit(1); }
+clickHandler();
+setTimeout(() => {
+  const rows = tbody.innerHTML.split("<tr>").slice(1);
+  if (rows.length !== 2) { console.error("setup FAIL: row count " + rows.length); process.exit(1); }
+  if (rows[0].indexOf("os") < 0 || rows[0].indexOf("PRESENT") < 0) {
+    console.error("setup FAIL: created row did not flip to PRESENT: " + rows[0]); process.exit(1);
+  }
+  if (rows[1].indexOf("MISSING") < 0) {
+    console.error("setup FAIL: untouched row must stay MISSING: " + rows[1]); process.exit(1);
+  }
+  if (apiCalls !== 0) { console.error("setup FAIL: authoritative path must not re-fetch"); process.exit(1); }
+  // second action with NO authoritative rows -> re-fetch fresh server state
+  tbody.innerHTML = ""; apiCalls = 0;
+  clickHandler();
+  setTimeout(() => {
+    if (apiCalls !== 1) { console.error("setup FAIL: no re-fetch on empty action output"); process.exit(1); }
+    if ((tbody.innerHTML.match(/PRESENT/g) || []).length !== 2) {
+      console.error("setup FAIL: re-fetched rows wrong: " + tbody.innerHTML); process.exit(1);
+    }
+    console.log("ok");
+  }, 30);
+}, 30);
+JSEOF
+    return 0
+}
+
+# ----------------------------------------------------------------------------
+# Test 60: v3.0.2 exec-bit hardening (clean-room finding). A mode-dropping
+# extractor strips bin/ exec bits; the old [[ -x ]] guards SILENTLY skipped
+# the worker spawn and the job sat in queue/ forever. Both spawn sites now
+# fall back to the interpreter and log a LOUD WARN to the app log.
+# ----------------------------------------------------------------------------
+test_exec_fallback_v302() {
+    # --- A: enqueue spawns a NON-EXEC worker via bash fallback + WARN ---
+    local sb="$TMPDIR_TEST/exec-sb" st="$TMPDIR_TEST/exec-state" mark="$TMPDIR_TEST/exec.mark" i
+    rm -rf "$sb" "$st"; mkdir -p "$sb/bin" "$st/queue"
+    cp "$APP_DIR/bin/bucket-roller-enqueue" "$sb/bin/bucket-roller-enqueue"
+    cp "$APP_DIR/bin/br-cluster-guard.sh" "$sb/bin/br-cluster-guard.sh"
+    cat > "$sb/bin/bucket-roller-worker" <<'STUB_EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${SPAWN_MARKER:?spawn marker not set}"
+exit 0
+STUB_EOF
+    chmod 644 "$sb/bin/bucket-roller-worker"        # mode-dropping extractor scenario
+    : > "$mark"
+    env -u BUCKET_ROLLER_NO_SPAWN SPAWN_MARKER="$mark" \
+        "$sb/bin/bucket-roller-enqueue" --index main --dry-run \
+        --state-dir "$st" --log-file "$TMPDIR_TEST/exec-job.log" >/dev/null || return 1
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        [[ -s "$mark" ]] && break
+        sleep 0.2
+    done
+    [[ -s "$mark" ]] || { printf '  non-exec worker never spawned (fallback broken)\n' >&2; return 1; }
+    grep -q -- '--once' "$mark" || { printf '  fallback spawn lost --once\n' >&2; return 1; }
+    grep -qi "not executable" "$sb/log/bucket_roller.log" \
+        || { printf '  loud WARN missing from app log:\n%s\n' "$(cat "$sb/log/bucket_roller.log" 2>/dev/null)" >&2; return 1; }
+    grep -qi "chmod +x" "$sb/log/bucket_roller.log" \
+        || { printf '  WARN lacks the operator fix hint\n' >&2; return 1; }
+
+    # --- B: the REAL worker, non-exec, still DRAINS a queued job end-to-end ---
+    local sb2="$TMPDIR_TEST/exec-drain-sb" st2="$TMPDIR_TEST/exec-drain-state" cmark="$TMPDIR_TEST/exec-cli.mark"
+    rm -rf "$sb2" "$st2"; mkdir -p "$sb2/bin" "$st2/queue"
+    cp "$APP_DIR/bin/bucket-roller-enqueue" "$sb2/bin/bucket-roller-enqueue"
+    cp "$APP_DIR/bin/br-cluster-guard.sh" "$sb2/bin/br-cluster-guard.sh"
+    cp "$APP_DIR/bin/bucket-roller-worker" "$sb2/bin/bucket-roller-worker"
+    chmod 644 "$sb2/bin/bucket-roller-worker"
+    cat > "$sb2/bin/bucket-roller" <<'CLI_EOF'
+#!/usr/bin/env bash
+printf 'cli-ran\n' >> "${CLI_MARK:?cli marker not set}"
+exit 0
+CLI_EOF
+    chmod +x "$sb2/bin/bucket-roller"
+    : > "$cmark"
+    env -u BUCKET_ROLLER_NO_SPAWN CLI_MARK="$cmark" \
+        "$sb2/bin/bucket-roller-enqueue" --index main --dry-run \
+        --state-dir "$st2" --log-file "$TMPDIR_TEST/exec-drain-job.log" >/dev/null || return 1
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [[ -s "$cmark" ]] && break
+        sleep 0.3
+    done
+    [[ -s "$cmark" ]] || { printf '  CLI never ran: non-exec worker did not drain\n' >&2; return 1; }
+    local donef="" i2
+    for i2 in 1 2 3 4 5 6 7 8 9 10; do
+        donef="$(find "$st2/done" -name '*.json' ! -name '*.state.json' 2>/dev/null | head -1)"
+        [[ -n "$donef" ]] && break
+        sleep 0.3
+    done
+    [[ -n "$donef" ]] || { printf '  job never filed in done/ (queue: %s)\n' "$(find "$st2/queue" | wc -l)" >&2; return 1; }
+    local statef="${donef%.json}.state.json"
+    [[ -f "$statef" ]] || { printf '  state file missing next to done job\n' >&2; return 1; }
+    python3 - "$statef" <<'PYEOF' || return 1
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "done" and d["exit_code"] == 0, d
+print("ok")
+PYEOF
+    grep -qi "not executable" "$sb2/log/bucket_roller.log" \
+        || { printf '  spawn WARN missing in drain scenario\n' >&2; return 1; }
+    return 0
+}
+
+run_test "59. v3.0.2 setup status: action result flips index table to real state (no manual reload); write actions invalidate scan cache" test_setup_status_v302
+run_test "60. v3.0.2 exec-bit hardening: non-exec worker still spawns + drains via interpreter fallback, loud WARN in app log" test_exec_fallback_v302
+
+# ----------------------------------------------------------------------------
+# Test 61: v3.0.2 webapp launcher (user report, Splunk 9.4): the version-less
+# <dashboard> root triggers Splunk >=9.0's "This dashboard version is missing"
+# banner (jQuery-3.5 enforcement; documented fix = version attr, same as the
+# six classic views). Guard: form root WITH version="1.1", dark viewport cover
+# present (no white chrome), and only sanitiser-surviving tags (div/p/a/img).
+# ----------------------------------------------------------------------------
+test_launcher_v302() {
+    local L="$REPO_ROOT/releases/webapp/bucket_roller/default/data/ui/views/launcher.xml"
+    [[ -f "$L" ]] || { printf '  launcher.xml missing\n' >&2; return 1; }
+    head -1 "$L" | grep -q '^<form version="1\.1"' \
+        || { printf '  launcher root is not <form version="1.1"> (9.x banner): %s\n' "$(head -1 "$L")" >&2; return 1; }
+    grep -q 'position:fixed' "$L" || { printf '  dark viewport cover missing (white chrome)\n' >&2; return 1; }
+    grep -q '#3a1030' "$L" || { printf '  brand aubergine missing from cover\n' >&2; return 1; }
+    local t
+    for t in '<script' '<meta' '<fieldset' '<input' '<nav'; do
+        grep -qi "$t" "$L" && { printf '  forbidden tag %s in launcher\n' "$t" >&2; return 1; }
+    done
+    python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$L" \
+        || { printf '  launcher.xml malformed\n' >&2; return 1; }
+    # the packager template (source of truth) must carry the same contract
+    grep -q '<form version="1\.1"' "$REPO_ROOT/tools/package-variants.sh" \
+        || { printf '  packager launcher template lacks version attr\n' >&2; return 1; }
+    return 0
+}
+
+run_test "61. v3.0.2 webapp launcher: form version=1.1 (no 9.x banner), dark viewport cover, sanitiser-safe tags only" test_launcher_v302
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

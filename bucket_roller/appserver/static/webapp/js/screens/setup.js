@@ -7,6 +7,50 @@
   "use strict";
   var D = window.BRData;
 
+  // v3.0.2 (lab bug): one row renderer shared by render() and the post-action
+  // refresh, so the table can flip to REAL server state without a manual reload
+  function rowsHtml(rows) {
+    return rows.map(function (r) {
+      return '<tr><td class="id">' + window.BR.esc(r[0]) + '</td><td><span class="chip ' +
+        (r[1] === "PRESENT" ? "ok" : "warn") + '">' + window.BR.esc(r[1]) +
+        '</span></td><td>' + window.BR.esc(r[2]) + '</td></tr>';
+    }).join("");
+  }
+
+  // the CLI's CSV lines ARE the authoritative state (index_exists is a REST
+  // read, not a filesystem guess): step,result,detail -> {step: result}
+  function actionRows(out) {
+    var res = {};
+    (out || "").split("\n").forEach(function (l) {
+      var p = l.split(",");
+      if (p.length >= 2 && p[0].trim() && p[0].trim() !== "step") res[p[0].trim()] = p[1].trim();
+    });
+    return res;
+  }
+
+  function applyActionState(root, s, act, j) {
+    var tbody = root.querySelector("#idxbody");
+    if (!tbody) return;
+    var res = actionRows(j.output);
+    var names = s.indexes.map(function (r) { return r[0]; });
+    var touched = names.filter(function (n) { return res[n]; });
+    if (touched.length) {
+      // render the action's authoritative result FIRST (no fs-lag race: a
+      // re-fetch could still see the pre-create filesystem for a moment)
+      tbody.innerHTML = rowsHtml(s.indexes.map(function (r) {
+        var v = res[r[0]];
+        if (!v) return r;
+        return [r[0], (v === "created" || v === "present") ? "PRESENT" : "MISSING", r[2]];
+      }));
+    }
+    if (j.ok && !touched.length && (act === "create_indexes" || act === "status")) {
+      // no authoritative rows came back: re-fetch fresh server state instead
+      // (the server invalidated its scan cache on write actions - v3.0.2)
+      D.api().then(function (d2) { tbody.innerHTML = rowsHtml(map(d2).indexes); })
+        .catch(function () { /* keep what we have */ });
+    }
+  }
+
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.setup = {
     title: "calaguard · bucket roller — setup",
@@ -16,8 +60,8 @@
     render: function (s) {
       return '<div class="cols" style="grid-template-columns:1.25fr 1fr;align-items:start"><div class="col">' +
         '<section class="panel" style="animation-delay:.05s"><div class="ph"><h2>Indexes</h2><span class="sub">the app ships no index definitions</span><span class="right">create via your cluster process on indexer clusters</span></div>' +
-        '<table class="runs"><thead><tr><th>index</th><th>state</th><th>role</th></tr></thead><tbody>' +
-        s.indexes.map(function (r) { return '<tr><td class="id">' + window.BR.esc(r[0]) + '</td><td><span class="chip ' + (r[1] === "PRESENT" ? "ok" : "warn") + '">' + window.BR.esc(r[1]) + '</span></td><td>' + window.BR.esc(r[2]) + '</td></tr>'; }).join("") +
+        '<table class="runs"><thead><tr><th>index</th><th>state</th><th>role</th></tr></thead><tbody id="idxbody">' +
+        rowsHtml(s.indexes) +
         '</tbody></table>' +
         '<div class="btnrow"><button class="btn ember" data-act="create_indexes">create_indexes</button>' +
         '<button class="btn ghost" data-act="status">status</button><button class="btn ghost" data-act="detect">detect</button></div>' +
@@ -64,6 +108,9 @@
             var detail = out.filter(function (l) { return l !== "step,result,detail"; })[0] || out[0] || "";
             stxt.textContent = act + (j.ok ? " ok" : " failed") +
               (detail ? " · " + detail.slice(0, 200) : "");
+            // v3.0.2 (lab bug): the index table must flip to REAL server state
+            // right here - no manual reload, no stale MISSING after success.
+            applyActionState(root, s, act, j);
           }).catch(function (e) {
             if (e.message === "session_expired") return;
             sline.classList.remove("done");

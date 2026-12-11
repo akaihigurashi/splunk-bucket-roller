@@ -105,6 +105,11 @@ fi
 STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$APP_ROOT/state}"
 LOCK_FILE="${BUCKET_ROLLER_LOCK_FILE:-$APP_ROOT/state/bucket-roller.lock}"
 CLI_BIN="${BUCKET_ROLLER_CLI_BIN:-$(dirname "$SCRIPT_PATH")/bucket-roller}"
+# v3.0.2: how the CLI is actually invoked. Defaults to direct exec; main()
+# swaps in the interpreter fallback when the file lacks its exec bit (and the
+# exec check there logs a WARN). Initialized here so SOURCED callers (harness
+# test 39 calls process_job directly) always have a valid command.
+CLI_CMD=("$CLI_BIN")
 SPLUNK_HOME="${BUCKET_ROLLER_SPLUNK_HOME:-/opt/splunk}"
 WORKER_SH_FLAGGED=0   # 1 when --splunk-home was given explicitly (operator config:
                       # trusted without validation; env/default must validate)
@@ -674,9 +679,9 @@ process_job() {
     # the CLI's run events correlate with the queue job in the audit trail.
     cli_args+=(--requested-via "$via" --job-id "$job_id")
 
-    worker_log INFO "job ${job_id}: running ${CLI_BIN} ${cli_args[*]}"
+    worker_log INFO "job ${job_id}: running ${CLI_CMD[*]} ${cli_args[*]}"
     set +e
-    "$CLI_BIN" "${cli_args[@]}"
+    "${CLI_CMD[@]}" "${cli_args[@]}"
     rc=$?
     set -e
     send_hec "$run_id" INFO job_step "$job_id" "$via" "CLI finished with exit code ${rc}"
@@ -946,7 +951,20 @@ main() {
     # the state/log artifacts it creates or moves are chowned to splunk (v2.4.0
     # auto-chown rule, see worker_root_chown).
 
-    [[ -x "$CLI_BIN" ]] || { echo "ERROR: CLI not found or not executable: $CLI_BIN (use --cli-bin)" >&2; exit 1; }
+    [[ -f "$CLI_BIN" ]] || { echo "ERROR: CLI not found: $CLI_BIN (use --cli-bin)" >&2; exit 1; }
+    # v3.0.2 hardening (lab clean-room evidence): a mode-DROPPING extractor
+    # (python zipfile et al.) strips exec bits from bin/. Rather than fail the
+    # whole worker, fall back to invoking the CLI via its interpreter and log a
+    # LOUD WARN so operators know their extraction dropped modes.
+    if [[ ! -x "$CLI_BIN" ]]; then
+        case "$CLI_BIN" in
+            *.py) CLI_CMD=(python3 "$CLI_BIN") ;;
+            *)    CLI_CMD=(bash "$CLI_BIN") ;;
+        esac
+        worker_log WARN "CLI ${CLI_BIN} is not executable (extraction dropped modes?) - invoking via '${CLI_CMD[0]}' fallback; fix with: chmod +x <app>/bin/* or extract the zip with unzip"
+    else
+        CLI_CMD=("$CLI_BIN")
+    fi
     [[ "$INTERVAL" =~ ^[0-9]+$ ]] || { echo "ERROR: --interval must be a non-negative integer" >&2; exit 2; }
     [[ "$QUIET_SECS" =~ ^[0-9]+$ ]] || { echo "ERROR: --quiet-secs must be a non-negative integer" >&2; exit 2; }
     [[ "$LOCK_WAIT_MAX" =~ ^[0-9]+$ ]] || { echo "ERROR: --lock-wait-max must be a non-negative integer" >&2; exit 2; }

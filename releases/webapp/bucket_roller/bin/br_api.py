@@ -176,6 +176,17 @@ def _scan(home):
     return out
 
 
+def invalidate_scan_cache():
+    """v3.0.2 (lab bug): a successful WRITE action changes what the filesystem
+    scan sees - a created index gets its var/lib/splunk/<name> right away - but
+    the 30 s TTL cache would keep serving the pre-action list, so the setup
+    screen could still show MISSING after create_indexes said "created". Every
+    successful write action (admin actions + queue) resets the memo; READ
+    actions never do (they change nothing)."""
+    _SCAN_CACHE[0] = 0.0
+    _SCAN_CACHE[1] = None
+
+
 # ---- v3.0.0 action helpers (pure where possible; harness test 55) --------
 def _tail_error(out):
     """Last meaningful line of a failed action's output - the honest reason a
@@ -347,6 +358,8 @@ class BrApiHandler(BaseRestHandler):
             elif action in ADMIN_ACTIONS:
                 rc, out = _run(["bash", SETUP_BIN, "-action", action], 120)
                 payload = {"ok": rc == 0, "action": action, "user": user, "output": out}
+                if rc == 0:
+                    invalidate_scan_cache()  # v3.0.2: the action changed the tree
                 if rc != 0:
                     payload["error"] = _tail_error(out)
                 self._reply(200 if rc == 0 else 500, payload)
@@ -366,6 +379,8 @@ class BrApiHandler(BaseRestHandler):
                            "dry_run": bool(body.get("dry_run")),
                            "test_mode": bool(body.get("test_mode")),
                            "output": out}
+                if rc == 0:
+                    invalidate_scan_cache()  # v3.0.2: a queued job moves buckets
                 if rc != 0:
                     payload["error"] = _tail_error(out)
                 self._reply(200 if rc == 0 else 500, payload)

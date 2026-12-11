@@ -142,6 +142,19 @@ new_job_id() {
 # a DETACHED ONE-SHOT drain: setsid (new session/process group) + nohup, stdio
 # redirected to <app dir>/log/worker.log. The worker drains the queue and
 # exits; nothing stays resident. Never fails the caller.
+# v3.0.2 hardening: a mode-DROPPING extractor (python zipfile, some download
+# tools) strips the exec bits from bin/ - the old [[ -x ]] || return 0 guard
+# then SILENTLY skipped the drain and the job sat in queue/ forever (lab
+# clean-room evidence). Loud WARN to the APP log (<app>/log/bucket_roller.log,
+# the same file CLI/worker write) so operators know to fix the modes.
+enqueue_warn() {
+    local ts line
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    line="[$ts] [WARN] $1"
+    mkdir -p "$APP_ROOT/log" 2>/dev/null || true
+    ( printf '%s\n' "$line" >> "$APP_ROOT/log/bucket_roller.log" ) 2>/dev/null || true
+}
+
 spawn_worker_once() {
     case "${BUCKET_ROLLER_NO_SPAWN:-}" in
         ""|0|false|no) ;;
@@ -149,14 +162,20 @@ spawn_worker_once() {
     esac
     local worker wlog
     worker="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)/bucket-roller-worker"
-    [[ -x "$worker" ]] || return 0
+    [[ -f "$worker" ]] || return 0
+    # v3.0.2: non-executable worker -> invoke via bash instead of skipping
+    local -a cmd=("$worker")
+    if [[ ! -x "$worker" ]]; then
+        cmd=(bash "$worker")
+        enqueue_warn "worker ${worker} is not executable (extraction dropped modes?) - spawning via 'bash' fallback; fix with: chmod +x <app>/bin/* or extract the zip with unzip"
+    fi
     wlog="$APP_ROOT/log/worker.log"
     mkdir -p "$(dirname "$wlog")" 2>/dev/null || true
     local -a args=(--once --state-dir "$STATE_DIR" --lock-file "$STATE_DIR/bucket-roller.lock")
     if command -v setsid >/dev/null 2>&1; then
-        setsid nohup "$worker" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
+        setsid nohup "${cmd[@]}" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
     else
-        nohup "$worker" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
+        nohup "${cmd[@]}" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
     fi
     disown 2>/dev/null || true
     return 0
