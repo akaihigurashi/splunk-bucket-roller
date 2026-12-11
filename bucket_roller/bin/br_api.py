@@ -109,15 +109,24 @@ INDEX_MGMT_URI = None        # test override; None => resolve from splunk home
 _AUDIT_IDX_CACHE = [0.0, None]   # (ts, (rows|None, error|None))
 _SNAP_IDX_CACHE = [0.0, None]    # (ts, (records|None, error|None))
 
+# v3.0.6 read-seam: delivered _raw is a HEC-style ENVELOPE
+# {"time","host","index","source","sourcetype","event":{run_id,level,action,
+# message,bucket,...}} (oneshot indexes the whole line). Bare `| spath` does NOT
+# flatten event{} on 9.2.x (docs idiom: spath path=event{}.k), so run_id/action
+# would be None. Flatten explicitly: extract event{} into ev, then spath ev into
+# flat keys. A bare `| spath input=_raw` ALSO runs so a FLAT _raw (HEC-collector
+# style, no envelope) still yields its fields - both delivery shapes read.
+_SPL_FLATTEN = "| spath input=_raw | spath input=_raw path=event{} output=ev | spath input=ev "
 AUDIT_SPL = (
-    "search index=%s sourcetype=%s earliest=-30d | spath | sort 0 -_time "
-    "| head %d | table _time, time, level, message, run_id, action"
-    % (AUDIT_INDEX, AUDIT_SOURCETYPE, LOG_MAX_LINES))
+    "search index=%s sourcetype=%s earliest=-30d " + _SPL_FLATTEN +
+    "| sort 0 -_time | head %d | table _time, time, run_id, level, action, message"
+) % (AUDIT_INDEX, AUDIT_SOURCETYPE, LOG_MAX_LINES)
 SNAPSHOT_SPL = (
-    "search index=%s sourcetype=%s earliest=-30d | spath | where action=\"snapshot_bucket\" "
-    "| sort 0 -_time | head %d | table _time, time, run_id, index, bucket_index, bucket, guid, state, "
+    "search index=%s sourcetype=%s earliest=-30d " + _SPL_FLATTEN +
+    "| where action=\"snapshot_bucket\" | sort 0 -_time | head %d "
+    "| table _time, time, run_id, index, bucket_index, bucket, guid, state, "
     "migrated, event_count, size_on_disk_mb, earliest, latest, old_name, new_name, message"
-    % (SNAPSHOT_INDEX, SNAPSHOT_SOURCETYPE, LOG_MAX_LINES))
+) % (SNAPSHOT_INDEX, SNAPSHOT_SOURCETYPE, LOG_MAX_LINES)
 
 
 def _version():
