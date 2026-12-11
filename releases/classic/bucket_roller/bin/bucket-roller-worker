@@ -1,0 +1,976 @@
+#!/usr/bin/env bash
+# bucket-roller-worker - job-queue worker that drains the bucket-roller queue.
+#
+# PRIVILEGE MODEL: in the standard case this runs as the `splunk` user - NO
+# root. Splunk owns its instance (splunk can stop/start it) and bucket renames
+# preserve splunk ownership, so nothing here needs elevation. The app,
+# bin/bucket-roller-enqueue and this worker are all unprivileged; root is only
+# ever used via the CLI's optional --as-root edge-case path.
+#
+# v2.5.0: NO OS INTEGRATION - this worker is AUTO-SPAWNED by
+# bin/bucket-roller-enqueue (called by the app's brqueue search
+# command after it writes the job file; manual enqueues work too). The spawn
+# is detached (setsid + nohup, output to <app dir>/log/worker.log) and
+# ONE-SHOT: it drains the queue, then exits - nothing stays resident. No
+# systemd unit, no cron, no apt-style install: deployment is copying the app
+# folder to $SPLUNK_HOME/etc/apps/.
+#
+# SURVIVAL across `splunk stop`: setsid puts the worker in its OWN session /
+# process group, so anything signalled at splunkd's group misses it, and
+# `splunk stop` only shuts down splunkd (Splunk admin manual: "Stop Splunk
+# Enterprise ... run splunk stop"). CAVEAT (labelled inference + live-
+# validation item, see docs/app.md): under systemd boot-start, Splunkd.service
+# is believed to use KillMode=mixed (inference - verify on your instance) -
+# once the main process exits, systemd SIGKILLs ALL
+# remaining processes in the unit's CGROUP, and a CSC-spawned worker INHERITS
+# splunkd's cgroup (setsid does not move cgroups). If migration + drain
+# outlive TimeoutStopSec (the ~360s figure is UNVERIFIED for a given distro -
+# systemd's own default is 90s unless overridden), the worker CAN die with
+# splunkd.
+#
+# RECOVERY after such a kill is MANUAL - nothing self-heals. The CLI's EXIT
+# trap (Splunk restart) does NOT fire under SIGKILL (untrappable); it DOES
+# fire for trappable deaths (SIGTERM/SIGHUP/SIGINT etc.). And NO
+# <job_id>.state.json exists for the killed job (state files are written
+# only at job finalization). The job file persists in inprogress/ - requeue
+# it and drain:
+#   mv <app>/state/inprogress/<job>.json <app>/state/queue/ \
+#     && $SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket-roller-worker --once
+# (or re-run the CLI directly with the job's indexes). SIGKILL mid-rename
+# can leave Splunk DOWN until that recovery (the re-drain, or `splunk
+# start`); a re-run's splunk stop on an already-stopped instance is covered
+# by the worker's ensure_splunk_up net (live-validation item).
+#
+# Modes:
+#   --once (default)  drain the queue until quiet, then exit (the
+#                     auto-spawn mode; lock-held retries are bounded - see
+#                     run_until_quiet)
+#   --daemon [--interval SECS]  legacy loop-forever mode (run it yourself if
+#                     you want a resident drainer; nothing installs it)
+#
+# Per job:
+#   1. Re-validate the job file (index allowlist etc.) - NEVER trust the queue
+#      blindly; anyone who can write queue/ could tamper with a job.
+#   2. Take the SAME flock the CLI uses (only for the queue->inprogress move,
+#      so worker and a manual CLI run cannot collide; the CLI takes the lock
+#      itself for the migration).
+#   3. Invoke bin/bucket-roller non-interactively (--yes, options from job).
+#   4. Move to done/ or failed/, write {job_id}.state.json, emit HEC events
+#      (job_start / job_step / job_end, carrying job_id + requested_via).
+#   5. SAFETY: the CLI itself guarantees `splunk start` on every exit path
+#      after a stop; on a FAILED non-dry-run job the worker additionally
+#      verifies Splunk is up and starts it if not (belt and braces).
+#
+# Options:
+#   --state-dir DIR     state/queue root (default <app dir>/state; env
+#                       BUCKET_ROLLER_STATE_DIR; app dir = BUCKET_ROLLER_HOME)
+#   --lock-file PATH    lock file (same default logic as the CLI)
+#   --cli-bin PATH      bucket-roller CLI (default: sibling of this script)
+#   --splunk-home PATH  passed through to the CLI (default /opt/splunk; a job's
+#                       splunk_home option wins over this default)
+#   --interval SECS     daemon poll interval (default 5)
+#   --lock-timeout SECS max wait for the lock per job (default 60)
+#   --hec-url URL / --hec-token TOKEN / --hec-index NAME
+#                       worker-side HEC fallback (job options win if set)
+#   --once | --daemon   mode (default --once; auto-spawn mode)
+#   --quiet-secs N     --once: quiet-period recheck interval (default 5s)
+#   --lock-wait-max N  --once: bounded lock-held retry rounds (default 12;
+#                      each round waits up to --lock-timeout on the flock)
+#   --print-app-dir     print the resolved app dir (APP_ROOT) and exit
+#                       (--print-tool-dir kept as an alias)
+#   -h, --help
+#
+# Env: BUCKET_ROLLER_HOME (app dir), BUCKET_ROLLER_STATE_DIR,
+#      BUCKET_ROLLER_CLI_BIN, BUCKET_ROLLER_SPLUNK_HOME,
+#      BUCKET_ROLLER_LOCK_FILE, BUCKET_ROLLER_HEC_URL, BUCKET_ROLLER_HEC_TOKEN,
+#      BUCKET_ROLLER_HEC_INDEX, BUCKET_ROLLER_SPLUNK_USER, BUCKET_ROLLER_SPLUNK_GROUP,
+#      BUCKET_ROLLER_QUIET_SECS, BUCKET_ROLLER_LOCK_WAIT_MAX.
+# Running as root (euid 0): the state artifacts this worker creates or moves
+# are chowned to splunk:splunk (best effort). Non-root: never chowns anything.
+
+set -Eeuo pipefail
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+# APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT - runtime files (conf/
+# log/ state/) live under it; APP_ROOT is derived from this script's own
+# location (bin/..); override with BUCKET_ROLLER_HOME. Resolved identically
+# by the CLI and enqueue (same snippet).
+APP_ROOT="${BUCKET_ROLLER_HOME:-}"
+if [[ -n "$APP_ROOT" ]]; then
+    APP_ROOT="$(cd "$APP_ROOT" 2>/dev/null && pwd -P)" || APP_ROOT="$BUCKET_ROLLER_HOME"
+else
+    APP_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || APP_ROOT="$(dirname "$SCRIPT_PATH")/.."
+fi
+
+STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$APP_ROOT/state}"
+LOCK_FILE="${BUCKET_ROLLER_LOCK_FILE:-$APP_ROOT/state/bucket-roller.lock}"
+CLI_BIN="${BUCKET_ROLLER_CLI_BIN:-$(dirname "$SCRIPT_PATH")/bucket-roller}"
+SPLUNK_HOME="${BUCKET_ROLLER_SPLUNK_HOME:-/opt/splunk}"
+WORKER_SH_FLAGGED=0   # 1 when --splunk-home was given explicitly (operator config:
+                      # trusted without validation; env/default must validate)
+SPLUNK_USER="splunk"
+INTERVAL=5
+LOCK_TIMEOUT=60
+MODE="once"
+HEC_URL="${BUCKET_ROLLER_HEC_URL:-}"
+HEC_TOKEN="${BUCKET_ROLLER_HEC_TOKEN:-}"
+HEC_INDEX="${BUCKET_ROLLER_HEC_INDEX:-bucket_roller}"
+WORKER_TEST_MODE=0   # v2.6.0: set from the job's test_mode knob (event tagging)
+
+# Index allowlist policy - identical to bin/bucket-roller-enqueue.
+SYSTEM_INDEXES=(_internaldb audit _metrics _introspection _configtracker _telemetry)
+INDEX_NAME_RE='^[A-Za-z0-9_.\-]+$'
+# Splunk base dir paths - identical policy to bin/bucket-roller-enqueue.
+SPLUNK_HOME_PATH_RE='^[A-Za-z0-9_./+@\-]+$'
+# splunk_home_has_dotdot PATH -> 0 if any '/'-delimited component is ".."
+# (component-wise: "/a..b" or "..x" are NOT traversal; "a/../b" and bare ".." are).
+splunk_home_has_dotdot() {
+    local rest="$1/" comp
+    while [[ "$rest" == */* ]]; do
+        comp="${rest%%/*}"
+        [[ "$comp" == ".." ]] && return 0
+        rest="${rest#*/}"
+    done
+    return 1
+}
+
+# validate_splunk_home - MIRROR of bin/bucket-roller (house style: every
+# executable is self-contained). Used for the v2.6.0 fast-ship decision below.
+validate_splunk_home() {
+    local d="$1"
+    [[ -n "$d" && -f "$d/etc/instance.cfg" && -x "$d/bin/splunk" ]]
+}
+
+# resolve_splunk_home - MIRROR of bin/bucket-roller (same order + validation).
+# Used ONLY as the on-instance fallback when the worker's own --splunk-home /
+# env default does not validate; the CLI's resolve_options is the primary.
+resolve_splunk_home() {
+    local override="${1:-}" cand src tried="" pid binpath
+    local -a cands=()
+    if [[ -n "$override" ]]; then cands+=("$override|explicit flag/option"); fi
+    if [[ -n "${BUCKET_ROLLER_SPLUNK_HOME:-}" ]]; then cands+=("$BUCKET_ROLLER_SPLUNK_HOME|env BUCKET_ROLLER_SPLUNK_HOME"); fi
+    if [[ -n "${SPLUNK_HOME:-}" ]]; then cands+=("$SPLUNK_HOME|env SPLUNK_HOME"); fi
+    cands+=("$APP_ROOT/../../..|app-relative APP_ROOT/../../..")
+    pid="$(pgrep -x splunkd 2>/dev/null | head -1 || true)"   # rc 1 when none: not an error
+    if [[ -n "$pid" ]]; then
+        binpath="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+        if [[ -n "$binpath" ]]; then
+            cand="$(dirname "$(dirname "$binpath")")"
+            cands+=("$cand|running splunkd process /proc/$pid/exe")
+        fi
+    fi
+    cands+=("/opt/splunk|default /opt/splunk")
+    cands+=("/opt/splunkforwarder|default /opt/splunkforwarder")
+    if [[ -n "${HOME:-}" ]]; then cands+=("$HOME/splunk|default \$HOME/splunk"); fi
+    for cand in "${cands[@]}"; do
+        src="${cand#*|}"; cand="${cand%%|*}"
+        if [[ -n "$cand" ]]; then
+            cand="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
+            tried+="  - ${cand} (${src})"
+            if validate_splunk_home "$cand"; then
+                printf '%s\t%s\n' "$cand" "$src"
+                return 0
+            fi
+        else
+            tried+="  - (empty candidate) (${src})"
+        fi
+        tried+=$'\n'
+    done
+    printf 'resolve_splunk_home: no valid Splunk base dir (need etc/instance.cfg + bin/splunk). Tried:%s\n' "$tried" >&2
+    return 1
+}
+
+WORKER_LOG="$APP_ROOT/log/worker.log"   # log/ is tool-dir-local (v2.4.0)
+LOCK_HELD=0
+LOCK_FD=""
+JOB_ID_CUR=""
+JOB_VIA_CUR="cli"
+
+# ----------------------------------------------------------------------------
+# Logging (+ best-effort HEC for job events)
+# ----------------------------------------------------------------------------
+json_escape() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\t'/\\t}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\n'/\\n}
+    printf '%s' "$s"
+}
+
+worker_log() {
+    local level="$1" msg="$2"
+    local ts
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    printf '[%s] [%s] %s\n' "$ts" "$level" "$msg"
+    mkdir -p "$(dirname "$WORKER_LOG")" 2>/dev/null || true
+    ( printf '[%s] [%s] %s\n' "$ts" "$level" "$msg" >> "$WORKER_LOG" ) 2>/dev/null || true
+}
+
+# worker_root_chown PATH - v2.4.0 rule (mirrors the CLI's root_chown): when
+# the worker runs as root (euid 0, e.g. under sudo), every state artifact it
+# creates or moves under STATE_DIR must end up owned by splunk:splunk. A
+# non-root worker NEVER chowns anything. Best effort: user/group missing ->
+# WARN once and skip; failed chown -> WARN and keep draining.
+WORKER_CHOWN_USER="${BUCKET_ROLLER_SPLUNK_USER:-splunk}"
+WORKER_CHOWN_GROUP="${BUCKET_ROLLER_SPLUNK_GROUP:-splunk}"
+WORKER_CHOWN_STATE=0    # 0 unchecked | 1 enabled | 2 user/group missing (warned)
+# Mirrors the CLI's EUID_EFFECTIVE so tests can exercise the root branch.
+WORKER_EUID_EFFECTIVE="$EUID"
+worker_root_chown() {
+    local p="$1" owner
+    [[ "$WORKER_EUID_EFFECTIVE" -eq 0 ]] || return 0
+    if [[ "$WORKER_CHOWN_STATE" -eq 0 ]]; then
+        if getent passwd "$WORKER_CHOWN_USER" >/dev/null 2>&1 && getent group "$WORKER_CHOWN_GROUP" >/dev/null 2>&1; then
+            WORKER_CHOWN_STATE=1
+        else
+            WORKER_CHOWN_STATE=2
+            worker_log WARN "user/group ${WORKER_CHOWN_USER}:${WORKER_CHOWN_GROUP} not found; running as root but SKIPPING auto-chown of state artifacts"
+        fi
+    fi
+    [[ "$WORKER_CHOWN_STATE" -eq 1 ]] || return 0
+    [[ -e "$p" ]] || return 0
+    owner="$(stat -c %U "$p" 2>/dev/null || echo unknown)"
+    [[ "$owner" == "$WORKER_CHOWN_USER" ]] && return 0
+    if ! chown "${WORKER_CHOWN_USER}:${WORKER_CHOWN_GROUP}" "$p" 2>/dev/null; then
+        worker_log WARN "chown failed for ${p}; continuing (worker log remains source of truth)"
+    fi
+}
+
+# ensure_state_dirs - create the state tree (queue/ inprogress/ done/ failed/)
+# and chown it plus the worker log when running as root. The FOUR subdirs get
+# their own chown: a one-off `sudo worker` on a fresh install would otherwise
+# leave them root-owned and the later splunk-user enqueue would fail.
+ensure_state_dirs() {
+    local sub
+    mkdir -p "$STATE_DIR/queue" "$STATE_DIR/inprogress" "$STATE_DIR/done" "$STATE_DIR/failed" 2>/dev/null || true
+    # v2.4.0: state dir + subdirs + worker log are artifacts THIS process
+    # owns - when running as root they must end up splunk-owned (no-op else).
+    : >> "$WORKER_LOG" 2>/dev/null || true
+    worker_root_chown "$STATE_DIR"
+    for sub in queue inprogress "done" failed; do
+        worker_root_chown "$STATE_DIR/$sub"
+    done
+    worker_root_chown "$(dirname "$WORKER_LOG")"
+    worker_root_chown "$WORKER_LOG"
+}
+
+# hec_cfg_escape S -> escape backslash/quote for a curl --config quoted string.
+hec_cfg_escape() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    printf '%s' "$s"
+}
+
+# v2.6.0: optional remote-forwarding auto-discovery (identical policy to the
+# CLI): if no token is configured, look for the app's optional HEC input
+# (bucket_roller_app) in splunk_httpinput's local conf (plaintext token in
+# the stanza; verified on Splunk 9.2). hec_url defaults to
+# https://localhost:8088 (standard HEC port; the collector on management port
+# 8089 answers 401 on 9.2.1 - verified). Skips disabled stanzas.
+discover_hec_from_httpinput() {
+    local conf="$SPLUNK_HOME/etc/apps/splunk_httpinput/local/inputs.conf"
+    [[ -z "$HEC_TOKEN" && -f "$conf" ]] || return 1
+    local stanza
+    stanza="$(awk '
+        /^\[http:\/\/bucket_roller_app\][[:space:]]*$/ { ins=1; next }
+        /^\[/ { ins=0 }
+        ins && /^[[:space:]]*disabled[[:space:]]*=/ { v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); gsub(/[[:space:]]/, "", v); if (v == "1" || v == "True" || v == "true") print "DISABLED"; next }
+        ins && /^[[:space:]]*token[[:space:]]*=/ { v=$0; sub(/^[^=]*=[[:space:]]*/, "", v); gsub(/[[:space:]]/, "", v); print v; exit }
+    ' "$conf" 2>/dev/null)"
+    [[ "$stanza" == "DISABLED" ]] && return 1
+    [[ -n "$stanza" ]] || return 1
+    HEC_TOKEN="$stanza"
+    [[ -n "$HEC_URL" ]] || HEC_URL="https://localhost:8088"
+    worker_log INFO "auto-discovered the optional HEC input 'bucket_roller_app'; remote job-event forwarding enabled (hec_url=${HEC_URL})"
+    return 0
+}
+
+# oneshot_ingest FILE INDEX SOURCETYPE -> 0 when `splunk add oneshot` accepted
+# the file (v2.6.0 DEFAULT ingestion; splunk user, no auth needed).
+oneshot_ingest() {
+    local file="$1" idx="${2:-bucket_roller}" st="${3:-bucket_roller:cli}"
+    local splunk_bin="$SPLUNK_HOME/bin/splunk"
+    [[ -x "$splunk_bin" && -f "$file" ]] || return 1
+    "$splunk_bin" add oneshot "$file" -index "$idx" -sourcetype "$st" >/dev/null 2>&1
+}
+
+# send_hec RUN_ID LEVEL ACTION JOB_ID REQUESTED_VIA MESSAGE [INDEX]
+# Best-effort job-event ingestion. v2.6.0: HEC (configured/discovered) keeps
+# priority as the OPTIONAL remote path - 3 attempts, then give up quietly
+# (worker log stays the truth). The DEFAULT is on-instance `splunk add
+# oneshot`: one call per event; on failure a WARN follows and the worker log
+# remains the source of truth (the worker is a short-lived drain; the CLI
+# owns the persistent spool). The HEC Authorization header goes through
+# curl's --config (stdin), so the token is NOT visible in the process argv.
+send_hec() {
+    local run_id="$1" level="$2" action="$3" job_id="$4" via="$5" msg="$6" idx="${7:-}"
+    # v2.6.0: tag test-mode job events so dashboards can filter them.
+    local tm_slot=""; [[ "$WORKER_TEST_MODE" == "1" ]] && tm_slot=',"test_mode":true'
+    if [[ -z "$HEC_URL" || -z "$HEC_TOKEN" ]]; then
+        # DEFAULT path: on-instance oneshot. One event per call; best effort.
+        local payload file tmpdir="$STATE_DIR/spool"
+        mkdir -p "$tmpdir" 2>/dev/null || tmpdir="/tmp"
+        payload="$(printf '{"time":%d,"host":"%s","index":"%s","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"%s","level":"%s","action":"%s","job_id":"%s","requested_via":"%s","index":"%s","bucket":"","guid":"","message":"%s"%s}}' \
+            "$(date +%s)" \
+            "$(json_escape "${HOSTNAME:-$(hostname 2>/dev/null || echo unknown)}")" \
+            "$(json_escape "$HEC_INDEX")" \
+            "$(json_escape "$run_id")" \
+            "$(json_escape "$level")" \
+            "$(json_escape "$action")" \
+            "$(json_escape "$job_id")" \
+            "$(json_escape "$via")" \
+            "$(json_escape "$idx")" \
+            "$(json_escape "$msg")" \
+            "$tm_slot")"
+        file="$(mktemp "$tmpdir/br_worker_event.XXXXXX" 2>/dev/null)" || return 0
+        printf '%s\n' "$payload" > "$file" 2>/dev/null || { rm -f "$file"; return 0; }
+        if oneshot_ingest "$file" "$HEC_INDEX" "bucket_roller:cli"; then
+            rm -f "$file" 2>/dev/null || true
+        else
+            rm -f "$file" 2>/dev/null || true
+            worker_log WARN "oneshot delivery failed for ${action} (job ${job_id}); worker log remains source of truth"
+        fi
+        return 0
+    fi
+    local payload url attempt delay
+    payload="$(printf '{"time":%d,"host":"%s","index":"%s","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"%s","level":"%s","action":"%s","job_id":"%s","requested_via":"%s","index":"%s","bucket":"","guid":"","message":"%s"%s}}' \
+        "$(date +%s)" \
+        "$(json_escape "${HOSTNAME:-$(hostname 2>/dev/null || echo unknown)}")" \
+        "$(json_escape "$HEC_INDEX")" \
+        "$(json_escape "$run_id")" \
+        "$(json_escape "$level")" \
+        "$(json_escape "$action")" \
+        "$(json_escape "$job_id")" \
+        "$(json_escape "$via")" \
+        "$(json_escape "$idx")" \
+        "$(json_escape "$msg")" \
+        "$tm_slot")"
+    url="${HEC_URL%/}/services/collector/event"
+    delay=1
+    for attempt in 1 2 3; do
+        if {
+            printf 'header = "Authorization: Splunk %s"\n' "$(hec_cfg_escape "$HEC_TOKEN")"
+            printf 'header = "Content-Type: application/json"\n'
+        } | curl -fsS -m 10 --config - \
+            -d "$payload" \
+            "$url" >/dev/null 2>&1; then
+            return 0
+        fi
+        if [[ "$attempt" -lt 3 ]]; then sleep "$delay"; delay=$((delay * 2)); fi
+    done
+    worker_log WARN "HEC delivery failed for ${action} (job ${job_id}); worker log remains source of truth"
+}
+
+# ----------------------------------------------------------------------------
+# Job file handling (re-validation; never trust the queue blindly)
+# ----------------------------------------------------------------------------
+validate_index() {
+    local name="$1" sys
+    if [[ ! "$name" =~ $INDEX_NAME_RE ]]; then return 1; fi
+    [[ "$name" != _* ]] || return 1
+    for sys in "${SYSTEM_INDEXES[@]}"; do
+        [[ "$name" == "$sys" ]] && return 1
+    done
+    return 0
+}
+
+# json_field FILE FIELD -> value of "FIELD":"..." (lightly unescaped), or ""
+json_field() {
+    local file="$1" field="$2"
+    awk -v field="$field" '
+    {
+        key = "\"" field "\":\""
+        i = index($0, key)
+        if (i == 0) { print ""; exit }
+        s = substr($0, i + length(key))
+        out = ""; esc = 0
+        for (j = 1; j <= length(s); j++) {
+            c = substr(s, j, 1)
+            if (esc) { out = out c; esc = 0; continue }
+            if (c == "\\") { esc = 1; continue }
+            if (c == "\"") { print out; exit }
+            out = out c
+        }
+        print out
+    }' "$file"
+}
+
+# job_indexes FILE -> newline-separated raw index tokens from the "indexes" array
+job_indexes() {
+    local file="$1" arr
+    # Extract the raw array contents: "indexes":["a", "b"] -> "a", "b"
+    # (single-line job files; enqueue writes exactly one line).
+    arr="$(sed -n 's/.*"indexes": *\[\([^]]*\)\].*/\1/p' "$file" 2>/dev/null | head -1 || true)"
+    [[ -n "$arr" ]] || return 0
+    printf '%s' "$arr" | tr ',' '\n' | sed 's/["[:space:]]//g' | grep -v '^$' || true
+}
+
+# ----------------------------------------------------------------------------
+# State files
+# ----------------------------------------------------------------------------
+# write_state FILE STATUS EXIT_CODE MESSAGE IDX_CSV REQUESTED_VIA STARTED FINISHED
+write_state() {
+    local file="$1" status="$2" exit_code="$3" message="$4" idx_csv="$5" via="$6" started="$7" finished="$8"
+    local idx_json="" i
+    if [[ -n "$idx_csv" ]]; then
+        local IFS=','
+        for i in $idx_csv; do
+            [[ -n "$i" ]] || continue
+            [[ -n "$idx_json" ]] && idx_json+=", "
+            idx_json+="\"$(json_escape "$i")\""
+        done
+    fi
+    printf '{"job_id":"%s","status":"%s","started_at":%s,"finished_at":%s,"exit_code":%d,"indexes":[%s],"requested_via":"%s","message":"%s"}\n' \
+        "$(json_escape "${JOB_ID_CUR:-unknown}")" \
+        "$(json_escape "$status")" \
+        "${started:-0}" "${finished:-0}" "$exit_code" \
+        "$idx_json" \
+        "$(json_escape "$via")" \
+        "$(json_escape "$message")" > "$file"
+    worker_root_chown "$file"
+}
+
+# ----------------------------------------------------------------------------
+# Locking (same file as the CLI; held ONLY for the queue->inprogress move)
+# ----------------------------------------------------------------------------
+# acquire_pickup_lock -> 0 if held, 1 on timeout/unavailable.
+# Uses flock -w on the same lock file the CLI uses (<app dir>/state/, single
+# location since v2.4.0), so worker pickup and a manual CLI run serialize.
+acquire_pickup_lock() {
+    local lock_dir
+    lock_dir="$(dirname "$LOCK_FILE")"
+    [[ -d "$lock_dir" ]] || mkdir -p "$lock_dir" 2>/dev/null || true
+    [[ -d "$lock_dir" ]] || return 1
+    # shellcheck disable=SC2094  # intentional: read-write fd for flock
+    if ! exec {LOCK_FD}>"$LOCK_FILE"; then
+        return 1
+    fi
+    if flock -w "$LOCK_TIMEOUT" "$LOCK_FD" 2>/dev/null; then
+        LOCK_HELD=1
+        worker_root_chown "$LOCK_FILE"   # v2.4.0: root-run artifact
+        return 0
+    fi
+    # Usable dir but the lock is held: time out rather than silently switching
+    # to a different (non-mutual-exclusive) file.
+    exec {LOCK_FD}>&- || true
+    return 1
+}
+
+release_pickup_lock() {
+    if [[ "$LOCK_HELD" -eq 1 ]]; then
+        flock -u "$LOCK_FD" 2>/dev/null || true
+        exec {LOCK_FD}>&- || true
+        LOCK_HELD=0
+    fi
+}
+
+# ----------------------------------------------------------------------------
+# Job processing
+# ----------------------------------------------------------------------------
+# process_job FILE -> 0 success | 1 failed (job filed) | 2 skipped (left in queue)
+process_job() {
+    local job_file="$1"
+    JOB_ID_CUR="$(basename "$job_file" .json)"
+    local job_id="$JOB_ID_CUR"
+    local run_id
+    run_id="worker-$(date +%s)-$$-${RANDOM}"
+    local started finished rc=0 message=""
+
+    worker_log INFO "job ${job_id}: picked up from ${job_file}"
+
+    # --- extract options (job file is re-validated below; nothing is eval'd) ---
+    local via dry_run roll_wait test_mode test_buckets test_events hec_url hec_token hec_index log_file splunk_home job_splunk_home
+    via="$(json_field "$job_file" requested_via)"; via="${via:-cli}"
+    dry_run="$(grep -o '"dry_run":[a-z]*' "$job_file" 2>/dev/null | head -1 | sed 's/.*://' || true)"
+    roll_wait="$(grep -o '"roll_wait":[0-9]*' "$job_file" 2>/dev/null | head -1 | sed 's/.*://' || true)"
+    [[ "$roll_wait" =~ ^[0-9]+$ ]] || roll_wait=10
+    hec_url="$(json_field "$job_file" hec_url)"
+    hec_token="$(json_field "$job_file" hec_token)"
+    hec_index="$(json_field "$job_file" hec_index)"
+    log_file="$(json_field "$job_file" log_file)"
+
+    # Job-level HEC options win over worker-side defaults for job events.
+    local saved_url="$HEC_URL" saved_token="$HEC_TOKEN" saved_index="$HEC_INDEX"
+    [[ -n "$hec_url" ]] && HEC_URL="$hec_url"
+    [[ -n "$hec_token" ]] && HEC_TOKEN="$hec_token"
+    [[ -n "$hec_index" ]] && HEC_INDEX="$hec_index"
+    # v2.6.0: optional remote-forwarding auto-discovery (Setup-view-created
+    # HEC input). No-op when a token is already configured or none exists.
+    discover_hec_from_httpinput || true
+
+    # v2.6.0: test-mode knobs - re-validate (never trust the queue blindly):
+    # bool truthy parse + integer charset/range; nothing is eval'd. Invalid
+    # values fail the job with a clear message (same pattern as splunk_home).
+    WORKER_TEST_MODE=0
+    test_mode="$(grep -o '"test_mode":[a-z]*' "$job_file" 2>/dev/null | head -1 | sed 's/.*://' || true)"
+    test_buckets="$(grep -o '"test_buckets":[0-9]*' "$job_file" 2>/dev/null | head -1 | sed 's/.*://' || true)"
+    test_events="$(grep -o '"test_events":[0-9]*' "$job_file" 2>/dev/null | head -1 | sed 's/.*://' || true)"
+    if [[ "$test_mode" == "true" ]]; then WORKER_TEST_MODE=1
+    elif [[ -n "$test_mode" && "$test_mode" != "false" ]]; then
+        message="invalid test_mode in job options: '$test_mode'"
+        worker_log ERROR "job ${job_id}: ${message}"
+        send_hec "$run_id" ERROR job_end "$job_id" "$via" "$message"
+        finalize_job "$job_file" failed 2 "$message" "" 0 "$(date +%s)"
+        HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+        return 1
+    fi
+    if [[ $WORKER_TEST_MODE -eq 1 ]]; then
+        local knobs_ok=1
+        { [[ "$test_buckets" =~ ^[1-9][0-9]*$ ]] && (( test_buckets >= 1 && test_buckets <= 50 )); } || knobs_ok=0
+        { [[ "$test_events" =~ ^[1-9][0-9]*$ ]] && (( test_events >= 1 && test_events <= 10000 )); } || knobs_ok=0
+        if [[ $knobs_ok -eq 0 ]]; then
+            message="invalid test knobs in job options: test_buckets='$test_buckets' (want 1..50), test_events='$test_events' (want 1..10000)"
+            worker_log ERROR "job ${job_id}: ${message}"
+            send_hec "$run_id" ERROR job_end "$job_id" "$via" "$message"
+            finalize_job "$job_file" failed 2 "$message" "" 0 "$(date +%s)"
+            HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+            return 1
+        fi
+    fi
+
+    # Job-level Splunk base dir wins over the worker default (the UI/CLI can
+    # choose the base dir per job; empty = use the worker's --splunk-home).
+    job_splunk_home="$(json_field "$job_file" splunk_home)"
+    splunk_home="$SPLUNK_HOME"
+    if [[ -z "$job_splunk_home" ]]; then
+        # v2.6.0 fast-ship: empty job option => worker's own --splunk-home/env
+        # wins when it VALIDATES (explicit operator config); otherwise detect
+        # ON-INSTANCE at job execution (resolve_splunk_home: env/app-relative/
+        # splunkd/defaults) - detection happens where the job RUNS, not on the
+        # enqueueing host; blind default last (CLI errors clearly if wrong).
+        if [[ "${WORKER_SH_FLAGGED:-0}" -eq 1 ]] || validate_splunk_home "$SPLUNK_HOME"; then
+            splunk_home="$SPLUNK_HOME"
+        elif _sh="$(resolve_splunk_home "")"; then
+            splunk_home="${_sh%%$'\t'*}"
+            worker_log INFO "job ${job_id}: splunk_home auto-detected on-instance: ${splunk_home} (${_sh#*$'\t'})"
+        else
+            splunk_home="$SPLUNK_HOME"
+        fi
+    elif [[ -n "$job_splunk_home" ]]; then
+        if [[ "$job_splunk_home" =~ $SPLUNK_HOME_PATH_RE ]] && ! splunk_home_has_dotdot "$job_splunk_home"; then
+            splunk_home="$job_splunk_home"
+        else
+            message="invalid splunk_home in job options: '$job_splunk_home'"
+            worker_log ERROR "job ${job_id}: ${message}"
+            send_hec "$run_id" ERROR job_end "$job_id" "$via" "$message"
+            finalize_job "$job_file" failed 2 "$message" "" 0 "$(date +%s)"
+            HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+            return 1
+        fi
+    fi
+
+    # --- re-validate indexes (allowlist policy, identical to enqueue) ---
+    local -a indexes=()
+    local idx
+    while IFS= read -r idx; do
+        [[ -n "$idx" ]] || continue
+        if ! validate_index "$idx"; then
+            message="index allowlist re-validation failed: '${idx}' is not allowed"
+            worker_log ERROR "job ${job_id}: ${message}"
+            send_hec "$run_id" ERROR job_end "$job_id" "$via" "$message"
+            finalize_job "$job_file" failed 2 "$message" "" 0 "$(date +%s)"
+            HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+            return 1
+        fi
+        indexes+=("$idx")
+    done < <(job_indexes "$job_file")
+
+    if [[ ${#indexes[@]} -eq 0 ]]; then
+        message="job file has no valid indexes"
+        worker_log ERROR "job ${job_id}: ${message}"
+        send_hec "$run_id" ERROR job_end "$job_id" "$via" "$message"
+        finalize_job "$job_file" failed 2 "$message" "" 0 "$(date +%s)"
+        HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+        return 1
+    fi
+
+    started="$(date +%s)"
+    JOB_VIA_CUR="$via"
+    local idx_csv
+    idx_csv="$(printf '%s,' "${indexes[@]}")"; idx_csv="${idx_csv%,}"
+
+    # v2.5.0 delta-fix (sub-second two-worker race): NON-BLOCKING probe of
+    # the MIGRATION lock BEFORE pickup. If another run is mid-migration, do
+    # not move the job at all: return 2 - the job stays in queue/ and the
+    # bounded retry rounds (run_until_quiet) drain it later. NOTE: the probe
+    # must run BEFORE the pickup lock is taken: pickup and the migration
+    # lock are the SAME file and flock() conflicts per open-file-description,
+    # so a probe fd opened while WE hold pickup would always read as "held"
+    # (by ourselves). (Same probe-fd pattern as ensure_splunk_up below.)
+    local pre_probe_rc=0 pre_probe_fd
+    # shellcheck disable=SC2094  # intentional: read-write fd for the probe
+    # (no 2>/dev/null here: on an `exec` builtin a redirection is PERMANENT -
+    # it would kill the shell's stderr for the rest of the run.)
+    if exec {pre_probe_fd}>"$LOCK_FILE"; then
+        flock -n "$pre_probe_fd" 2>/dev/null || pre_probe_rc=1
+        exec {pre_probe_fd}>&- || true
+    fi
+    if [[ "$pre_probe_rc" -ne 0 ]]; then
+        HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+        worker_log WARN "job ${job_id}: migration lock (${LOCK_FILE}) held by another run before pickup; job stays in queue/ (a later drain round picks it up)"
+        send_hec "$run_id" WARN job_step "$job_id" "$via" "migration lock held before pickup; job stays in queue/"
+        return 2
+    fi
+
+    # v2.5.0 review-polish: job_start fires only AFTER the lock probe passes
+    # (a skip round must not emit a job_start it never honors - and retry
+    # rounds would otherwise duplicate it).
+    send_hec "$run_id" INFO job_start "$job_id" "$via" "job accepted; indexes=${idx_csv}" "${indexes[0]}"
+
+    # --- take the shared lock only for the queue->inprogress move ---
+    if ! acquire_pickup_lock; then
+        HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+        message="could not acquire ${LOCK_FILE} within ${LOCK_TIMEOUT}s; job left in queue"
+        worker_log WARN "job ${job_id}: ${message}"
+        send_hec "$run_id" WARN job_step "$job_id" "$via" "$message"
+        return 2
+    fi
+    local inprogress_file="$STATE_DIR/inprogress/${job_id}.json"
+    mkdir -p "$STATE_DIR/inprogress" 2>/dev/null || true
+    worker_root_chown "$STATE_DIR/inprogress"
+    # Re-check the job file UNDER the lock: a concurrent worker (legacy
+    # --daemon overlap, two auto-spawns racing) may have taken it between our
+    # queue scan and the lock. Never continue with a stale job file.
+    if [[ ! -f "$job_file" ]]; then
+        release_pickup_lock
+        worker_log INFO "job ${job_id}: vanished from queue (concurrent worker picked it up); skipping"
+        return 3
+    fi
+    # v2.5.0 review-polish: CHECK the queue->inprogress mv. drain_once calls
+    # process_job under an errexit-exempt "|| job_rc=$?" guard, so an
+    # unchecked failing mv here would go SILENT: job_file would point at a
+    # nonexistent path, the CLI would run anyway, finalize's mv would fail
+    # silently and the job file would STAY in queue/ -> next_job re-finds it
+    # -> unbounded loop with repeated splunk stop/start. On failure: WARN +
+    # rc 2 (the bounded LOCK_BLOCKED-style path; the job stays in queue/).
+    if ! mv "$job_file" "$inprogress_file" 2>/dev/null; then
+        release_pickup_lock
+        HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+        worker_log WARN "job ${job_id}: could not move the job file into inprogress/ (${inprogress_file}); job stays in queue/ - check writability of ${STATE_DIR}/inprogress (BUCKET_ROLLER_STATE_DIR / --state-dir escape hatch)"
+        send_hec "$run_id" WARN job_step "$job_id" "$via" "queue->inprogress move failed; job stays in queue/"
+        return 2
+    fi
+    worker_root_chown "$inprogress_file"
+    release_pickup_lock
+    job_file="$inprogress_file"
+    send_hec "$run_id" INFO job_step "$job_id" "$via" "job moved to inprogress"
+
+    # --- invoke the CLI non-interactively (argv array; no eval/shell string) ---
+    local -a cli_args=(--yes --roll-wait "$roll_wait")
+    # v2.6.0: empty (auto-detect) => flag omitted; CLI resolves on-instance.
+    if [[ -n "$splunk_home" ]]; then cli_args+=(--splunk-home "$splunk_home"); fi
+    if [[ "$dry_run" == "true" ]]; then cli_args+=(--dry-run); fi
+    # v2.6.0: test-mode jobs seed synthetic data instead of migrating.
+    if [[ $WORKER_TEST_MODE -eq 1 ]]; then
+        cli_args+=(--test-mode --test-buckets "$test_buckets" --test-events "$test_events")
+    fi
+    for idx in "${indexes[@]}"; do cli_args+=(--index "$idx"); done
+    [[ -n "$log_file" ]] && cli_args+=(--log-file "$log_file")
+    cli_args+=(--lock-file "$LOCK_FILE")
+    # Audit provenance (v2.2.0): pass the job's requested_via/job_id down so
+    # the CLI's run events correlate with the queue job in the audit trail.
+    cli_args+=(--requested-via "$via" --job-id "$job_id")
+
+    worker_log INFO "job ${job_id}: running ${CLI_BIN} ${cli_args[*]}"
+    set +e
+    "$CLI_BIN" "${cli_args[@]}"
+    rc=$?
+    set -e
+    send_hec "$run_id" INFO job_step "$job_id" "$via" "CLI finished with exit code ${rc}"
+
+    # restore HEC defaults
+    HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+
+    # v2.5.0 delta-fix (sub-second two-worker race, part 2): a NON-ZERO CLI
+    # exit while the migration lock is held by ANOTHER run means we LOST the
+    # flock race in the pickup-release -> CLI-flock window - that is lock
+    # contention, NOT a migration failure. Requeue the job (inprogress ->
+    # queue/) instead of mislabeling it failed/. Bounded: rc 2 makes
+    # drain_once stop the round and run_until_quiet's round cap prevents a
+    # hot loop; the pre-pickup probe above catches the common case earlier.
+    if [[ $rc -ne 0 ]]; then
+        local cont_probe_rc=0 cont_probe_fd
+        # shellcheck disable=SC2094  # intentional: read-write fd for the probe
+        # (no 2>/dev/null on the exec builtin: redirections there are PERMANENT.)
+        if exec {cont_probe_fd}>"$LOCK_FILE"; then
+            flock -n "$cont_probe_fd" 2>/dev/null || cont_probe_rc=1
+            exec {cont_probe_fd}>&- || true
+        fi
+        if [[ $cont_probe_rc -ne 0 ]]; then
+            # v2.5.0 review-polish: a FAILED requeue mv must not be silent -
+            # the job file would be orphaned in inprogress/ (drain_once's rc-2
+            # path then leaves it there; manual recovery = mv it back).
+            if mv "$job_file" "$STATE_DIR/queue/${job_id}.json" 2>/dev/null; then
+                worker_log WARN "job ${job_id}: CLI exited ${rc} while the migration lock is held by another run - requeued to queue/ (lock contention, NOT a migration failure)"
+            else
+                worker_log WARN "job ${job_id}: CLI exited ${rc} while the migration lock is held by another run, but the requeue FAILED - the job file is ORPHANED at ${job_file}; recover manually: mv '${job_file}' '${STATE_DIR}/queue/${job_id}.json'"
+            fi
+            send_hec "$run_id" WARN job_step "$job_id" "$via" "lock contention detected post-run; job requeued to queue/"
+            return 2
+        fi
+    fi
+
+    finished="$(date +%s)"
+    if [[ "$rc" -eq 0 ]]; then
+        message="migration completed successfully"
+        worker_log INFO "job ${job_id}: done (exit 0)"
+        send_hec "$run_id" INFO job_end "$job_id" "$via" "${message}; exit_code=0" "${indexes[0]}"
+        finalize_job "$job_file" "done" 0 "$message" "$idx_csv" "$started" "$finished"
+        return 0
+    fi
+
+    message="CLI exited with code ${rc}"
+    worker_log ERROR "job ${job_id}: failed (${message})"
+    # SAFETY net: the CLI's EXIT trap restarts Splunk after any stop; verify
+    # anyway for failed non-dry-run jobs and start Splunk if it is down.
+    if [[ "$dry_run" != "true" ]]; then
+        ensure_splunk_up "$job_id" "$splunk_home"
+    fi
+    send_hec "$run_id" ERROR job_end "$job_id" "$via" "${message}; Splunk-up check performed" "${indexes[0]}"
+    finalize_job "$job_file" failed "$rc" "$message" "$idx_csv" "$started" "$finished"
+    return 1
+}
+
+# ensure_splunk_up JOB_ID [SPLUNK_HOME] - start Splunk if it is not running
+# (best effort). Runs as the splunk user in the standard case (direct exec);
+# falls back to su. SPLUNK_HOME defaults to the worker's --splunk-home; jobs
+# may carry their own splunk_home option.
+ensure_splunk_up() {
+    local job_id="$1" splunk_home="${2:-$SPLUNK_HOME}"
+    local splunk_bin="$splunk_home/bin/splunk" running=0
+    worker_log INFO "job ${job_id}: verifying Splunk is up after a failed run"
+    # SAFETY PROBE: never touch Splunk while another bucket-roller run holds
+    # the migration lock - that run may be MID-RENAME (Splunk is deliberately
+    # down); starting it now would break the core safety guarantee. Probe the
+    # same lock file the CLI uses (non-blocking).
+    local probe_rc=0 probe_fd
+    # shellcheck disable=SC2094  # intentional: read-write fd for the probe
+    if exec {probe_fd}>"$LOCK_FILE"; then
+        flock -n "$probe_fd" 2>/dev/null || probe_rc=1
+        exec {probe_fd}>&- || true
+    fi
+    if [[ "$probe_rc" -ne 0 ]]; then
+        worker_log WARN "job ${job_id}: migration lock (${LOCK_FILE}) is held by another run - NOT touching Splunk (it may be mid-rename); the run owning the lock restores Splunk via its own EXIT trap"
+        return 0
+    fi
+    if [[ "$(id -un)" == "$SPLUNK_USER" ]]; then
+        "$splunk_bin" status >/dev/null 2>&1 && running=1
+    else
+        su - "$SPLUNK_USER" -c "$splunk_bin status" >/dev/null 2>&1 && running=1
+    fi
+    if [[ "$running" -eq 1 ]]; then
+        worker_log INFO "job ${job_id}: Splunk is running"
+        return 0
+    fi
+    worker_log WARN "job ${job_id}: Splunk is NOT running; attempting start"
+    local started=0
+    if [[ "$(id -un)" == "$SPLUNK_USER" ]]; then
+        "$splunk_bin" start >/dev/null 2>&1 && started=1
+    else
+        su - "$SPLUNK_USER" -c "$splunk_bin start" >/dev/null 2>&1 && started=1
+    fi
+    if [[ "$started" -eq 1 ]]; then
+        worker_log INFO "job ${job_id}: Splunk started"
+    else
+        worker_log ERROR "job ${job_id}: could not start Splunk - manual intervention required: su - $SPLUNK_USER -c '$splunk_bin start'"
+    fi
+}
+
+# blank_hec_token FILE - replace options.hec_token with "" in a job JSON.
+# Terminal files (done/, failed/) must not persist the token in plaintext.
+# Safe sed blanking is guaranteed by the enqueue-side token charset policy
+# (no escaped quotes can occur inside the token value).
+blank_hec_token() {
+    local file="$1" tmp
+    [[ -f "$file" ]] || return 0
+    tmp="${file}.blank.$$"
+    if sed -E 's/("hec_token"[[:space:]]*:[[:space:]]*")[^"]*(")/\1\2/' "$file" > "$tmp" 2>/dev/null; then
+        chmod 0600 "$tmp" 2>/dev/null || true
+        mv "$tmp" "$file"
+    else
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+}
+
+# finalize_job JOB_FILE STATUS EXIT_CODE MESSAGE IDX_CSV [STARTED] [FINISHED]
+finalize_job() {
+    local job_file="$1" status="$2" exit_code="$3" message="$4" idx_csv="$5"
+    local started="${6:-$(date +%s)}" finished="${7:-$(date +%s)}"
+    local destdir="$STATE_DIR/$status"
+    mkdir -p "$destdir" 2>/dev/null || true
+    worker_root_chown "$destdir"
+    # Blank any HEC token BEFORE the job file lands in a terminal directory.
+    blank_hec_token "$job_file"
+    mv "$job_file" "$destdir/" 2>/dev/null || true
+    worker_root_chown "$destdir/$(basename "$job_file")"
+    write_state "$destdir/${JOB_ID_CUR}.state.json" "$status" "$exit_code" "$message" "$idx_csv" "$JOB_VIA_CUR" "$started" "$finished"
+    worker_log INFO "job ${JOB_ID_CUR}: state written to ${destdir}/${JOB_ID_CUR}.state.json (status=${status})"
+}
+
+# ----------------------------------------------------------------------------
+# Drain loops
+# ----------------------------------------------------------------------------
+# next_job -> oldest pending job file path (queue names start with epoch), or 1
+next_job() {
+    local f
+    for f in "$STATE_DIR"/queue/*.json; do
+        [[ -f "$f" ]] || continue
+        printf '%s\n' "$f"
+        return 0
+    done
+    return 1
+}
+
+# v2.5.0 drain bookkeeping (set by drain_once, consumed by run_until_quiet):
+DRAINED_COUNT=0
+LOCK_BLOCKED=0
+# Quiet-period recheck: after the last job, sleep QUIET_SECS and re-scan so
+# a job enqueued DURING the drain is still caught by this instance.
+QUIET_SECS="${BUCKET_ROLLER_QUIET_SECS:-5}"
+# Lock-held bounded retry: each round waits up to LOCK_TIMEOUT on the flock;
+# after LOCK_WAIT_MAX rounds we give up and leave the jobs in queue/ (a later
+# enqueue or a manual --once run drains them). Nothing stays resident.
+LOCK_WAIT_MAX="${BUCKET_ROLLER_LOCK_WAIT_MAX:-12}"
+
+drain_once() {
+    local job job_rc n=0
+    DRAINED_COUNT=0
+    LOCK_BLOCKED=0
+    while job="$(next_job)"; do
+        JOB_VIA_CUR="$(json_field "$job" requested_via)"
+        # NOTE the "|| job_rc=$?" form: process_job re-enables errexit after
+        # its CLI section (set +e / set -e around the invocation), so a plain
+        # `process_job; job_rc=$?` would let ERRExit fire on a non-zero
+        # RETURN and kill the whole drain before job_rc is captured (latent
+        # bug: a failed job used to abort the loop). The "||" list is
+        # errexit-exempt and captures the status.
+        set +e
+        job_rc=0
+        process_job "$job" || job_rc=$?
+        set -e
+        case "$job_rc" in
+            0) : ;;
+            1) worker_log WARN "job processing failed (see state file)" ;;
+            2) worker_log WARN "lock unavailable; stopping this drain round (run_until_quiet decides whether to retry)"
+               LOCK_BLOCKED=1
+               break ;;
+            3) worker_log INFO "job skipped (taken by a concurrent worker); continuing drain" ;;
+        esac
+        n=$((n + 1))
+    done
+    DRAINED_COUNT=$n
+    [[ "$n" -gt 0 ]] && worker_log INFO "drain round complete: ${n} job(s) processed"
+    return 0
+}
+
+# run_until_quiet - the --once mode (v2.5.0 auto-spawn): drain until the
+# queue is QUIET, then exit.
+#   - lock held (a CLI migration is running): bounded retry rounds so a job
+#     enqueued mid-migration is drained by THIS instance instead of being
+#     orphaned; if the cap is reached the jobs stay in queue/ (never lost -
+#     the next enqueue or a manual --once run picks them up).
+#   - two consecutive empty rounds (QUIET_SECS apart) => truly quiet => exit.
+run_until_quiet() {
+    local quiet_rounds=0 lock_attempts=0
+    while :; do
+        drain_once
+        if [[ $LOCK_BLOCKED -eq 1 ]]; then
+            lock_attempts=$((lock_attempts + 1))
+            if [[ $lock_attempts -ge "$LOCK_WAIT_MAX" ]]; then
+                worker_log INFO "lock still held after ${lock_attempts} round(s); leaving remaining jobs in queue/ (a later enqueue or a manual --once run drains them)"
+                return 0
+            fi
+            worker_log INFO "lock held (migration in progress?); retry round ${lock_attempts}/${LOCK_WAIT_MAX} in 5s"
+            sleep 5
+            continue
+        fi
+        lock_attempts=0
+        if [[ $DRAINED_COUNT -eq 0 ]]; then
+            quiet_rounds=$((quiet_rounds + 1))
+            if [[ $quiet_rounds -ge 2 ]]; then
+                return 0
+            fi
+            worker_log INFO "queue empty; quiet-period recheck in ${QUIET_SECS}s"
+            sleep "$QUIET_SECS"
+            continue
+        fi
+        quiet_rounds=0
+    done
+}
+
+main() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --state-dir)       [[ $# -ge 2 ]] || { echo "ERROR: --state-dir requires a value" >&2; exit 2; };       STATE_DIR="$2"; shift ;;
+            --state-dir=*)     STATE_DIR="${1#*=}" ;;
+            --lock-file)       [[ $# -ge 2 ]] || { echo "ERROR: --lock-file requires a value" >&2; exit 2; };       LOCK_FILE="$2"; shift ;;
+            --lock-file=*)     LOCK_FILE="${1#*=}" ;;
+            --cli-bin)         [[ $# -ge 2 ]] || { echo "ERROR: --cli-bin requires a value" >&2; exit 2; };         CLI_BIN="$2"; shift ;;
+            --cli-bin=*)       CLI_BIN="${1#*=}" ;;
+            --splunk-home)     [[ $# -ge 2 ]] || { echo "ERROR: --splunk-home requires a value" >&2; exit 2; };     SPLUNK_HOME="$2"; WORKER_SH_FLAGGED=1; shift ;;
+            --splunk-home=*)   SPLUNK_HOME="${1#*=}"; WORKER_SH_FLAGGED=1 ;;
+            --interval)        [[ $# -ge 2 ]] || { echo "ERROR: --interval requires a value" >&2; exit 2; };         INTERVAL="$2"; shift ;;
+            --interval=*)      INTERVAL="${1#*=}" ;;
+            --lock-timeout)    [[ $# -ge 2 ]] || { echo "ERROR: --lock-timeout requires a value" >&2; exit 2; };     LOCK_TIMEOUT="$2"; shift ;;
+            --lock-timeout=*)  LOCK_TIMEOUT="${1#*=}" ;;
+            --hec-url)         [[ $# -ge 2 ]] || { echo "ERROR: --hec-url requires a value" >&2; exit 2; };          HEC_URL="$2"; shift ;;
+            --hec-url=*)       HEC_URL="${1#*=}" ;;
+            --hec-token)       [[ $# -ge 2 ]] || { echo "ERROR: --hec-token requires a value" >&2; exit 2; };        HEC_TOKEN="$2"; shift ;;
+            --hec-token=*)     HEC_TOKEN="${1#*=}" ;;
+            --hec-index)       [[ $# -ge 2 ]] || { echo "ERROR: --hec-index requires a value" >&2; exit 2; };        HEC_INDEX="$2"; shift ;;
+            --hec-index=*)     HEC_INDEX="${1#*=}" ;;
+            --once)            MODE="once" ;;
+            --daemon)          MODE="daemon" ;;
+            --quiet-secs)      [[ $# -ge 2 ]] || { echo "ERROR: --quiet-secs requires a value" >&2; exit 2; }; QUIET_SECS="$2"; shift ;;
+            --quiet-secs=*)    QUIET_SECS="${1#*=}" ;;
+            --lock-wait-max)   [[ $# -ge 2 ]] || { echo "ERROR: --lock-wait-max requires a value" >&2; exit 2; }; LOCK_WAIT_MAX="$2"; shift ;;
+            --lock-wait-max=*) LOCK_WAIT_MAX="${1#*=}" ;;
+            --print-app-dir|--print-tool-dir) printf '%s\n' "$APP_ROOT"; exit 0 ;;
+            # Robust header extraction: print comment/blank lines from line 2
+            # until the FIRST code line (v2.5.0 review-polish: no fragile
+            # hard-coded end range; the bound is "first non-comment line").
+            -h|--help)         awk 'FNR>1 { if ($0 ~ /^#/ || $0 ~ /^[[:space:]]*$/) { sub(/^#[[:space:]]?/, ""); print; next } exit }' "$0"; exit 0 ;;
+            *)                 echo "ERROR: unknown option '$1'" >&2; exit 2 ;;
+        esac
+        shift
+    done
+
+    WORKER_LOG="$APP_ROOT/log/worker.log"
+
+    # No root requirement: the standard deployment runs this as the `splunk`
+    # user (splunk owns its instance; renames preserve ownership). Root is only
+    # used via the CLI's optional --as-root path; IF this worker runs as root,
+    # the state/log artifacts it creates or moves are chowned to splunk (v2.4.0
+    # auto-chown rule, see worker_root_chown).
+
+    [[ -x "$CLI_BIN" ]] || { echo "ERROR: CLI not found or not executable: $CLI_BIN (use --cli-bin)" >&2; exit 1; }
+    [[ "$INTERVAL" =~ ^[0-9]+$ ]] || { echo "ERROR: --interval must be a non-negative integer" >&2; exit 2; }
+    [[ "$QUIET_SECS" =~ ^[0-9]+$ ]] || { echo "ERROR: --quiet-secs must be a non-negative integer" >&2; exit 2; }
+    [[ "$LOCK_WAIT_MAX" =~ ^[0-9]+$ ]] || { echo "ERROR: --lock-wait-max must be a non-negative integer" >&2; exit 2; }
+    # v2.5.0 delta-fix: an unwritable state tree fails the job moves later on
+    # (and the log dir may be unwritable too) - surface it ONCE at startup as
+    # a WARN with the escape hatch, then proceed best-effort (current
+    # behaviour otherwise).
+    if [[ ! -w "$STATE_DIR" || ! -w "$(dirname "$STATE_DIR")" ]]; then
+        worker_log WARN "state dir ${STATE_DIR} (or its parent) is not writable by $(id -un) - queue moves will fail; set BUCKET_ROLLER_STATE_DIR (or --state-dir) to a writable location, or fix ownership/permissions of the app folder"
+    fi
+    ensure_state_dirs
+
+    worker_log INFO "worker starting (mode=${MODE}, state_dir=${STATE_DIR}, cli=${CLI_BIN})"
+    if [[ "$MODE" == "daemon" ]]; then
+        while :; do
+            drain_once
+            sleep "$INTERVAL"
+        done
+    else
+        run_until_quiet
+    fi
+}
+
+# Source guard: only run main() when executed, never when sourced.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

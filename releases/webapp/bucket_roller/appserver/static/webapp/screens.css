@@ -1,0 +1,108 @@
+/* calaguard · bucket roller — per-screen styles (screens.css).
+   Ported verbatim from the approved mockups' <style> blocks
+   (/tmp/opencode/sbr-concepts/{migration,progress,history,audit,setup}.html),
+   merged and scoped under body[data-screen=...] where a block re-declares a
+   shared app.css rule (.kv padding on progress; .scroll on history). */
+
+/* ---------- start migration (migration.html) ---------- */
+.row{display:grid;grid-template-columns:26px minmax(180px,1.2fr) 120px 100px auto;align-items:center;
+  gap:12px;padding:12px 4px;border-bottom:1px solid rgba(194,179,191,.07)}
+.row:last-child{border-bottom:none}
+.row.head{padding:6px 4px 10px;border-bottom:1px solid rgba(194,179,191,.12);
+  font-family:var(--mono);font-size:13px;color:var(--dim);letter-spacing:.09em;text-transform:uppercase}
+.row .nm{font-family:var(--mono);font-size:15px;color:var(--ink)}
+.row .lg,.row .gb{font-family:var(--mono);font-size:14px;color:var(--muted)}
+.row .gb{text-align:right}
+.row .tag{justify-self:end}
+input[type=checkbox]{appearance:none;-webkit-appearance:none;width:17px;height:17px;border-radius:5px;
+  border:1.5px solid rgba(194,179,191,.4);background:rgba(250,248,247,.05);cursor:pointer;position:relative}
+input[type=checkbox]:checked{background:linear-gradient(180deg,#e0602f,#c9202a);border-color:transparent}
+input[type=checkbox]:checked::after{content:"";position:absolute;left:5px;top:1.5px;width:4px;height:8px;
+  border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+input[type=checkbox]:indeterminate{background:rgba(216,35,42,.18);border-color:rgba(216,35,42,.55)}
+input[type=checkbox]:indeterminate::after{content:"";position:absolute;left:3px;top:6.5px;width:9px;height:2px;
+  background:#e0666b;border-radius:1px}
+.guard p{font-size:15px;line-height:25px;color:rgba(224,102,107,.92);max-width:70ch}
+.guard .fn{font-family:var(--mono);font-size:13px;color:var(--dim);margin-top:10px;letter-spacing:.05em}
+.guard .kv{margin-top:14px;padding-top:6px;border-top:1px solid rgba(216,35,42,.18)}
+.act{display:flex;flex-direction:column;gap:14px;align-items:flex-start}
+.act .sel{font-family:var(--mono);font-size:14px;color:var(--muted);letter-spacing:.04em}
+.act .sel b{color:var(--ink);font-weight:600}
+.act .meta{font-family:var(--mono);font-size:14px;color:var(--muted);line-height:22px;letter-spacing:.04em}
+
+/* ---------- in flight (progress.html) ---------- */
+.gauge{display:flex;align-items:center;gap:28px}
+.gauge svg{width:210px;height:210px;flex:none}
+.gauge .num{font-size:64px;font-weight:700;letter-spacing:-.03em;line-height:.9;font-variant-numeric:tabular-nums}
+.gauge .cap{font-family:var(--mono);font-size:13px;color:var(--dim);letter-spacing:.09em;text-transform:uppercase;margin-top:10px}
+.gauge .sub{font-size:15px;color:var(--muted);margin-top:14px;line-height:24px}
+body[data-screen="progress"] .kv{padding:9px 0}
+.meter{height:8px;border-radius:6px;background:rgba(194,179,191,.12);overflow:hidden;margin:10px 0 8px}
+.meter i{display:block;height:100%;width:7.2%;border-radius:6px;
+  background:linear-gradient(90deg,var(--brand-text),var(--ember));animation:grow 1.6s cubic-bezier(.25,.8,.3,1) .4s backwards}
+@keyframes grow{from{width:0}}
+.mlab{display:flex;justify-content:space-between;font-family:var(--mono);font-size:13px;color:var(--dim)}
+.flow{display:flex;align-items:center;gap:14px;font-family:var(--mono);font-size:15px}
+.flow .n{font-size:30px;font-weight:700;letter-spacing:-.02em;color:var(--ink)}
+.flow .arrow{color:var(--brand-text)}
+.flow .l{font-size:13px;color:var(--dim);letter-spacing:.09em;text-transform:uppercase}
+@keyframes gsweep{from{stroke-dashoffset:527.8}to{stroke-dashoffset:489.8}} /* 7.2% of 527.8 */
+
+/* ---------- shared filter row (history.html + audit.html) ---------- */
+.frow{display:flex;gap:10px;align-items:center;margin-bottom:14px}
+.frow .sp{margin-left:auto;font-family:var(--mono);font-size:13px;color:var(--dim)}
+
+/* ---------- run history (history.html) ---------- */
+#spark{width:100%;height:120px;display:block}
+#spark path.ln{fill:none;stroke:rgba(205,184,200,.55);stroke-width:1.6;stroke-linecap:round;
+  stroke-dashoffset:0;animation:drawsp 7s ease-in-out .3s backwards}
+#spark path.ln2{fill:none;stroke:rgba(140,90,128,.5);stroke-width:1.2;stroke-dasharray:5 6;
+  stroke-dashoffset:0;animation:drawsp2 7s ease-in-out .5s backwards}
+@keyframes drawsp{from{stroke-dashoffset:1300}to{stroke-dashoffset:0}}
+@keyframes drawsp2{from{stroke-dashoffset:1300;opacity:0}to{stroke-dashoffset:0;opacity:1}}
+.legend{display:flex;gap:18px;font-family:var(--mono);font-size:13px;color:var(--dim);letter-spacing:.06em;margin-top:8px}
+.legend i{display:inline-block;width:18px;height:0;border-top:2px solid rgba(205,184,200,.55);vertical-align:middle;margin-right:6px}
+.legend i.b{border-top-style:dashed;border-color:rgba(140,90,128,.6)}
+body[data-screen="history"] .scroll{max-height:368px}
+body[data-screen="history"] .wrap{padding-bottom:64px}
+
+/* ---------- audit (audit.html) ---------- */
+#console{max-height:520px}
+.stats .kv{display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid rgba(194,179,191,.07);
+  font-family:var(--mono);font-size:14px}
+.stats .kv:last-child{border-bottom:none}
+.stats .k{color:var(--dim)} .stats .v{color:var(--ink)}
+
+/* ---------- setup (setup.html) ---------- */
+.statusline{display:flex;align-items:center;gap:10px;font-family:var(--mono);font-size:14px;
+  color:var(--muted);border:1px solid rgba(194,179,191,.14);border-radius:10px;padding:10px 14px;
+  background:rgba(8,3,7,.5);margin-top:14px}
+.statusline .ic{color:var(--brand-text)}
+.statusline.done{border-color:rgba(29,115,72,.4)}
+.statusline.done .ic{color:#4caf7d}
+.btnrow{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
+ul.tech{list-style:none;font-size:15px;color:var(--muted);line-height:26px}
+ul.tech li{padding-left:20px;position:relative;margin-bottom:4px}
+ul.tech li::before{content:"·";position:absolute;left:6px;color:var(--brand-text)}
+ul.tech b{color:var(--ink)}
+ul.tech code{font-family:var(--mono);font-size:14px;color:var(--brand-text)}
+.paths td:first-child{color:var(--ink)}
+
+/* ---------- overview art screen (void.html) ---------- */
+/* shell deviation: the mockup's art page has no nav band; the SPA shell keeps
+   #nav on every route and is the ONLY chrome - the mockup's own fixed art
+   header (wordmark line) is not rendered by the overview screen (v2.9.2:
+   stacking both showed two wordmarks live). Stats/labels/#recent below are
+   independently positioned, so they need no offset for the removed header. */
+#recent{position:fixed;right:64px;top:57%;z-index:5;width:540px;pointer-events:none;
+  background:rgba(8,3,8,.58);padding:12px 16px;border-radius:14px}
+#recent .rh{font-family:var(--mono);font-size:13px;color:var(--dim);letter-spacing:.1em;text-transform:uppercase;margin-bottom:10px;
+  text-shadow:0 1px 10px rgba(6,2,6,.95)}
+#recent .ev{font-family:var(--mono);font-size:14px;color:var(--muted);line-height:26px;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;opacity:0;animation:evin .7s cubic-bezier(.2,.8,.3,1) forwards;
+  text-shadow:0 1px 10px rgba(6,2,6,.95),0 0 3px rgba(6,2,6,.9)}
+#recent .ev .t{color:var(--dim)}
+#recent .ev .lv-ok{color:var(--ink)} #recent .ev .lv-info{color:var(--brand-text)} #recent .ev .lv-warn{color:var(--ember)}
+#recent .ev .r{color:var(--dim)}
+@keyframes evin{from{opacity:0;transform:translateX(18px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion: reduce){#recent .ev{opacity:1}}

@@ -1,0 +1,15 @@
+# Bucket Roller: default access permissions (v2.6.0 fix).
+#
+# WHY this file ships: live lab repro 2026-12-10 (Splunk 9.2.1, akasplunk):
+# an app WITHOUT metadata/default.meta loads fine for views (dashboards
+# render) but splunkd's search pipeline NEVER registers its commands.conf
+# stanzas - "| <cmd>" dies with SEARCHFACTORY:UNKNOWN_OP (or silently falls
+# back to a built-in command sharing the name prefix). Adding a minimal
+# default.meta made the very same commands register and execute on the next
+# restart. House rule from now on: every app in this repo ships default.meta.
+#
+# ACL rationale: all objects readable by any authenticated user (the views +
+# search commands are operator tooling); writes restricted to admin/power.
+[]
+access = read : [ * ], write : [ admin, power ]
+export = system

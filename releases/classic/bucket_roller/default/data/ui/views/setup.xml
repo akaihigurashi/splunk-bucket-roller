@@ -1,0 +1,142 @@
+<form version="1.1" label="Bucket Roller Setup" restartKeyNone="true">
+  <!-- v2.6.0: UI-only setup (steer 4) - ZERO manual file edits. The buttons
+       drive the browser session's REST; the SPL snippet below runs the very
+       same actions on-instance via the brsetup search command
+       (the no-JS path - Splunk 9.2 strips <script> from Simple XML panels,
+       verified live). Branding via the inline <style> @import channel (see
+       overview.xml note) + aubergine band.
+     v2.7.0: HEC removed from the UI per user decision 2026-12-10 - the
+       create_hec button/link/status/SPL line are gone. HEC remote forwarding
+       remains fully available via CLI/SPL (advanced): the hec-url / hec-token
+       CLI flags, brsetup -action create_hec, worker token auto-discovery -
+       all code untouched, discoverable from docs/app.md + CHANGELOG only. -->
+  <row>
+    <panel>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <div class="br-nav" role="navigation" aria-label="Bucket Roller">
+          <a class="br-nav-brand" href="/app/bucket_roller/overview" aria-label="calaguard">
+            <img class="br-nav-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          </a>
+          <div class="br-nav-pills">
+            <a class="br-nav-pill" href="/app/bucket_roller/overview">overview</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/start_migration">start migration</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/migration_progress">progress</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/run_history">run history</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/audit">audit</a>
+            <a class="br-nav-pill active" href="/app/bucket_roller/setup">setup</a>
+          </div>
+          <div class="br-nav-meta">
+            <span class="br-nav-version">v3.0.1</span>
+            <a class="br-nav-home" href="/en-US">splunk home</a>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>1. Install the app</title>
+      <html>
+        <p>Copy the <code>bucket_roller/</code> folder from the repository to
+        <code>$SPLUNK_HOME/etc/apps/</code> on your search head (the folder is named exactly
+        what it becomes: <code>$SPLUNK_HOME/etc/apps/bucket_roller</code>; or deploy
+        it via bundle), then restart Splunk. The app appears in the Apps list as
+        <strong>Bucket Roller</strong>. That is the ONLY manual step.</p>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>2. Create the indexes</title>
+      <html>
+        <div id="br-setup">
+          <p>This app ships <strong>no index definitions</strong>. Create them here -
+          no config files, no tokens to copy. What each action does, one line each:</p>
+          <div class="br-optgroup">
+            <h4>read-only (safe)</h4>
+            <ul class="br-opts">
+              <li><code class="br-mono">status</code> - the default action: shows whether both indexes exist.</li>
+              <li><code class="br-mono">detect</code> - resolves the Splunk base dir (table below).</li>
+            </ul>
+          </div>
+          <div class="br-optgroup">
+            <h4>creates (idempotent)</h4>
+            <ul class="br-opts">
+              <li><code class="br-mono">create_indexes</code> - creates <code class="br-mono">bucket_roller</code> + <code class="br-mono">bucket_roller_snapshot</code> if missing. On an indexer cluster, create via your cluster process so the definition reaches all peers.</li>
+            </ul>
+          </div>
+          <p>
+            <button type="button" id="br-setup-indexes" class="br-cta">Create bucket_roller + bucket_roller_snapshot indexes</button>
+          </p>
+          <p id="br-setup-status-indexes" class="br-status br-info"><span class="br-icon">(i)</span><span>The result of the last create_indexes run appears here.</span></p>
+          <p class="br-hint">No-JS route (this build strips &lt;script&gt;, so the buttons above
+          may not respond): click an action link below - it opens the same command in a
+          search - or run the SPL directly (same actions as the splunk user on the instance):</p>
+          <p>
+            <a class="br-btn-secondary" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20create_indexes">run create_indexes in search</a>
+            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20status">run status in search</a>
+            <a class="br-btn-secondary" style="margin-left:8px;" href="/en-US/app/search/search?q=%7C%20brsetup%20-action%20detect">run detect in search</a>
+          </p>
+          <pre class="br-mono">| brsetup -action status
+| brsetup -action create_indexes
+| brsetup -action detect</pre>
+          <script src="/static/app/bucket_roller/js/setup.js"></script>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Detected Splunk base dir (server-side, refreshed on load)</title>
+      <table>
+        <search>
+          <query>| brsetup -action detect</query>
+          <earliest>0</earliest>
+          <latest></latest>
+        </search>
+        <option name="drilldown">none</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>3. That's it - the worker auto-spawns</title>
+      <html>
+        <p>The app folder is the whole product: no <code>/opt</code> tool dir,
+        no systemd unit, no cron. Runtime files (<code>conf/</code>,
+        <code>log/</code>, <code>state/</code>) are created under
+        <code>$SPLUNK_HOME/etc/apps/bucket_roller/</code> on first run. When a
+        job is queued (Start Migration view, <code>| brqueue</code>,
+        or a manual enqueue), a detached ONE-SHOT worker is auto-spawned - it
+        drains the queue and exits; nothing stays resident.</p>
+        <p><strong>Test mode works out of the box:</strong> on Start Migration, open the
+        preloaded queue search (a dry run), add <code class="br-mono">-test_mode true</code>
+        after an existing index and press Run - synthetic legacy buckets appear (ingestion
+        via on-instance <code class="br-mono">splunk add oneshot</code>; no configuration).
+        The dashboards populate from the same zero-config ingestion.</p>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Safety reminders</title>
+      <html>
+        <ul>
+          <li>The migration <strong>stops Splunk</strong> on the instance during renames. Take a backup or snapshot first.</li>
+          <li>Migrate <strong>one instance at a time</strong>.</li>
+          <li>Queue a dry run first: the Start Migration link preloads
+              <code class="br-mono">-dry_run true</code>; the CLI equivalent is
+              <code>--dry-run</code>. A dry run previews the plan and changes nothing.</li>
+          <li>Event ingestion is best-effort: the default is on-instance
+              <code class="br-mono">splunk add oneshot</code>; while Splunk is
+              stopped (or if delivery fails) events are spooled under
+              <code>&lt;app&gt;/state/spool/</code> and re-delivered on a later
+              run. The local log file
+              (<code>&lt;app&gt;/log/bucket_roller.log</code>) remains the
+              source of truth.</li>
+        </ul>
+      </html>
+    </panel>
+  </row>
+</form>

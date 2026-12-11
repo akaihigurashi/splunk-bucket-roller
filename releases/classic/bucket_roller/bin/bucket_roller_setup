@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# brsetup - custom Splunk search command: app setup from the UI.
+#
+# v2.6.0 (steer 4): setup must require ZERO manual file edits. This command
+# runs as the splunk user on the instance and talks to the LOCAL management
+# REST endpoint (https://localhost:8089) - verified on Splunk 9.2: the splunk
+# user needs no -auth for local management requests (same trust that makes
+# `splunk add oneshot` work unprivileged).
+#
+# Actions (v2.6.3 legacy CSC protocol - header line + CSV data rows on stdout,
+# no blank line; detail messages on stderr):
+#   status           show whether the app indexes + the optional HEC input
+#                    exist (DEFAULT when no -action is given)
+#   create_indexes   idempotently create bucket_roller + bucket_roller_snapshot
+#   create_hec       idempotently create the OPTIONAL local HEC input
+#                    bucket_roller_app (scoped to the bucket_roller index);
+#                    the CLI/worker auto-discover its token for remote
+#                    forwarding. NOT required for the default on-instance
+#                    ingestion (`splunk add oneshot`).
+#   detect          resolve + validate the Splunk base dir (v2.6.0)
+#   cluster_check   v2.7.1: indexer-cluster membership verdict for the views
+#                    (row: cluster_check,<clustered|standalone|unknown>,<detail>)
+#                    - feeds the Start Migration guard banner. Same shared lib
+#                    as the CLI/queue path (bin/br-cluster-guard.sh).
+#
+# SPL usage:
+#   | brsetup                      (status)
+#   | brsetup -action create_indexes
+#   | brsetup -action create_hec
+#   | brsetup -action status
+#   | brsetup -action cluster_check
+#
+# The Setup view's buttons call the same actions (browser-session REST or
+# this command via search); the SPL snippet on the view is the no-JS path.
+
+set -Eeuo pipefail
+
+SPLUNK_HOME_DIR="${SPLUNK_HOME:-/opt/splunk}"
+REST="https://localhost:8089"   # local management port; splunk user: no auth needed (verified 9.2)
+CURL_OPTS=(-sk -m 10)
+
+idx_list=(bucket_roller bucket_roller_snapshot)
+hec_input="bucket_roller_app"
+hec_index="bucket_roller"
+
+row() { printf '%s,%s,%s\n' "$1" "$2" "$3"; }
+# v2.6.3: emit the CSV header line once, up front (then CSV data rows, NO
+# blank line - see bucket_roller_queue for why outputheader=true is avoided).
+# Every row() call below is a data row; error rows included.
+printf 'step,result,detail\n'
+
+# rest_get PATH -> body on stdout, rc 0 on 2xx/3xx, 1 otherwise (code in rc2)
+rc2=0
+rest_get() {
+    local body code
+    body="$(curl "${CURL_OPTS[@]}" -o - -w '\n%{http_code}' "$REST$1" 2>/dev/null)" || { rc2=0; return 1; }
+    code="${body##*$'\n'}"
+    body="${body%$'\n'*}"
+    if [[ "$code" =~ ^2 ]]; then printf '%s' "$body"; return 0; fi
+    rc2="$code"
+    return 1
+}
+
+# rest_post PATH BODY -> same contract as rest_get
+rest_post() {
+    local path="$1" body="$2" out code
+    out="$(curl "${CURL_OPTS[@]}" -o - -w '\n%{http_code}' -X POST -d "$body" "$REST$path" 2>/dev/null)" || { rc2=0; return 1; }
+    code="${out##*$'\n'}"
+    if [[ "$code" =~ ^2 ]]; then printf '%s' "${out%$'\n'*}"; return 0; fi
+    rc2="$code"
+    return 1
+}
+
+index_exists() {
+    # Filesystem truth first (cheap), REST as fallback for cluster-wide views.
+    [[ -d "$SPLUNK_HOME_DIR/var/lib/splunk/$1" ]] && return 0
+    rest_get "/services/data/indexes/$1" >/dev/null 2>&1
+}
+
+action="status"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -action)      [[ $# -ge 2 ]] || { row error missing_value "-action requires a value"; exit 2; }; action="$2"; shift ;;
+        -action=*)    action="${1#*=}" ;;
+        *)            row error unknown_option "$1"; exit 2 ;;
+    esac
+    shift
+done
+
+case "$action" in
+    status|create_indexes|create_hec|detect|cluster_check) ;;
+    *) row error bad_action "unknown action '$action' (want: status, create_indexes, create_hec, detect, cluster_check)"; exit 2 ;;
+esac
+
+# --- cluster_check: indexer-cluster membership verdict for the views -------
+# v2.7.1: the Start Migration banner shows the live verdict. CSV-safe detail
+# (NO commas - br_cluster_detail uses semicolons by contract). Lazily sourced
+# so every other action pays nothing.
+if [[ "$action" == "cluster_check" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/br-cluster-guard.sh"
+    _cmode="$(br_detect_cluster_mode)"
+    row cluster_check "$_cmode" "$(br_cluster_detail "$_cmode")"
+    exit 0
+fi
+
+# --- detect: resolved Splunk base dir + detection source (v2.6.0 fast-ship) --
+if [[ "$action" == "detect" ]]; then
+    _cand="" _src="" _tried="" _pid="" _bin=""
+    _apprel="$(cd "$(dirname "$0")/../../.." 2>/dev/null && pwd -P || printf '%s' "$(dirname "$0")/../../..")"
+    for _c in "${SPLUNK_HOME:-}|env SPLUNK_HOME" "${_apprel}|app-relative (script location)" "/opt/splunk|default /opt/splunk" "/opt/splunkforwarder|default /opt/splunkforwarder"; do
+        _src="${_c#*|}"; _cand="${_c%%|*}"
+        [[ -n "$_cand" ]] || continue
+        _cand="$(readlink -f "$_cand" 2>/dev/null || printf '%s' "$_cand")"
+        _tried+="$_cand ($_src); "
+        if [[ -f "$_cand/etc/instance.cfg" && -x "$_cand/bin/splunk" ]]; then
+            row detect "$_cand" "detected via $_src (validation: etc/instance.cfg + bin/splunk)"
+            exit 0
+        fi
+    done
+    _pid="$(pgrep -x splunkd 2>/dev/null | head -1 || true)"   # rc 1 when none: not an error
+    if [[ -n "$_pid" ]]; then
+        _bin="$(readlink -f "/proc/$_pid/exe" 2>/dev/null || true)"
+        if [[ -n "$_bin" ]]; then
+            _cand="$(dirname "$(dirname "$_bin")")"
+            if [[ -f "$_cand/etc/instance.cfg" && -x "$_cand/bin/splunk" ]]; then
+                row detect "$_cand" "detected via running splunkd process /proc/$_pid/exe"
+                exit 0
+            fi
+        fi
+    fi
+    row error not_detected "no valid Splunk base dir (need etc/instance.cfg + bin/splunk); tried: $_tried"
+    exit 2
+fi
+
+command -v curl >/dev/null 2>&1 || { row error missing_curl "curl is required for the setup command"; exit 1; }
+
+# --- status ------------------------------------------------------------------
+if [[ "$action" == "status" ]]; then
+    for i in "${idx_list[@]}"; do
+        if index_exists "$i"; then row "$i" present "index exists"
+        else row "$i" missing "NOT created yet - run: | brsetup -action create_indexes"; fi
+    done
+    hec_body="$(rest_get "/services/data/inputs/http?count=1000" 2>/dev/null || true)"
+    if printf '%s' "$hec_body" | grep -q "$hec_input"; then
+        row "$hec_input" present "optional HEC input exists (remote forwarding can be auto-discovered)"
+    else
+        row "$hec_input" missing "optional HEC input NOT created (default on-instance ingestion works without it)"
+    fi
+    exit 0
+fi
+
+# --- create_indexes (idempotent) ----------------------------------------------
+if [[ "$action" == "create_indexes" ]]; then
+    for i in "${idx_list[@]}"; do
+        if index_exists "$i"; then
+            row "$i" present "already exists - nothing to do"
+            continue
+        fi
+        if rest_post "/services/data/indexes" "name=$i" >/dev/null; then
+            row "$i" created "index created (defaults; retention is your policy)"
+        else
+            row "$i" failed "POST /services/data/indexes failed (HTTP ${rc2:-none}); create it via Settings > Indexes or your cluster process"
+        fi
+    done
+    exit 0
+fi
+
+# --- create_hec (idempotent; OPTIONAL remote forwarding) ----------------------
+if [[ "$action" == "create_hec" ]]; then
+    hec_body="$(rest_get "/services/data/inputs/http?count=1000" 2>/dev/null || true)"
+    if printf '%s' "$hec_body" | grep -q "$hec_input"; then
+        row "$hec_input" present "already exists - the CLI/worker auto-discover its token for remote forwarding"
+        exit 0
+    fi
+    # NOTE: the create parameter is `index` (singular) - verified against the
+    # live 9.2 error "The indexes should be specified together with index."
+    if rest_post "/services/data/inputs/http" "name=$hec_input&index=$hec_index&disabled=0" >/dev/null; then
+        row "$hec_input" created "optional HEC input created (index=$hec_index); token is auto-discovered by the CLI/worker - nothing to copy or configure"
+    else
+        row "$hec_input" failed "POST /services/data/inputs/http failed (HTTP ${rc2:-none}); create it via Settings > Data > HTTP Event Collector if needed"
+    fi
+    exit 0
+fi

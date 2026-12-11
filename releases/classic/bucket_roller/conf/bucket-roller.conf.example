@@ -1,0 +1,44 @@
+# bucket-roller configuration example
+#
+# Install as <app dir>/conf/bucket-roller.conf (default read path; the app
+# folder is $SPLUNK_HOME/etc/apps/bucket_roller, env BUCKET_ROLLER_HOME) or
+# pass --config FILE. Keep mode 600 when it holds a HEC token.
+# Parsed as safe key=value (never eval'd). Lines starting with # are ignored.
+# Precedence: command-line flag > environment variable > this file > default.
+#
+# Every key maps 1:1 to a CLI flag / BUCKET_ROLLER_* env var:
+#
+# splunk_home=/opt/splunk          # --splunk-home / BUCKET_ROLLER_SPLUNK_HOME
+# splunk_user=splunk               # --splunk-user  / BUCKET_ROLLER_SPLUNK_USER
+# splunk_group=splunk              # --splunk-group / BUCKET_ROLLER_SPLUNK_GROUP
+# log_file=$SPLUNK_HOME/etc/apps/bucket_roller/log/bucket_roller.log   # --log-file / BUCKET_ROLLER_LOG_FILE
+# lock_file=$SPLUNK_HOME/etc/apps/bucket_roller/state/bucket-roller.lock # --lock-file / BUCKET_ROLLER_LOCK_FILE
+# dry_run=0                        # --dry-run / BUCKET_ROLLER_DRY_RUN (1/true/yes)
+# test_mode=0                      # --test-mode / BUCKET_ROLLER_TEST_MODE (seed synthetic legacy buckets)
+# test_buckets=3                   # --test-buckets N / BUCKET_ROLLER_TEST_BUCKETS
+# test_events=200                  # --test-events M / BUCKET_ROLLER_TEST_EVENTS
+# yes=0                            # --yes / BUCKET_ROLLER_YES (skip confirmation)
+# multi=0                          # --multi / BUCKET_ROLLER_MULTI
+# roll_wait=10                     # --roll-wait / BUCKET_ROLLER_ROLL_WAIT
+# hec_url=                         # --hec-url / BUCKET_ROLLER_HEC_URL (e.g. https://splunk:8088)
+# hec_token=                       # --hec-token / BUCKET_ROLLER_HEC_TOKEN
+# hec_index=bucket_roller          # --hec-index / BUCKET_ROLLER_HEC_INDEX
+# as_root=0                        # --as-root / BUCKET_ROLLER_AS_ROOT (OPTIONAL
+#                                  #  root edge-case path: systemctl stop/start,
+#                                  #  Restart= masking, chown safety net)
+# splunk_service=Splunk            # --splunk-service / BUCKET_ROLLER_SPLUNK_SERVICE
+#                                  #  systemd unit name used by --as-root
+#
+# Repeatable keys (one per line):
+# index=                           # --index NAME   (non-interactive selection)
+# exclude=                         # --exclude NAME (added to the always-exclude list:
+#                                  #  _internaldb audit _metrics _introspection
+#                                  #  _configtracker _telemetry)
+#
+# Example:
+# splunk_home=/opt/splunk
+# log_file=$SPLUNK_HOME/etc/apps/bucket_roller/log/bucket_roller.log
+# roll_wait=15
+# hec_url=https://splunk.example.com:8088
+# hec_token=00000000-0000-0000-0000-000000000000
+# index=t_plx_tl

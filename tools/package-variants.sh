@@ -22,6 +22,16 @@ DIST="${1:-$REPO_ROOT/dist}"
 [[ -d "$SRC" ]] || { echo "ERROR: $SRC missing" >&2; exit 1; }
 [[ -d "$WEBAPP_SRC" ]] || { echo "ERROR: $WEBAPP_SRC missing" >&2; exit 1; }
 
+# v3.0.1: when building to the DEFAULT dist, ALSO publish the tracked release
+# trees (releases/classic + releases/webapp) that shouldipanic's sync.py zips
+# from main for /dl. A custom DIST (e.g. the harness's temp dir) must NOT touch
+# tracked files, so the releases copy only happens for the default path.
+RELEASES_OUT=0
+[[ "$DIST" == "$REPO_ROOT/dist" ]] && RELEASES_OUT=1
+
+# built trees never carry python byte-code (untracked junk; keeps codeload zips clean)
+strip_pycache() { find "$@" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true; }
+
 VERSION="$(awk -F' = ' '/^version = /{print $2; exit}' "$SRC/default/app.conf")"
 [[ -n "$VERSION" ]] || { echo "ERROR: no version in app.conf" >&2; exit 1; }
 
@@ -93,4 +103,19 @@ EOF
 sed -i "s|^description = .*|description = Migrate standalone Splunk index buckets to indexer-cluster-compatible GUID-suffixed naming. Webapp UI edition: six screens over the app REST endpoint.|" \
     "$W/default/app.conf"
 
+strip_pycache "$DIST/bucket_roller-classic" "$DIST/bucket_roller-webapp"
+
+# ------------------------------------------------- tracked releases (v3.0.1) --
+if [[ "$RELEASES_OUT" == "1" ]]; then
+    REL="$REPO_ROOT/releases"
+    rm -rf "$REL/classic" "$REL/webapp"
+    mkdir -p "$REL/classic" "$REL/webapp"
+    cp -a "$DIST/bucket_roller-classic/bucket_roller" "$REL/classic/"
+    cp -a "$DIST/bucket_roller-webapp/bucket_roller" "$REL/webapp/"
+fi
+
 echo "packaged v$VERSION -> $DIST/bucket_roller-classic/bucket_roller + $DIST/bucket_roller-webapp/bucket_roller"
+if [[ "$RELEASES_OUT" == "1" ]]; then
+    echo "published v$VERSION -> releases/classic/bucket_roller + releases/webapp/bucket_roller (tracked; /dl source)"
+fi
+exit 0

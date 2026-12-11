@@ -1,5 +1,17 @@
 # Changelog
 
+## v3.0.1
+
+Release packaging — tracked variant trees for /dl distribution. `tools/
+package-variants.sh` now ALSO writes the built variant trees to tracked
+paths — `releases/classic/bucket_roller/` + `releases/webapp/bucket_roller/`
+— so shouldipanic's sync.py can zip them straight from main; `dist/` stays
+ignored local-only. The packager strips `__pycache__`/`*.pyc` from every
+built tree. Harness test 58 pins: releases trees exist, match the source
+version, classic = zero webapp refs, webapp = launcher only (no dashboards),
+all XML well-formed across source + both releases trees, and the trees are
+NOT git-ignored (visible to git-archive/codeload). No runtime changes.
+
 ## v3.0.0
 
 Restructure + honesty + legibility + performance + executing buttons (one

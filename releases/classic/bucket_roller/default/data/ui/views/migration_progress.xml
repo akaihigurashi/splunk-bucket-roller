@@ -1,0 +1,395 @@
+<form version="1.1" label="Bucket Roller Migration &amp; Replication Progress" restartKeyNone="true">
+  <!--
+    Cluster migration status: did ALL buckets arrive on ALL expected peers?
+
+    The rename phase (GUID suffix) completes in seconds; REPLICATION to the
+    new cluster's peers takes hours/days. This view therefore leads with the
+    completion verdict, then the "what's stuck" list, then per-index detail,
+    then trend, and keeps the (now informational) rename-% panel near the end.
+
+    Field/mechanism citations (official docs):
+    - dbinspect fields: bucketId, path, index, state, splunk_server and
+      sizeOnDiskMB (capital B - NOT "sizeOnDiskMb"):
+      https://docs.splunk.com/Documentation/SplunkCloud/latest/SearchReference/Dbinspect
+    - cluster semantics ("searches on an indexer cluster return results from
+      the primary buckets and replicated copies on other peer nodes") - same
+      reference; dc(splunk_server) per bucketId therefore counts copies.
+    - trend mechanism: `collect` writes search results to a (pre-existing)
+      index; scheduled-search stanza shape (enableSched/cron_schedule/
+      dispatch.*): https://docs.splunk.com/Documentation/Splunk/latest/Admin/Savedsearchesconf
+      and https://docs.splunk.com/Documentation/Splunk/8.2.12/SearchReference/Collect
+      The snapshot index [bucket_roller_snapshot] is created CLUSTER-WIDE by
+      the operator (Splunk Web → Settings → Indexes, or REST
+      POST /data/indexes/&lt;name&gt; per their cluster process) - the app ships
+      no index definitions; until it exists the scheduled snapshot errors,
+      which is expected and harmless.
+
+    Verdict formula (transparent, shown in panel titles). expected_peers is a
+    literal 1 here (single-instance default; see the note above the first row):
+      complete   = a bucket is migrated (GUID-suffixed path) AND present on
+                   >= 1 servers (dc(splunk_server))
+      % complete = fully-replicated / total buckets * 100
+
+    Brand notes: SimpleXML single-value rangeColors/rangeValues are NUMERIC
+    only (Simple XML Reference), so the success/warning tokens (#1d7348 /
+    #94530a) ride on the % complete panel via a threshold at 100, while the
+    status panel carries icon + word (brand rule: never color alone). Exactly
+    ONE red accent in this view: the replicated series of the summary chart.
+
+    dbinspect reports what Splunk currently sees; numbers update after the CLI
+    has restarted Splunk and peers have replicated. <refresh> integers are
+    seconds per the Simple XML Reference ("integers are handled as seconds").
+  -->
+  <!-- expected_peers is a LITERAL 1 throughout this view (the single-instance
+       honest default). It used to be a Simple-XML text INPUT form control, but
+       such controls never materialize on Splunk 9.2.1 (same breakage class as
+       start_migration's fieldset crash), so the token stayed UNSET: the raw
+       token text leaked into panel titles and every query referencing it hung
+       on "waiting for input". Hardcoding 1 removes that failure mode.
+       INDEXER-CLUSTER OVERRIDE: change the literal 1 in each title/query below
+       to your peer count - dc(splunk_server) counts a bucket's copies, so
+       "peers >= 1" is the standalone-complete test, "peers >= N" the cluster. -->
+
+  <!-- dbinspect QUIRK (live-verified Splunk 9.2.1 akasplunk 2026-12-10):
+       (1) UNSCOPED "| dbinspect" returns ZERO buckets on this build, so every
+       query is scoped "index=* | where NOT match(index, "^_")" (system indexes
+       are never migrated and must not dilute the verdict).
+       (2) dbinspect rows carry a _time and ARE filtered by the search range:
+       "<earliest>-15m" hid every bucket (all older) -> panels read "Total
+       buckets 0". All dbinspect panels use "<earliest>0</earliest>" (all time);
+       <refresh> still re-runs them so numbers track live state. The two trend
+       panels query the snapshot index (real time-series) and keep -7d. -->
+  <!-- ================= Row 0: custom nav band =================
+       v2.8.1: moved to the TOP band like the other five views. It used to
+       ride the bottom html panel (test 24 pinned rows[0] to the verdict
+       row), which put the nav ~1600px down a 2000px page - invisible on
+       arrival. Test 24 now skips nav rows when it looks for the verdict. -->
+  <row>
+    <panel>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <div class="br-nav" role="navigation" aria-label="Bucket Roller">
+          <a class="br-nav-brand" href="/app/bucket_roller/overview" aria-label="calaguard">
+            <img class="br-nav-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          </a>
+          <div class="br-nav-pills">
+            <a class="br-nav-pill" href="/app/bucket_roller/overview">overview</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/start_migration">start migration</a>
+            <a class="br-nav-pill active" href="/app/bucket_roller/migration_progress">progress</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/run_history">run history</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/audit">audit</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
+          </div>
+          <div class="br-nav-meta">
+            <span class="br-nav-version">v3.0.1</span>
+            <a class="br-nav-home" href="/en-US">splunk home</a>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <!-- ================= Row 1: the verdict (single values) ================= -->
+  <row>
+    <panel>
+      <title>Status — complete = every bucket migrated AND present on ≥ 1 server(s)</title>
+      <single>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats dc(splunk_server) as peers max(migrated) as migrated by bucketId
+| eval expected=1
+| eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
+| stats count as total sum(complete) as replicated
+| eval status=case(total=0, "(✓) COMPLETE — nothing to migrate", replicated>=total, "(✓) COMPLETE", 1=1, "(…) IN PROGRESS")
+| fields status
+| head 1</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>120</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+    <panel>
+      <title>% complete = fully-replicated ÷ total × 100</title>
+      <single>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats dc(splunk_server) as peers max(migrated) as migrated by bucketId
+| eval expected=1
+| eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
+| stats count as total sum(complete) as replicated
+| eval pct=if(total=0, 100, round(replicated*100/total, 1))
+| fields pct
+| head 1</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>120</refresh>
+        </search>
+        <!-- success/warning tokens via numeric threshold (rangeColors are
+             numeric-only in SimpleXML): amber while < 100%, green at 100%. -->
+        <option name="colorMode">block</option>
+        <option name="rangeColors">["#94530a","#1d7348"]</option>
+        <option name="rangeValues">[100]</option>
+        <option name="numberPrecision">0.0</option>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Total buckets</title>
+      <single>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| stats count as total_buckets
+| fields total_buckets
+| head 1</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>120</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Migrated (GUID-suffixed)</title>
+      <single>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats sum(migrated) as migrated
+| fields migrated
+| head 1</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>120</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Fully replicated (on ≥ 1 server(s))</title>
+      <single>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats dc(splunk_server) as peers max(migrated) as migrated by bucketId
+| eval expected=1
+| eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
+| stats sum(complete) as fully_replicated
+| fields fully_replicated
+| head 1</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>120</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Pending (not yet complete)</title>
+      <single>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats dc(splunk_server) as peers max(migrated) as migrated by bucketId
+| eval expected=1
+| eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
+| stats count as total sum(complete) as replicated
+| eval pending=total-replicated
+| fields pending
+| head 1</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>120</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Remaining volume pending (sum of sizeOnDiskMB, not-yet-complete buckets)</title>
+      <single>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats dc(splunk_server) as peers max(migrated) as migrated max(sizeOnDiskMB) as size_mb by bucketId
+| eval expected=1
+| eval complete=if(migrated=1, if(peers>=expected, 1, 0), 0)
+| eval pending_mb=if(complete=1, 0, size_mb)
+| stats sum(pending_mb) as pending_mb
+| eval pending_human=case(pending_mb>=1024, tostring(round(pending_mb/1024, 1))+" GB", pending_mb>=1, tostring(round(pending_mb, 1))+" MB", 1=1, "0 MB")
+| fields pending_human
+| head 1</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>120</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+  </row>
+
+  <!-- ============ Row 2: the "what's stuck" troubleshooting list ============ -->
+  <row>
+    <panel>
+      <title>Buckets not yet replicated — peers &lt; 1 or not migrated; sorted by size desc; SHOWING FIRST 1000 (truncated if more)</title>
+      <table>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats dc(splunk_server) as peers max(migrated) as migrated max(sizeOnDiskMB) as size_mb values(splunk_server) as servers first(index) as index first(path) as path by bucketId
+| eval expected=1
+| eval status=case(migrated=0, "not migrated", peers>=expected, "replicated", 1=1, "partial ("+tostring(peers)+"/"+tostring(expected)+")")
+| search status!="replicated"
+| eval peers_display=tostring(peers)+"/"+tostring(expected)
+| sort -size_mb
+| head 1000
+| table index bucketId status peers_display servers size_mb path
+| rename size_mb as sizeOnDiskMB</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>60</refresh>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="wrap">false</option>
+      </table>
+    </panel>
+  </row>
+
+  <!-- ============ Row 3: per-index replication detail ============ -->
+  <row>
+    <panel>
+      <title>Replication summary by index (buckets vs expected peer count)</title>
+      <table>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats dc(splunk_server) as peers max(migrated) as migrated first(index) as index by bucketId
+| eval replicated=if(peers>=1, 1, 0)
+| stats count as total_buckets sum(migrated) as migrated sum(replicated) as replicated by index
+| eval pct_migrated=round(migrated*100/total_buckets, 1), pct_replicated=round(replicated*100/total_buckets, 1)
+| sort index</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>60</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </table>
+    </panel>
+    <panel>
+      <title>Replication summary chart</title>
+      <chart>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats dc(splunk_server) as peers max(migrated) as migrated first(index) as index by bucketId
+| eval replicated=if(peers>=1, 1, 0)
+| stats count as total_buckets sum(migrated) as migrated sum(replicated) as replicated by index
+| sort index</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>60</refresh>
+        </search>
+        <option name="charting.chart">bar</option>
+        <!-- 3 series (total_buckets, migrated, replicated) -> 3 brand tokens.
+             Brand Book: red-600 is accent-only (key numbers) - it stays on the
+             single key series (replicated), the ONE red accent of this view;
+             the rest are aubergine-800 / granite-600. -->
+        <option name="charting.seriesColors">[#5f5360,#3a1030,#d8232a]</option>
+        <option name="drilldown">none</option>
+      </chart>
+    </panel>
+  </row>
+
+  <!-- ============ Row 4: trend (snapshot index, see savedsearches.conf) ============ -->
+  <row>
+    <panel>
+      <title>Replication complete % over time (from 10-min snapshots)</title>
+      <chart>
+        <search>
+          <query>index=bucket_roller_snapshot sourcetype=bucket_roller:snapshot
+| eval replicated=if(peers>=1, migrated, 0)
+| eval pending=buckets-replicated
+| bin _time span=10m
+| stats sum(buckets) as buckets sum(replicated) as replicated sum(pending) as pending by _time
+| eval pct=if(buckets=0, 100, round(replicated*100/buckets, 1))
+| fields _time pct
+| sort _time</query>
+          <earliest>-7d</earliest>
+          <latest>now</latest>
+          <refresh>300</refresh>
+        </search>
+        <option name="charting.chart">line</option>
+        <option name="charting.axisTitleY.text">% complete</option>
+        <option name="drilldown">none</option>
+      </chart>
+    </panel>
+    <panel>
+      <title>Pending buckets &amp; volume over time (from 10-min snapshots)</title>
+      <chart>
+        <search>
+          <query>index=bucket_roller_snapshot sourcetype=bucket_roller:snapshot
+| eval replicated=if(peers>=1, migrated, 0)
+| eval pending=buckets-replicated
+| bin _time span=10m
+| stats sum(buckets) as buckets sum(replicated) as replicated sum(pending) as pending sum(size_mb) as size_mb_total by _time
+| eval pending_human=case(pending>=1024, round(pending/1024, 1), 1=1, pending)
+| fields _time pending pending_human size_mb_total
+| sort _time</query>
+          <earliest>-7d</earliest>
+          <latest>now</latest>
+          <refresh>300</refresh>
+        </search>
+        <option name="charting.chart">line</option>
+        <option name="charting.axisTitleY.text">pending buckets (≈ MB/1024 when ≥ 1024)</option>
+        <option name="drilldown">none</option>
+      </chart>
+    </panel>
+  </row>
+
+  <!-- ===== Row 5: demoted rename-% (informational) + history/v1 snippet ===== -->
+  <row>
+    <panel>
+      <title>Rename phase — % of buckets GUID-suffixed per index (informational: the rename completes in seconds)</title>
+      <chart>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| eval migrated=if(match(path, "_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"), 1, 0)
+| stats sum(migrated) as migrated, count as total by index
+| eval pct=round(migrated*100/total, 1)
+| sort -pct</query>
+          <earliest>0</earliest>
+          <latest>now</latest>
+          <refresh>60</refresh>
+        </search>
+        <option name="charting.chart">bar</option>
+        <option name="charting.axisTitleX.text">% migrated</option>
+        <option name="drilldown">none</option>
+      </chart>
+    </panel>
+    <panel>
+      <title>Historical tracking &amp; v1-compatible snippet</title>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <!-- v2.8.1: the custom nav band moved to Row 0 (top band, like the
+             other five views); this panel keeps only its content. -->
+        <p><strong>Trend (shipped):</strong> the two charts above read a scheduled snapshot -
+        <code class="br-mono">default/savedsearches.conf</code> runs the per-index replication
+        counts every 10 minutes and stores them via <code class="br-mono">| collect</code> into
+        <code class="br-mono">index=bucket_roller_snapshot</code>. That index is NOT shipped
+        with the app: create it cluster-wide (Splunk Web → Settings → Indexes, or REST
+        <code class="br-mono">POST /data/indexes/&lt;name&gt;</code> per your cluster process).
+        Until it exists the scheduled search reports an error - expected and harmless.
+        Mechanism per official docs:
+        collect (<code class="br-mono">index=</code> must pre-exist; a non-<code class="br-mono">stash</code>
+        sourcetype counts against license usage) and the saved-search stanza shape - see
+        docs/app.md for citations.</p>
+        <p>After a migration run the CLI also prints a progress one-liner for a cluster peer
+        and this v1-compatible snippet for non-replicated buckets:</p>
+        <pre class="br-mono">| dbinspect index=&lt;index&gt;
+| stats dc(splunk_server) AS indexer_count values(splunk_server) AS indexers values(index) AS indexes values(path) AS paths BY bucketId
+| where indexer_count = 2</pre>
+      </html>
+    </panel>
+  </row>
+</form>

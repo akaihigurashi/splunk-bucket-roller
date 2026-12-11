@@ -1,0 +1,4 @@
+Archivo and JetBrains Mono are licensed under the SIL Open Font License 1.1.
+Archivo: https://fonts.google.com/specimen/Archivo
+JetBrains Mono: https://www.jetbrains.com/lp/mono/
+Full license text: https://openfontlicense.org

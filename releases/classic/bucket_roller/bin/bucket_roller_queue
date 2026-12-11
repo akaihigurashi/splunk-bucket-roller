@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# brqueue - custom Splunk search command: queue a bucket migration.
+#
+# Splunk executes app bin/ scripts as the `splunk` user with the command's
+# arguments as argv. This script is a thin adapter: it parses the SPL-style
+# options and delegates to bin/bucket-roller-enqueue so there is exactly ONE
+# enqueue implementation (validation, job schema, queue writing).
+#
+# It NEVER runs root and never touches Splunk internals - it only writes a
+# job file into the state/queue directory; the enqueue it delegates to
+# auto-spawns the bucket-roller-worker as a detached one-shot drain (splunk
+# user, nothing stays resident). No network listeners are involved.
+#
+# SPL usage:
+#   | brqueue -index main -index web [-dry_run true] [-roll_wait 15]
+#                          [-splunk_home /opt/splunk]
+#
+# Output (v2.6.3 legacy CSC protocol): header line + CSV data rows (no blank
+# line; splunkd takes the first line as column names). Data row:
+#   <job_id>,queued   (error rows: brqueue,<code>; detail messages on stderr)
+#
+# Stanza shape verified against the commands.conf / searchbnf.conf references:
+#   https://docs.splunk.com/Documentation/Splunk/8.2.12/Admin/Commandsconf
+#   https://help.splunk.com/en/splunk-enterprise/administer/admin-manual/9.1/configuration-file-reference/9.1.0-configuration-file-reference/searchbnf.conf
+#   https://dev.splunk.com/enterprise/docs/devtools/customsearchcommands
+
+set -Eeuo pipefail
+
+# v2.6.3: legacy custom-search-command protocol is CSV (comma-separated, NOT
+# tab). Emit the header line once, up front, then CSV data rows - NO blank
+# line, and commands.conf deliberately does NOT set outputheader=true (that
+# documented form swallows single-row output on Splunk 9.2.1, live-verified).
+# splunkd uses this first line as the column names. Direct CLI use shows the
+# same header - harmless and self-documenting.
+printf 'job_id,status\n'
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# v2.5.0: the app folder is the whole product - enqueue is a SIBLING in this
+# app's bin/. No /opt lookup, no repo-layout fallback (both gone with the
+# self-contained layout); BUCKET_ROLLER_ENQUEUE_BIN remains as the escape
+# hatch.
+find_enqueue() {
+    local c
+    for c in \
+        "${BUCKET_ROLLER_ENQUEUE_BIN:-}" \
+        "$SCRIPT_DIR/bucket-roller-enqueue"; do
+        [[ -n "$c" && -x "$c" ]] && { printf '%s\n' "$c"; return 0; }
+    done
+    return 1
+}
+
+enqueue="$(find_enqueue)" || {
+    printf 'brqueue,enqueue_not_found\n'
+    printf 'ERROR: bucket-roller-enqueue not found next to this command; set BUCKET_ROLLER_ENQUEUE_BIN\n' >&2
+    exit 1
+}
+
+# --- parse SPL-style options (argv; everything is passed through as data) ---
+declare -a IDX_ARGS=()
+DRY_RUN=""
+ROLL_WAIT=""
+SPLUNK_HOME_OPT=""
+TEST_MODE_OPT=""     # v2.6.0: -test_mode true|false
+TEST_BUCKETS=""      # v2.6.0: -test_buckets N (default 3 when test mode on)
+TEST_EVENTS=""       # v2.6.0: -test_events N (default 200 when test mode on)
+HEC_URL="${BUCKET_ROLLER_HEC_URL:-}"
+# NOTE: no -hec_token option on purpose. A token typed into a search would
+# land in Splunk search history; tokens come from the worker's env/config only.
+HEC_INDEX="${BUCKET_ROLLER_HEC_INDEX:-}"
+STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -index)      [[ $# -ge 2 ]] || { echo "ERROR: -index requires a value" >&2; exit 1; }; IDX_ARGS+=(--index "$2"); shift ;;
+        -index=*)    IDX_ARGS+=(--index "${1#*=}") ;;
+        -dry_run)    [[ $# -ge 2 ]] || { echo "ERROR: -dry_run requires a value" >&2; exit 1; }; DRY_RUN="$2"; shift ;;
+        -dry_run=*)  DRY_RUN="${1#*=}" ;;
+        -roll_wait)  [[ $# -ge 2 ]] || { echo "ERROR: -roll_wait requires a value" >&2; exit 1; }; ROLL_WAIT="$2"; shift ;;
+        -roll_wait=*) ROLL_WAIT="${1#*=}" ;;
+        -splunk_home)  [[ $# -ge 2 ]] || { echo "ERROR: -splunk_home requires a value" >&2; exit 1; }; SPLUNK_HOME_OPT="$2"; shift ;;
+        -splunk_home=*) SPLUNK_HOME_OPT="${1#*=}" ;;
+        -test_mode)    [[ $# -ge 2 ]] || { echo "ERROR: -test_mode requires a value" >&2; exit 2; }; TEST_MODE_OPT="$2"; shift ;;
+        -test_mode=*)  TEST_MODE_OPT="${1#*=}" ;;
+        -test_buckets)  [[ $# -ge 2 ]] || { echo "ERROR: -test_buckets requires a value" >&2; exit 2; }; TEST_BUCKETS="$2"; shift ;;
+        -test_buckets=*) TEST_BUCKETS="${1#*=}" ;;
+        -test_events)   [[ $# -ge 2 ]] || { echo "ERROR: -test_events requires a value" >&2; exit 2; }; TEST_EVENTS="$2"; shift ;;
+        -test_events=*)  TEST_EVENTS="${1#*=}" ;;
+        -hec_url)    [[ $# -ge 2 ]] || { echo "ERROR: -hec_url requires a value" >&2; exit 1; }; HEC_URL="$2"; shift ;;
+        -hec_url=*)  HEC_URL="${1#*=}" ;;
+        -hec_index)  [[ $# -ge 2 ]] || { echo "ERROR: -hec_index requires a value" >&2; exit 1; }; HEC_INDEX="$2"; shift ;;
+        -hec_index=*) HEC_INDEX="${1#*=}" ;;
+        -state_dir)  [[ $# -ge 2 ]] || { echo "ERROR: -state_dir requires a value" >&2; exit 1; }; STATE_DIR="$2"; shift ;;
+        -state_dir=*) STATE_DIR="${1#*=}" ;;
+        *)           printf 'brqueue,unknown_option\n'
+                     printf 'ERROR: unknown option %s\n' "$1" >&2
+                     exit 1 ;;
+    esac
+    shift
+done
+
+# --- v2.6.0 test-mode validation (mirrors the CLI policy; exit 2 style) ---
+TEST_MODE_ON=0
+if [[ -n "$TEST_MODE_OPT" ]]; then
+    if [[ "$TEST_MODE_OPT" =~ ^([1yY]|true|TRUE|yes|on)$ ]]; then TEST_MODE_ON=1
+    elif [[ "$TEST_MODE_OPT" =~ ^(0|nN|no|off|false|FALSE)$ ]]; then TEST_MODE_ON=0
+    else
+        printf 'brqueue,bad_test_mode\n'
+        printf 'ERROR: -test_mode must be true or false, got %s\n' "$TEST_MODE_OPT" >&2
+        exit 2
+    fi
+fi
+if [[ $TEST_MODE_ON -eq 1 ]]; then
+    if [[ ${#IDX_ARGS[@]} -eq 0 ]]; then
+        printf 'brqueue,test_mode_requires_index\n'
+        printf 'ERROR: -test_mode true requires at least one -index (the tool never creates indexes and never picks a default)\n' >&2
+        exit 2
+    fi
+    [[ -n "$TEST_BUCKETS" ]] || TEST_BUCKETS=3
+    [[ -n "$TEST_EVENTS" ]] || TEST_EVENTS=200
+    if ! { [[ "$TEST_BUCKETS" =~ ^[1-9][0-9]*$ ]] && [[ "$TEST_BUCKETS" -le 50 ]]; }; then
+        printf 'brqueue,bad_test_buckets\n'
+        printf 'ERROR: -test_buckets must be an integer 1..50, got %s\n' "$TEST_BUCKETS" >&2
+        exit 2
+    fi
+    if ! { [[ "$TEST_EVENTS" =~ ^[1-9][0-9]*$ ]] && [[ "$TEST_EVENTS" -le 10000 ]]; }; then
+        printf 'brqueue,bad_test_events\n'
+        printf 'ERROR: -test_events must be an integer 1..10000, got %s\n' "$TEST_EVENTS" >&2
+        exit 2
+    fi
+fi
+
+# --- build the enqueue invocation (argv array; no eval) ---
+args=("${IDX_ARGS[@]+"${IDX_ARGS[@]}"}" --requested-via app)
+[[ "$DRY_RUN" == "true" || "$DRY_RUN" == "1" ]] && args+=(--dry-run)
+[[ $TEST_MODE_ON -eq 1 ]] && args+=(--test-mode --test-buckets "$TEST_BUCKETS" --test-events "$TEST_EVENTS")
+[[ -n "$ROLL_WAIT" ]] && args+=(--roll-wait "$ROLL_WAIT")
+[[ -n "$SPLUNK_HOME_OPT" ]] && args+=(--splunk-home "$SPLUNK_HOME_OPT")
+[[ -n "$HEC_URL" ]] && args+=(--hec-url "$HEC_URL")
+[[ -n "$HEC_INDEX" ]] && args+=(--hec-index "$HEC_INDEX")
+[[ -n "$STATE_DIR" ]] && args+=(--state-dir "$STATE_DIR")
+
+if [[ ${#IDX_ARGS[@]} -eq 0 ]]; then
+    printf 'brqueue,missing_index\n'
+    printf 'ERROR: at least one -index is required\n' >&2
+    exit 1
+fi
+
+if job_id="$("$enqueue" "${args[@]}")"; then
+    # v2.6.3: the header was emitted up front (protocol); this is the single
+    # CSV data row.
+    printf '%s,queued\n' "$job_id"
+else
+    printf 'brqueue,enqueue_failed\n'
+    printf 'ERROR: enqueue failed (see stderr above)\n' >&2
+    exit 1
+fi

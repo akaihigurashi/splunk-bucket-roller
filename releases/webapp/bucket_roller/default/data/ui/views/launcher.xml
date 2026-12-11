@@ -1,0 +1,22 @@
+<dashboard>
+  <label>Bucket Roller — webapp UI</label>
+  <row>
+    <panel>
+      <html>
+        <div style="font-family:'Helvetica Neue',Arial,sans-serif;color:#faf8f7;background:linear-gradient(180deg,#3a1030,#140812);border:1px solid rgba(194,179,191,.2);border-radius:16px;padding:28px 32px;max-width:760px">
+          <img src="/static/app/bucket_roller/webapp/logos/calaguard-logo-horizontal-on-dark.svg?v=3.0.1" alt="calaguard" style="height:40px;display:block;margin-bottom:18px" />
+          <p style="font-size:16px;line-height:26px;color:#c2b3bf;margin:0 0 18px">
+            This edition ships the Bucket Roller webapp: six screens over one
+            same-origin REST endpoint. Open it from here — the Simple-XML
+            dashboards are not part of this variant.
+          </p>
+          <a href="/static/app/bucket_roller/webapp/index.html?v=3.0.1"
+             style="display:inline-block;font-size:15px;font-weight:600;color:#fff;text-decoration:none;
+                    background:linear-gradient(180deg,#e0602f,#c9202a);border-radius:12px;padding:12px 22px">
+            open the webapp →
+          </a>
+        </div>
+      </html>
+    </panel>
+  </row>
+</dashboard>

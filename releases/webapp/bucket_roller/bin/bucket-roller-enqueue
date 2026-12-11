@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# bucket-roller-enqueue - queue a bucket migration job for the worker.
+#
+# Runs UNPRIVILEGED (as the Splunk user): NO sudo, NO root check, by design -
+# the standard deployment needs no elevation at all. The Splunk app's
+# "Start Migration" view and the brqueue search command delegate
+# here so there is exactly ONE enqueue implementation.
+#
+# The job is a JSON file in <state-dir>/queue/ that bin/bucket-roller-worker
+# (also running as the splunk user) picks up. All input is treated as
+# untrusted: index names are validated against an allowlist policy, values are
+# JSON-escaped, nothing is eval'd.
+#
+# v2.5.0 AUTO-SPAWN: after writing the job file this script launches a
+# detached ONE-SHOT worker (setsid + nohup; output to <app dir>/log/worker.log)
+# which drains the queue and exits - no systemd/cron, nothing stays resident.
+# A failed spawn never fails the enqueue (the job stays safely in queue/);
+# disable with BUCKET_ROLLER_NO_SPAWN=1.
+#
+# Usage:
+#   bucket-roller-enqueue --index NAME [--index NAME ...] [options]
+# Options:
+#   --index NAME        index to migrate (repeatable; validated)
+#   --dry-run           job runs in dry-run mode
+#   --test-mode         job SEEDS synthetic test data (no migration; needs >=1 --index)
+#   --test-buckets N    warm-bucket cycles in test mode (int 1..50, default 3)
+#   --test-events M     synthetic events per cycle in test mode (int 1..10000, default 200)
+#   --roll-wait N       max seconds to wait for hot buckets to roll (int >= 0)
+#   --hec-url URL       HEC endpoint for job events (optional)
+#   --hec-token TOKEN   HEC token (optional)
+#   --hec-index NAME    index for HEC events (default: bucket_roller)
+#   --log-file PATH     log file for the migration run (optional)
+#   --splunk-home PATH  Splunk base dir for the job (optional; e.g.
+#                       /opt/splunk - defaults to the worker/CLI default)
+#   --state-dir DIR     state/queue root (default: <app dir>/state; env
+#                       BUCKET_ROLLER_STATE_DIR; app dir = BUCKET_ROLLER_HOME)
+#   --requested-via V   provenance tag: "app" (Splunk UI) or "cli" (default)
+#   --print-app-dir     print the resolved app dir (APP_ROOT) and exit
+#                       (--print-tool-dir kept as an alias)
+#   -h, --help          show help
+#
+# Prints the job_id on success; exits nonzero with a clear message on any
+# validation or write failure.
+
+set -Eeuo pipefail
+
+# APP_ROOT (v2.4.0): ONE self-contained tool folder (bin/ conf/ log/ state/),
+# derived from this script's location (symlinks and PATH invocations resolved
+# via readlink -f); override with BUCKET_ROLLER_HOME.
+# Resolved identically by the CLI and worker (same snippet).
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+APP_ROOT="${BUCKET_ROLLER_HOME:-}"
+if [[ -n "$APP_ROOT" ]]; then
+    APP_ROOT="$(cd "$APP_ROOT" 2>/dev/null && pwd -P)" || APP_ROOT="$BUCKET_ROLLER_HOME"
+else
+    APP_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)" || APP_ROOT="$(dirname "$SCRIPT_PATH")/.."
+fi
+
+# v2.7.1: shared cluster-membership detection (SOURCED, never executed).
+# Same lib as the CLI + brsetup cluster_check, so queue and dashboards never
+# disagree on cluster membership.
+# shellcheck disable=SC1091
+source "$(dirname "$SCRIPT_PATH")/br-cluster-guard.sh"
+
+STATE_DIR_DEFAULT="$APP_ROOT/state"
+STATE_DIR="${BUCKET_ROLLER_STATE_DIR:-$STATE_DIR_DEFAULT}"
+
+# Index allowlist policy (same system set the CLI always excludes, plus the
+# "_" prefix rule): reject anything starting with "_" and the system indexes.
+SYSTEM_INDEXES=(_internaldb audit _metrics _introspection _configtracker _telemetry)
+INDEX_NAME_RE='^[A-Za-z0-9_.\-]+$'
+
+declare -a JOB_INDEXES=()
+JOB_DRY_RUN=0
+JOB_ROLL_WAIT=10
+JOB_TEST_MODE=0      # v2.6.0: seed synthetic test data instead of migrating
+JOB_TEST_BUCKETS=3   # warm-bucket cycles (CLI default)
+JOB_TEST_EVENTS=200  # synthetic events per cycle (CLI default)
+JOB_HEC_URL=""
+JOB_HEC_TOKEN=""
+JOB_HEC_INDEX="bucket_roller"
+JOB_LOG_FILE=""
+JOB_SPLUNK_HOME=""
+JOB_REQUESTED_VIA="cli"   # "app" when invoked from the Splunk UI bridge
+# Splunk base dir paths: letters/digits/dot/slash/underscore/+/@/- only
+# (no spaces, quotes, newlines - job files travel through SPL and JSON;
+# no '~' - it is never expanded in this context, so allowing it is a lie).
+SPLUNK_HOME_PATH_RE='^[A-Za-z0-9_./+@\-]+$'
+# splunk_home_has_dotdot PATH -> 0 if any '/'-delimited component is ".."
+# (component-wise: "/a..b" or "..x" are NOT traversal; "a/../b" and bare ".." are).
+splunk_home_has_dotdot() {
+    local rest="$1/" comp
+    while [[ "$rest" == */* ]]; do
+        comp="${rest%%/*}"
+        [[ "$comp" == ".." ]] && return 0
+        rest="${rest#*/}"
+    done
+    return 1
+}
+# HEC tokens: real tokens are hex/uuid/base64-ish. Restricting the charset
+# keeps json_escape from ever producing \" inside the token, which makes the
+# worker's pre-filing token blanking (sed) safe.
+HEC_TOKEN_RE='^[A-Za-z0-9_.:\-]+$'
+
+# Robust header extraction: comment/blank lines from line 2 until the FIRST
+# code line (no fragile hard-coded end range).
+usage() { awk 'FNR>1 { if ($0 ~ /^#/ || $0 ~ /^[[:space:]]*$/) { sub(/^#[[:space:]]?/, ""); print; next } exit }' "$0"; }
+
+# json_escape STRING -> JSON-safe string body (no surrounding quotes).
+# Same escaping rules as bin/bucket-roller (kept self-contained on purpose:
+# this script must run standalone, unprivileged, with no sourcing of the CLI).
+json_escape() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\t'/\\t}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\n'/\\n}
+    printf '%s' "$s"
+}
+
+# validate_index NAME -> 0 if allowed, else error message on stderr + 1
+validate_index() {
+    local name="$1" sys
+    if [[ ! "$name" =~ $INDEX_NAME_RE ]]; then
+        printf 'rejected index name: %s (only letters, digits, underscore, dot, hyphen allowed)\n' "$name" >&2
+        return 1
+    fi
+    [[ "$name" != _* ]] || { printf 'rejected index name: %s (names starting with "_" are not allowed)\n' "$name" >&2; return 1; }
+    for sys in "${SYSTEM_INDEXES[@]}"; do
+        [[ "$name" == "$sys" ]] && { printf 'rejected index name: %s (system index)\n' "$name" >&2; return 1; }
+    done
+    return 0
+}
+
+# new_job_id -> timestamp-pid-random hex (no uuidgen dependency)
+new_job_id() {
+    printf '%s-%s-%04x%04x\n' "$(date +%s)" "$$" "$RANDOM" "$RANDOM"
+}
+
+# spawn_worker_once - launch bucket-roller-worker (sibling of this script) as
+# a DETACHED ONE-SHOT drain: setsid (new session/process group) + nohup, stdio
+# redirected to <app dir>/log/worker.log. The worker drains the queue and
+# exits; nothing stays resident. Never fails the caller.
+spawn_worker_once() {
+    case "${BUCKET_ROLLER_NO_SPAWN:-}" in
+        ""|0|false|no) ;;
+        *) return 0 ;;
+    esac
+    local worker wlog
+    worker="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)/bucket-roller-worker"
+    [[ -x "$worker" ]] || return 0
+    wlog="$APP_ROOT/log/worker.log"
+    mkdir -p "$(dirname "$wlog")" 2>/dev/null || true
+    local -a args=(--once --state-dir "$STATE_DIR" --lock-file "$STATE_DIR/bucket-roller.lock")
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup "$worker" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
+    else
+        nohup "$worker" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
+    fi
+    disown 2>/dev/null || true
+    return 0
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --index)      [[ $# -ge 2 ]] || { echo "ERROR: --index requires a value" >&2; exit 2; }; JOB_INDEXES+=("$2"); shift ;;
+            --index=*)    JOB_INDEXES+=("${1#*=}") ;;
+            --dry-run)    JOB_DRY_RUN=1 ;;
+            --test-mode)    JOB_TEST_MODE=1 ;;
+            --test-mode=*)  v="${1#*=}"
+                            case "$v" in
+                                1|[yY]|true|TRUE|yes|on)  JOB_TEST_MODE=1 ;;
+                                0|[nN]|no|off|false|FALSE) JOB_TEST_MODE=0 ;;
+                                *) echo "ERROR: --test-mode must be true or false, got '$v'" >&2; exit 2 ;;
+                            esac ;;
+            --test-buckets)  [[ $# -ge 2 ]] || { echo "ERROR: --test-buckets requires a value" >&2; exit 2; }; JOB_TEST_BUCKETS="$2"; shift ;;
+            --test-buckets=*) JOB_TEST_BUCKETS="${1#*=}" ;;
+            --test-events)   [[ $# -ge 2 ]] || { echo "ERROR: --test-events requires a value" >&2; exit 2; }; JOB_TEST_EVENTS="$2"; shift ;;
+            --test-events=*)  JOB_TEST_EVENTS="${1#*=}" ;;
+            --roll-wait)  [[ $# -ge 2 ]] || { echo "ERROR: --roll-wait requires a value" >&2; exit 2; }; JOB_ROLL_WAIT="$2"; shift ;;
+            --roll-wait=*) JOB_ROLL_WAIT="${1#*=}" ;;
+            --hec-url)    [[ $# -ge 2 ]] || { echo "ERROR: --hec-url requires a value" >&2; exit 2; }; JOB_HEC_URL="$2"; shift ;;
+            --hec-url=*)  JOB_HEC_URL="${1#*=}" ;;
+            --hec-token)  [[ $# -ge 2 ]] || { echo "ERROR: --hec-token requires a value" >&2; exit 2; }; JOB_HEC_TOKEN="$2"; shift ;;
+            --hec-token=*) JOB_HEC_TOKEN="${1#*=}" ;;
+            --hec-index)  [[ $# -ge 2 ]] || { echo "ERROR: --hec-index requires a value" >&2; exit 2; }; JOB_HEC_INDEX="$2"; shift ;;
+            --hec-index=*) JOB_HEC_INDEX="${1#*=}" ;;
+            --log-file)   [[ $# -ge 2 ]] || { echo "ERROR: --log-file requires a value" >&2; exit 2; }; JOB_LOG_FILE="$2"; shift ;;
+            --log-file=*) JOB_LOG_FILE="${1#*=}" ;;
+            --splunk-home)  [[ $# -ge 2 ]] || { echo "ERROR: --splunk-home requires a value" >&2; exit 2; }; JOB_SPLUNK_HOME="$2"; shift ;;
+            --splunk-home=*) JOB_SPLUNK_HOME="${1#*=}" ;;
+            --state-dir)  [[ $# -ge 2 ]] || { echo "ERROR: --state-dir requires a value" >&2; exit 2; }; STATE_DIR="$2"; shift ;;
+            --state-dir=*) STATE_DIR="${1#*=}" ;;
+            --requested-via) [[ $# -ge 2 ]] || { echo "ERROR: --requested-via requires a value" >&2; exit 2; }; JOB_REQUESTED_VIA="$2"; shift ;;
+            --requested-via=*) JOB_REQUESTED_VIA="${1#*=}" ;;
+            --print-app-dir|--print-tool-dir) printf '%s\n' "$APP_ROOT"; exit 0 ;;
+            -h|--help)    usage; exit 0 ;;
+            *)            echo "ERROR: unknown option '$1' (try --help)" >&2; exit 2 ;;
+        esac
+        shift
+    done
+}
+
+# build_job_json JOB_ID -> job JSON on stdout (all values escaped)
+build_job_json() {
+    local job_id="$1" idx_json="" i
+    for i in "${JOB_INDEXES[@]}"; do
+        [[ -n "$idx_json" ]] && idx_json+=", "
+        idx_json+="\"$(json_escape "$i")\""
+    done
+    printf '{"job_id":"%s","created_at":%d,"created_by":"%s","requested_via":"%s","indexes":[%s],"options":{"dry_run":%s,"roll_wait":%d,"test_mode":%s,"test_buckets":%d,"test_events":%d,"hec_url":"%s","hec_token":"%s","hec_index":"%s","log_file":"%s","splunk_home":"%s"},"status":"queued"}' \
+        "$(json_escape "$job_id")" \
+        "$(date +%s)" \
+        "$(json_escape "${USER:-unknown}")" \
+        "$(json_escape "$JOB_REQUESTED_VIA")" \
+        "$idx_json" \
+        "$([[ $JOB_DRY_RUN -eq 1 ]] && echo true || echo false)" \
+        "$JOB_ROLL_WAIT" \
+        "$([[ $JOB_TEST_MODE -eq 1 ]] && echo true || echo false)" \
+        "$JOB_TEST_BUCKETS" \
+        "$JOB_TEST_EVENTS" \
+        "$(json_escape "$JOB_HEC_URL")" \
+        "$(json_escape "$JOB_HEC_TOKEN")" \
+        "$(json_escape "$JOB_HEC_INDEX")" \
+        "$(json_escape "$JOB_LOG_FILE")" \
+        "$(json_escape "$JOB_SPLUNK_HOME")"
+}
+
+main() {
+    parse_args "$@"
+
+    # Validate options.
+    [[ "$JOB_ROLL_WAIT" =~ ^[0-9]+$ ]] || { echo "ERROR: --roll-wait must be a non-negative integer, got '$JOB_ROLL_WAIT'" >&2; exit 2; }
+    # v2.6.0 test-mode knobs (same policy as the CLI / brqueue).
+    if [[ $JOB_TEST_MODE -eq 1 ]]; then
+        if ! { [[ "$JOB_TEST_BUCKETS" =~ ^[1-9][0-9]*$ ]] && [[ "$JOB_TEST_BUCKETS" -le 50 ]]; }; then
+            echo "ERROR: --test-buckets must be an integer 1..50, got '$JOB_TEST_BUCKETS'" >&2; exit 2
+        fi
+        if ! { [[ "$JOB_TEST_EVENTS" =~ ^[1-9][0-9]*$ ]] && [[ "$JOB_TEST_EVENTS" -le 10000 ]]; }; then
+            echo "ERROR: --test-events must be an integer 1..10000, got '$JOB_TEST_EVENTS'" >&2; exit 2
+        fi
+    fi
+    [[ "$JOB_REQUESTED_VIA" == "app" || "$JOB_REQUESTED_VIA" == "cli" ]] || { echo "ERROR: --requested-via must be 'app' or 'cli'" >&2; exit 2; }
+    if [[ -n "$JOB_SPLUNK_HOME" ]]; then
+        [[ "$JOB_SPLUNK_HOME" =~ $SPLUNK_HOME_PATH_RE ]] || {
+            echo "ERROR: --splunk-home must be a simple path (letters/digits/dot/slash/underscore/+/@/-; no '~', no '..' components), got '$JOB_SPLUNK_HOME'" >&2
+            exit 2
+        }
+        if splunk_home_has_dotdot "$JOB_SPLUNK_HOME"; then
+            echo "ERROR: --splunk-home must not contain '..' path components, got '$JOB_SPLUNK_HOME'" >&2
+            exit 2
+        fi
+    fi
+    if [[ -n "$JOB_HEC_TOKEN" ]]; then
+        # Never echo the token itself in the error message.
+        [[ "$JOB_HEC_TOKEN" =~ $HEC_TOKEN_RE ]] || {
+            echo "ERROR: --hec-token contains unsupported characters (allowed: letters, digits, underscore, dot, colon, hyphen)" >&2
+            exit 2
+        }
+    fi
+    if [[ ${#JOB_INDEXES[@]} -eq 0 ]]; then
+        echo "ERROR: at least one --index NAME is required" >&2
+        exit 2
+    fi
+    local idx
+    for idx in "${JOB_INDEXES[@]}"; do
+        validate_index "$idx" || exit 2
+    done
+
+    # v2.7.1 cluster guard: queued REAL jobs are refused on non-clustered (or
+    # unknown) instances BEFORE any state-dir side effect. NO override exists
+    # in the queue path - the UI must stay clean; a standalone REAL run can
+    # only go through the documented CLI escape hatch (--i-know-standalone).
+    # Dry runs and test mode are unaffected (they never rename live data).
+    if [[ $JOB_DRY_RUN -eq 0 && $JOB_TEST_MODE -eq 0 ]]; then
+        local cluster_mode
+        cluster_mode="$(br_detect_cluster_mode)"
+        if [[ "$cluster_mode" != "clustered" ]]; then
+            echo "ERROR: cluster guard - refusing to queue a REAL migration job: $(br_cluster_detail "$cluster_mode")" >&2
+            echo "The queue path has no override. For a documented standalone exception use the CLI directly:" >&2
+            echo "  bucket-roller --i-know-standalone ..." >&2
+            exit 1
+        fi
+    fi
+
+    # Create state dirs (best effort); fail clearly if queue/ is not writable.
+    local d
+    for d in "queue" "inprogress" "done" "failed"; do
+        mkdir -p "$STATE_DIR/$d" 2>/dev/null || true
+    done
+    if [[ ! -d "$STATE_DIR/queue" || ! -w "$STATE_DIR/queue" ]]; then
+        echo "ERROR: cannot write to queue directory: $STATE_DIR/queue (check ownership/permissions; the splunk user needs write access)" >&2
+        exit 1
+    fi
+
+    local job_id job_file
+    job_id="$(new_job_id)"
+    job_file="$STATE_DIR/queue/${job_id}.json"
+    if ! build_job_json "$job_id" > "$job_file"; then
+        rm -f "$job_file" 2>/dev/null || true
+        echo "ERROR: failed to write job file: $job_file" >&2
+        exit 1
+    fi
+    # Job files may carry options.hec_token until the worker processes them
+    # (it blanks the token before filing into done//failed/). Keep them 0600;
+    # the queue/ directory itself should be 0700/0750 splunk-owned.
+    chmod 0600 "$job_file" 2>/dev/null || true
+
+    # v2.5.0: auto-spawn a ONE-SHOT worker (detached). Replaces systemd/cron -
+    # the app folder is the whole product and nothing stays resident. Best
+    # effort: a failed spawn never fails the enqueue (the job file is already
+    # safely in queue/; a later enqueue or a manual --once run drains it).
+    # Disable with BUCKET_ROLLER_NO_SPAWN=1/true.
+    spawn_worker_once
+
+    printf '%s\n' "$job_id"
+}
+
+# Source guard: only run main() when executed, never when sourced.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

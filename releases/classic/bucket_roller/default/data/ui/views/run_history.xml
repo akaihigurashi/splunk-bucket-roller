@@ -1,0 +1,101 @@
+<form version="1.1" label="Bucket Roller Run History" restartKeyNone="true">
+  <!--
+    Run history: events by action over time + per-run summary.
+    Field extraction via explicit "| spath output=... path=event{}.k" (see
+    overview.xml comment for the nested-event schema rationale). run_id
+    correlates all events of one CLI invocation.
+  -->
+  <row>
+    <panel>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <div class="br-nav" role="navigation" aria-label="Bucket Roller">
+          <a class="br-nav-brand" href="/app/bucket_roller/overview" aria-label="calaguard">
+            <img class="br-nav-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          </a>
+          <div class="br-nav-pills">
+            <a class="br-nav-pill" href="/app/bucket_roller/overview">overview</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/start_migration">start migration</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/migration_progress">progress</a>
+            <a class="br-nav-pill active" href="/app/bucket_roller/run_history">run history</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/audit">audit</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
+          </div>
+          <div class="br-nav-meta">
+            <span class="br-nav-version">v3.0.1</span>
+            <a class="br-nav-home" href="/en-US">splunk home</a>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Events by action over time</title>
+      <chart>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath output=action path=event{}.action
+| timechart count by action</query>          <earliest>-7d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="charting.chart">column</option>
+        <option name="drilldown">none</option>
+      </chart>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Runs grouped by run_id</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath output=run_id path=event{}.run_id
+| spath output=action path=event{}.action
+| spath output=message path=event{}.message
+| eval outcome=mvindex(split(mvindex(split(message, "outcome="), 1), ";"), 0)
+| eval is_selected=if(action="index_selected", 1, null())
+| stats min(_time) as run_start max(_time) as run_last
+      sum(is_selected) as index_select_events
+      values(eval(if(action="run_end", outcome, null()))) as outcome
+      by run_id
+| eval run_start=strftime(run_start, "%Y-%m-%d %H:%M:%S"),
+       run_last=strftime(run_last, "%Y-%m-%d %H:%M:%S")
+| sort -run_start</query>
+          <earliest>-30d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <!-- v2.7.1: skipped-indexes audit (run_end message token). Pre-v2.7.1
+           events lack the token - honest fallback marker, never a blank. -->
+      <title>Skipped indexes per run (run_end audit)</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath output=run_id path=event{}.run_id
+| spath output=action path=event{}.action
+| spath output=message path=event{}.message
+| search action=run_end
+| eval skipped_indexes=mvindex(split(mvindex(split(message, "skipped_indexes="), 1), ";"), 0)
+| eval skipped_indexes=if(isnotnull(skipped_indexes), skipped_indexes, "(not recorded - pre-v2.7.1 event)")
+| eval run_time=strftime(_time, "%Y-%m-%d %H:%M:%S")
+| table run_time run_id skipped_indexes
+| sort -run_time</query>
+          <earliest>-30d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+</form>

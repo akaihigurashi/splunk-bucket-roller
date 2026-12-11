@@ -1,0 +1,98 @@
+<form version="1.1" label="Bucket Roller Audit Trail" restartKeyNone="true">
+  <!--
+    Audit trail: every bucket_roller:cli event, with the effective operator.
+
+    Provenance keys (operator, requested_via, job_id) are ADDITIVE event keys
+    introduced in v2.2.0 on run_start / guid_append / run_end events; older
+    events simply lack them. `operator` is stamped on run_start only, so the
+    table resolves it per `run_id` with a left `join` (the standard Splunk
+    search command) and falls back to an explicit marker when no run_start is
+    inside the search window.
+
+    Field extraction: ingested events carry a NESTED "event" object and bare
+    `| spath` does NOT flatten it on 9.2.x (live repro 2026-12-10), so every
+    query below extracts explicit keys with `| spath output=<f> path=event{}.k`
+    (proven live on the lab build). Schema: see overview.xml comment; ingest
+    metadata keys documented in "Format events for HTTP Event Collector":
+    https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector)
+
+    Brand: no red in this view (the ONE-red budget is spent on the dashboard
+    views); the chart uses aubergine/granite/success tokens only.
+  -->
+  <row>
+    <panel>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <div class="br-nav" role="navigation" aria-label="Bucket Roller">
+          <a class="br-nav-brand" href="/app/bucket_roller/overview" aria-label="calaguard">
+            <img class="br-nav-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          </a>
+          <div class="br-nav-pills">
+            <a class="br-nav-pill" href="/app/bucket_roller/overview">overview</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/start_migration">start migration</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/migration_progress">progress</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/run_history">run history</a>
+            <a class="br-nav-pill active" href="/app/bucket_roller/audit">audit</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
+          </div>
+          <div class="br-nav-meta">
+            <span class="br-nav-version">v3.0.1</span>
+            <a class="br-nav-home" href="/en-US">splunk home</a>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Audit events (last 7 days) — operator resolved from run_start per run_id</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath output=run_id path=event{}.run_id
+| spath output=job_id path=event{}.job_id
+| spath output=level path=event{}.level
+| spath output=action path=event{}.action
+| spath output=ev_index path=event{}.index
+| spath output=bucket path=event{}.bucket
+| spath output=message path=event{}.message
+| fields _time, run_id, job_id, level, action, ev_index, bucket, message
+| rename ev_index as index
+| join type=left run_id [ search index=bucket_roller sourcetype=bucket_roller:cli
+    | spath output=run_id path=event{}.run_id
+    | spath output=action path=event{}.action
+    | spath output=operator path=event{}.operator
+    | search action="run_start"
+    | fields run_id, operator ]
+| eval operator=if(isnotnull(operator), operator, "(no run_start in window)")
+| sort -_time</query>
+          <earliest>-7d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Actions over time</title>
+      <chart>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath output=action path=event{}.action
+| timechart count by action</query>
+          <earliest>-7d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="charting.chart">column</option>
+        <!-- Brand tokens (no red in this view): aubergine-800, granite-600,
+             success green. -->
+        <option name="charting.seriesColors">[#3a1030,#5f5360,#1d7348]</option>
+        <option name="drilldown">none</option>
+      </chart>
+    </panel>
+  </row>
+</form>

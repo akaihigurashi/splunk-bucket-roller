@@ -1,0 +1,134 @@
+<form version="1.1" label="Bucket Roller Overview" restartKeyNone="true">
+  <!--
+    Bucket Roller Overview.
+    Source: CLI run events ingested on-instance (index=bucket_roller, sourcetype=bucket_roller:cli).
+    The CLI sends the payload as a nested JSON "event" object. Bare "| spath"
+    does NOT flatten nested objects on 9.2.x (live repro 2026-12-10), so every
+    query below extracts explicit keys with "| spath output=<f> path=event{}.k"
+    (proven live on the lab build). Two more 9.2.x quirks (live repro
+    2026-12-10): "| search isnotnull(f)" silently filters out EVERY row
+    ("where isnotnull(f)" / 'search f="*"' work), and named-capture rex
+    patterns written as XML entities (?&lt;f&gt;...) reach the search
+    engine UNDECODED on this build (regex compile error -> 0 rows). The
+    tiles below therefore use 'search f="*"' plus entity-free
+    split/mvindex eval extraction instead of rex named groups.
+    (ingest metadata keys - time/host/source/
+    sourcetype/index - are documented in "Format events for HTTP Event
+    Collector":
+    https://docs.splunk.com/Documentation/Splunk/8.2.12/Data/FormateventsforHTTPEventCollector)
+
+  Branding: the first html block carries the ONE reliable CSS channel for
+  Splunk 9.2 Simple XML (inline <style> + @import of the app theme; <link>,
+  <script> and application.css autoload are all stripped by the view
+  sanitizer — verified live). The aubergine header band is the app "nav area"
+  identity; panels/tables below are themed by the same stylesheet.
+  -->
+  <row>
+    <panel>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <div class="br-nav" role="navigation" aria-label="Bucket Roller">
+          <a class="br-nav-brand" href="/app/bucket_roller/overview" aria-label="calaguard">
+            <img class="br-nav-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          </a>
+          <div class="br-nav-pills">
+            <a class="br-nav-pill active" href="/app/bucket_roller/overview">overview</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/start_migration">start migration</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/migration_progress">progress</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/run_history">run history</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/audit">audit</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
+          </div>
+          <div class="br-nav-meta">
+            <span class="br-nav-version">v3.0.1</span>
+            <a class="br-nav-home" href="/en-US">splunk home</a>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Latest run outcome</title>
+      <single>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath output=action path=event{}.action
+| spath output=message path=event{}.message
+| search action="run_end"
+| eval outcome=mvindex(split(mvindex(split(message, "outcome="), 1), ";"), 0)
+| search outcome="*"
+| sort -_time
+| head 1
+| table outcome message</query>
+          <earliest>-7d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Runs (last 24h)</title>
+      <single>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath output=action path=event{}.action
+| spath output=run_id path=event{}.run_id
+| search action="run_start"
+| stats dc(run_id) as runs</query>
+          <earliest>-24h@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Legacy buckets remaining (last run total)</title>
+      <single>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath output=action path=event{}.action
+| spath output=message path=event{}.message
+| search action="run_end"
+| eval remaining=mvindex(split(mvindex(split(message, "total_legacy_buckets="), 1), ";"), 0)
+| search remaining="*"
+| sort -_time
+| head 1
+| table remaining</query>
+          <earliest>-7d@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Recent events</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cli
+| spath output=run_id path=event{}.run_id
+| spath output=level path=event{}.level
+| spath output=action path=event{}.action
+| spath output=ev_index path=event{}.index
+| spath output=bucket path=event{}.bucket
+| spath output=guid path=event{}.guid
+| spath output=message path=event{}.message
+| rename ev_index as event_index, message as event_message
+| table _time run_id level action event_index bucket guid event_message
+| sort -_time
+| head 50</query>
+          <earliest>-24h@h</earliest>
+          <latest>now</latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+</form>

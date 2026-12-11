@@ -1,0 +1,219 @@
+<form version="1.1" label="Start Migration" restartKeyNone="true">
+  <!--
+    Bucket Roller - Start Migration (Calaguard app).
+
+    WHY NO Simple-XML FORM CONTROLS (live repro 2026-12-10, Splunk 9.2.1):
+    <fieldset>/<input> form controls make the client dashboard renderer throw
+    "Already have instance with id: submit" (registerInstance/
+    _updateSubmitButton) mid-materialization; the view then stays on
+    "Loading..." forever. This view is therefore a PLAIN DASHBOARD: search-
+    populated tables plus STATIC html anchors. Works with zero JS (the
+    sanitizer strips <script> anyway) and zero form machinery.
+
+    INTERACTION MODEL (v2.7.0, steer 2026-12-10 - user on v2.6.4: "it says to
+    select, but when i click on an index it just opens the search"). The old
+    "(pick one)" list implied a selection control this build cannot render.
+    PROBE EVIDENCE (throwaway br_probe_links view, akasplunk 9.2.1, two rounds
+    2026-12-10): URL-in-cell (absolute AND relative), a field named "link",
+    eval'd <a> html, drilldown/link fields (earlier repro) and the <event>
+    panel renderer ALL come out as inert text or zero rows; ONLY static html
+    anchors are clickable. Hence the honest model: step 1 is an INFORMATIONAL
+    legacy-only list (no selection copy anywhere), step 2 is the ONE proven-
+    clickable action - a static anchor preloading "| brqueue -index -dry_run
+    true". The operator types/pastes one index name from step 1, reviews the
+    command, presses Run.
+
+    LEGACY-ONLY LIST (v2.7.0): dbinspect scoped "index=* | where NOT
+    match(index, "^_")", ALL-TIME (unscoped dbinspect returns 0 rows and rows
+    are time-range filtered - v2.6.2 live quirks). Legacy = the DIRECTORY-NAME
+    pattern in path: dbinspect's bucketId is "<index>~<gen>~<GUID>", NOT the
+    dir name (live probe 2026-12-10), so the match runs on path. Empty state =
+    an appendpipe message row (mechanism probe-verified 2026-12-10: fires only
+    when the main side is empty). Caveat: dbinspect lists LOADED buckets; the
+    CLI's filesystem scan (db/ + colddb/) is authoritative for a run.
+
+    Brand rules: ONE accent-red CTA per view (the step-2 queue anchor);
+    warnings never rely on color alone; calm, precise voice.
+  -->
+  <row>
+    <panel>
+      <html>
+        <style>@import url("/static/app/bucket_roller/application.css");</style>
+        <div class="br-nav" role="navigation" aria-label="Bucket Roller">
+          <a class="br-nav-brand" href="/app/bucket_roller/overview" aria-label="calaguard">
+            <img class="br-nav-logo" src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" />
+          </a>
+          <div class="br-nav-pills">
+            <a class="br-nav-pill" href="/app/bucket_roller/overview">overview</a>
+            <a class="br-nav-pill active" href="/app/bucket_roller/start_migration">start migration</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/migration_progress">progress</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/run_history">run history</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/audit">audit</a>
+            <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
+          </div>
+          <div class="br-nav-meta">
+            <span class="br-nav-version">v3.0.1</span>
+            <a class="br-nav-home" href="/en-US">splunk home</a>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <html>
+        <div class="br-hero">
+          <h1>Queue a GUID-suffix bucket migration</h1>
+          <p>The job runs as the splunk user (no sudo); the root worker path is only for
+          documented edge cases. A failed run always ends with Splunk restarted.</p>
+          <div class="br-hero-accent"></div>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <html>
+        <!-- v2.7.1 cluster guard banner: BIG, brand-red, always visible. Feeds
+             the dark overhaul (2.7.2) - refusal messaging must stay loud. -->
+        <div class="br-cluster-banner" role="alert">
+          <div class="br-cluster-banner-icon" aria-hidden="true">(!)</div>
+          <div class="br-cluster-banner-body">
+            <strong>Cluster guard:</strong> REAL migrations are REFUSED on instances
+            that are not part of an indexer cluster. The GUID suffix exists to give
+            cluster peers a replication target - without peers there is nothing to
+            replicate to. Dry runs and test mode are unaffected. Documented
+            CLI-only escape hatch: <code class="br-mono">--i-know-standalone</code>
+            (the queue path has no override - see the live verdict below).
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>This instance: cluster membership (live verdict)</title>
+      <table>
+        <search>
+          <query>| brsetup -action cluster_check</query>
+          <earliest>0</earliest>
+          <latest></latest>
+          <refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+        <format type="color" field="result">
+          <colorPalette type="map">{"clustered":#1D7348,"standalone":#D8232A,"unknown":#D8232A}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <html>
+        <!-- Persistent warning strip (always visible): icon + word, never color alone. -->
+        <div class="br-status br-warn br-warning-strip">
+          <span class="br-icon">(!)</span>
+          <span><strong>Potentially dangerous:</strong> a REAL run (dry run off) STOPS
+          Splunk during the rename phase and renames live index data with no built-in
+          undo. Take a backup or snapshot first. Click the row links for DRY RUNS until
+          you have a backup. One instance at a time.</span>
+        </div>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>1 - Migration candidates: indexes with stray legacy buckets</title>
+      <table>
+        <search>
+          <query>| dbinspect index=* | where NOT match(index, "^_")
+| where match(path, "/(db|rb|tb)_[0-9]+_[0-9]+_[0-9]+$")
+| stats count AS legacy_buckets BY index
+| eval note=""
+| appendpipe [ stats count | where count=0 | eval index="(none)", legacy_buckets=0, note="nothing to migrate - all buckets carry the GUID suffix" ]
+| table index legacy_buckets note
+| sort - legacy_buckets</query>
+          <earliest>0</earliest>
+          <latest></latest>
+        </search>
+        <option name="drilldown">none</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <html>
+        <p class="br-hint">Informational list - the rows are NOT controls (Splunk
+        9.2.1 renders per-row links inert; the queue action is the single link
+        in step 2). System indexes (<code class="br-mono">^_*</code>) are never
+        listed. dbinspect reports loaded buckets; the CLI's filesystem scan
+        (db/ + colddb/) is authoritative for what a run would do. Selected
+        indexes with zero legacy buckets are reported in the run_end audit as
+        <code class="br-mono">skipped_indexes=&lt;index&gt;:nothing_to_migrate</code>
+        (visible on <a href="/app/bucket_roller/run_history">run history</a>).</p>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>2 - Queue a job: one link opens the pre-filled search</title>
+      <html>
+        <p><a class="br-cta" href="/app/search/search?q=%7C%20brqueue%20-index%20-dry_run%20true">Queue a migration search</a>
+        - the Search app opens with <code class="br-mono">| brqueue -index -dry_run true</code>
+        already loaded: type (or paste) ONE index name from the table above right
+        after <code class="br-mono">-index</code>, review the command, then press
+        <strong>Run</strong> to enqueue ONE job. The preloaded form is a DRY RUN -
+        it only previews the plan, it changes nothing.</p>
+        <p>For a REAL run change <code class="br-mono">true</code> to
+        <code class="br-mono">false</code> deliberately: backup or snapshot first,
+        one instance at a time. The auto-spawned worker drains the queue directory
+        within seconds; follow it on
+        <a href="/app/bucket_roller/migration_progress">progress</a> and
+        <a href="/app/bucket_roller/run_history">run history</a>.</p>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>3 - Queue options (one line each, defaults inline)</title>
+      <html>
+        <pre class="br-mono">| brqueue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true|false] [-roll_wait 10]
+  [-test_mode true] [-test_buckets 3] [-test_events 200] [-splunk_home /opt/splunk]</pre>
+        <div class="br-optgroup">
+          <h4>core</h4>
+          <ul class="br-opts">
+            <li><code class="br-mono">-index &lt;name&gt;</code> - the index to migrate. Repeat the flag per index. <strong>Required.</strong></li>
+            <li><span class="br-icon">(!)</span> <code class="br-mono">-dry_run true|false</code> - <strong>default false: a REAL run.</strong> A real run stops Splunk during the rename phase and renames live index data with no built-in undo. Keep <code class="br-mono">true</code> until you have a backup.</li>
+            <li><code class="br-mono">-roll_wait &lt;seconds&gt;</code> - max seconds to wait for hot buckets to roll before proceeding. Default 10.</li>
+            <li><code class="br-mono">-splunk_home &lt;path&gt;</code> - Splunk base dir. Default: auto-detect (environment, app location, <code class="br-mono">/opt/splunk</code>, running splunkd).</li>
+          </ul>
+        </div>
+        <div class="br-optgroup">
+          <h4>rehearsal (test mode)</h4>
+          <ul class="br-opts">
+            <li><code class="br-mono">-test_mode true|false</code> - default false. True seeds synthetic legacy buckets into the SELECTED existing index instead of migrating real data; Splunk is NOT stopped. Requires at least one <code class="br-mono">-index</code>.</li>
+            <li><code class="br-mono">-test_buckets &lt;n&gt;</code> - warm-bucket cycles to seed. Default 3 (range 1-50).</li>
+            <li><code class="br-mono">-test_events &lt;n&gt;</code> - synthetic events per cycle. Default 200 (range 1-10000).</li>
+          </ul>
+        </div>
+        <div class="br-optgroup">
+          <h4>advanced (usually leave alone)</h4>
+          <ul class="br-opts">
+            <li><code class="br-mono">-state_dir &lt;path&gt;</code> - queue/state root. Default: <code class="br-mono">&lt;app&gt;/state</code>.</li>
+          </ul>
+        </div>
+        <p class="br-hint">Jobs are files in the queue directory; the auto-spawned worker
+        moves them to <code class="br-mono">done/</code> (or <code class="br-mono">failed/</code>)
+        within seconds and reports on the dashboards.</p>
+      </html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <html>
+        <div class="br-footer">© 2026 Calaguard ·
+        <a href="https://github.com/akaihigurashi/splunk-bucket-roller">github.com/akaihigurashi/splunk-bucket-roller</a></div>
+      </html>
+    </panel>
+  </row>
+</form>

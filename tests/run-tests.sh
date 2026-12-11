@@ -3499,6 +3499,61 @@ PYEOF
 
 run_test "57. v3.0.0 perf guard: bucket-heavy scan memo + payload median < 250 ms under poll cadence" test_perf_v300
 
+# 58 (v3.0.1): the BUILT variant trees are TRACKED so shouldipanic's sync.py
+# can zip them straight from main for /dl (dist/ stays ignored local-only).
+test_releases_v301() {
+    local REL="$REPO_ROOT/releases" S="$REPO_ROOT/bucket_roller"
+    local C="$REL/classic/bucket_roller" W="$REL/webapp/bucket_roller"
+    local want got nviews narch
+    [[ -d "$C" && -d "$W" ]] || { printf '  releases trees missing (%s)\n' "$REL" >&2; return 1; }
+    want="$(awk -F' = ' '/^version = /{print $2; exit}' "$S/default/app.conf")"
+    [[ -n "$want" ]] || { printf '  no version in source app.conf\n' >&2; return 1; }
+    for t in "$C" "$W"; do
+        got="$(awk -F' = ' '/^version = /{print $2; exit}' "$t/default/app.conf")"
+        [[ "$got" == "$want" ]] || { printf '  %s: app.conf version %s != source %s\n' "$t" "$got" "$want" >&2; return 1; }
+    done
+    # classic: zero webapp references (the packager guard, re-checked on the tracked tree)
+    if grep -rni webapp "$C" >/dev/null 2>&1; then
+        printf '  classic releases tree mentions webapp:\n' >&2
+        grep -rni webapp "$C" | head -3 >&2
+        return 1
+    fi
+    # webapp: exactly ONE view (launcher.xml), default nav, SPA statics at source version
+    nviews="$(find "$W/default/data/ui/views/" -maxdepth 1 -type f 2>/dev/null | wc -l)"
+    [[ "$nviews" == "1" && -f "$W/default/data/ui/views/launcher.xml" ]] || { printf '  webapp views: %s (want exactly launcher.xml)\n' "$(find "$W/default/data/ui/views/" -maxdepth 1 -type f -printf '%f ' 2>/dev/null)" >&2; return 1; }
+    grep -q 'default="true"' "$W/default/data/ui/nav/default.xml" || { printf '  webapp nav default missing\n' >&2; return 1; }
+    [[ -f "$W/appserver/static/webapp/index.html" ]] || { printf '  webapp statics missing\n' >&2; return 1; }
+    grep -q "\"$want\"" "$W/appserver/static/webapp/js/version.js" || { printf '  webapp BR_VERSION != %s\n' "$want" >&2; return 1; }
+    # xml well-formed across ALL THREE trees (source + both releases)
+    python3 - "$S" "$C" "$W" <<'PYEOF' || return 1
+import glob, sys
+import xml.dom.minidom
+n = 0
+for root in sys.argv[1:]:
+    for f in sorted(glob.glob(root + "/default/data/ui/**/*.xml", recursive=True)):
+        xml.dom.minidom.parse(f)
+        n += 1
+assert n >= 13, "only %d xml files seen (want source 7 + classic 7 + webapp 2)" % n
+print("releases xml OK: %d files well-formed" % n)
+PYEOF
+    # codeload visibility: never ignored; when tracked, git-archive must carry them
+    if git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+        if git -C "$REPO_ROOT" check-ignore -q releases/classic/bucket_roller/default/app.conf; then
+            printf '  releases/ is git-IGNORED - codeload cannot see it\n' >&2
+            return 1
+        fi
+        if [[ -n "$(git -C "$REPO_ROOT" ls-files releases | head -1)" ]]; then
+            narch="$(git -C "$REPO_ROOT" archive HEAD | tar -t | grep -c '^releases/' || true)"
+            [[ "$narch" -gt 50 ]] || { printf '  git-archive HEAD carries only %s releases entries\n' "$narch" >&2; return 1; }
+            printf '  git-archive HEAD: %s releases entries visible to codeload\n' "$narch"
+        fi
+    fi
+    printf '  releases OK: classic+webapp v%s lockstep, xml + codeload visibility\n' "$want"
+    return 0
+}
+
+run_test "58. v3.0.1 releases: tracked variant trees for /dl - version lockstep, classic zero-webapp, webapp launcher-only, xml x3 trees, git-archive visible" test_releases_v301
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

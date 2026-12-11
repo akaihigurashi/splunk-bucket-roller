@@ -1,0 +1,10 @@
+<nav default_view="overview">
+  <collection label="Bucket Roller">
+    <view name="overview" />
+    <view name="start_migration" />
+    <view name="run_history" />
+    <view name="migration_progress" />
+    <view name="audit" />
+    <view name="setup" />
+  </collection>
+</nav>
