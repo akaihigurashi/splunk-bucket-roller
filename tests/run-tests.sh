@@ -4417,6 +4417,19 @@ test_state_hygiene_v305() {
 
 run_test "67. v3.0.5 state hygiene: no runtime run/spool artifacts tracked (source+releases); package builds carry no state/log" test_state_hygiene_v305
 
+# ----------------------------------------------------------------------------
+# Test 68: v3.0.6 index-persistence. Wraps the standalone hermetic suite
+# (tests/test-index-persist.sh): auth-enforcing stub splunkd, two indexes,
+# authenticated delivery -> searchable, drop-in payload keys, WIPE-STATE
+# survival (cluster-overwrite proof), labeled local-cache fallback, spool
+# re-delivery via the real CLI drain, UI renders from index + source badges.
+# ----------------------------------------------------------------------------
+test_index_persist_v306() {
+    bash "$REPO_ROOT/tests/test-index-persist.sh"
+}
+
+run_test "68. v3.0.6 index-persistence: two-index read via operator session, drop-in keys, wipe-survival, labeled fallback, spool re-delivery, UI badges" test_index_persist_v306
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

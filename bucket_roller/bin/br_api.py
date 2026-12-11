@@ -9,11 +9,16 @@ fetches it same-origin with the session cookie:
 
 GET: single payload (stats + runs + audit tail + candidates + guard verdict)
 so the handler needs NO query-string parsing and the SPA can cache one fetch
-per refresh. Source of truth: <app>/log/bucket_roller.log + the filesystem
-scan (br_logparse.py - pure, unit-tested by harness test 51). Guard verdict is
-read from the shared cluster-guard lib via a short-lived subprocess with a
-30 s cache; ANY failure degrades to "unknown" (the SPA shows it honestly -
-there is NO mock-data fallback anywhere in shipped code).
+per refresh. v3.0.6 SOURCE OF TRUTH: the bucket_roller INDEX (full audit/event
+stream) and bucket_roller_snapshot INDEX (per-bucket state), read via the
+operator's session key - because a cluster bundle overwrite wipes app-local
+state. The app-local log (<app>/log/bucket_roller.log) + filesystem scan
+(br_logparse.py - pure, unit-tested by harness test 51) are a LABELED FALLBACK
+CACHE only, used when an index is unreachable; payload["read_source"] /
+["sources"] tell the UI which source served each section (index vs local-cache).
+Guard verdict is read from the shared cluster-guard lib via a short-lived
+subprocess with a 30 s cache; ANY failure degrades to "unknown" (the SPA shows
+it honestly - there is NO mock-data fallback anywhere in shipped code).
 
 POST (v3.0.0): action endpoints that EXECUTE server-side, running the SAME
 code paths as the CLI (bin/bucket_roller_setup -action ..., bin/
@@ -23,7 +28,10 @@ destructive actions (create_indexes, and a REAL queue = not dry_run and not
 test_mode) additionally require the admin role, read via current-context with
 the handler's session key and FAIL CLOSED when introspection is unavailable.
 Read-only actions (status, detect, count) and rehearsal queueing
-(dry_run/test_mode) need any authenticated session. The standalone guard
+(dry_run/test_mode) need any authenticated session. v3.0.6 publish_snapshot
+(delivers the per-bucket inventory into bucket_roller_snapshot via the operator
+session) also needs any authenticated session - it writes app audit data only,
+never user indexes/buckets. The standalone guard
 refusal is enforced HERE, not merely displayed: a REAL queue on a
 non-clustered instance is refused unless the operator sets force=true (v3.0.3
 audited bypass; the CLI's --force equivalent). Index names are re-validated
@@ -75,6 +83,38 @@ _LOG_CACHE = [None, None]
 # parsed lines (newest kept).
 LOG_TAIL_BYTES = 4 * 1024 * 1024
 LOG_MAX_LINES = 20000
+
+# ---- v3.0.6 index-persistence (user: cluster bundle overwrite wipes app-local
+# state, so EVERY run artifact must live in a Splunk INDEX) --------------------
+# Two indexes, read via the OPERATOR's session key (self.sessionKey - the same
+# auth proven for the v3.0.4 count action):
+#   bucket_roller           full audit/event stream (sourcetype bucket_roller:cli)
+#                           -> runs / audit tail / audit_stats / event_audit
+#   bucket_roller_snapshot  per-bucket state inventory (bucket_roller:bucket)
+#                           -> bucket_state detail (names/guid/state/size/
+#                              eventCount/earliest/latest/migrated/run_id)
+# The app-local log/state is a LABELED FALLBACK CACHE only, used when an index
+# is unreachable. Payload keys are unchanged (drop-in for the UI); the new
+# additive keys are "bucket_state", "read_source" and "sources".
+AUDIT_INDEX = "bucket_roller"
+SNAPSHOT_INDEX = "bucket_roller_snapshot"
+AUDIT_SOURCETYPE = "bucket_roller:cli"
+SNAPSHOT_SOURCETYPE = "bucket_roller:bucket"
+INDEX_READ_TTL = 30          # same cadence as the guard/scan caches (3 s polls)
+INDEX_READ_ENABLED = True    # tests disable to force the labeled local fallback
+INDEX_MGMT_URI = None        # test override; None => resolve from splunk home
+_AUDIT_IDX_CACHE = [0.0, None]   # (ts, (rows|None, error|None))
+_SNAP_IDX_CACHE = [0.0, None]    # (ts, (records|None, error|None))
+
+AUDIT_SPL = (
+    "search index=%s sourcetype=%s earliest=-30d | spath | sort 0 -_time "
+    "| head %d | table _time, time, level, message, run_id, action"
+    % (AUDIT_INDEX, AUDIT_SOURCETYPE, LOG_MAX_LINES))
+SNAPSHOT_SPL = (
+    "search index=%s sourcetype=%s earliest=-30d | spath | sort 0 -_time "
+    "| head %d | table _time, time, run_id, index, bucket, guid, state, "
+    "size_bytes, event_count, earliest, latest, migrated, subdir"
+    % (SNAPSHOT_INDEX, SNAPSHOT_SOURCETYPE, LOG_MAX_LINES))
 
 
 def _version():
@@ -326,8 +366,272 @@ def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=Fal
     return cmd
 
 
-def build_payload():
-    state, lines = _read_log()
+# ---- v3.0.6 index-read helpers (operator-session search; labeled fallback) --
+def _idx_transport(session_key):
+    """REST transport authenticated with the OPERATOR's session key (no stored
+    creds). Reuses br_eventcount.RestTransport (the v3.0.4 count-action path,
+    live-proven). INDEX_MGMT_URI overrides the endpoint for hermetic tests."""
+    import br_eventcount as ec
+    home = _splunk_home()
+    auth = {"session_key": session_key} if session_key else None
+    uri = INDEX_MGMT_URI or ec._mgmt_uri_from_home(home)
+    return ec.RestTransport(splunk_home=home, auth=auth, mgmt_uri=uri, deadline_s=30)
+
+
+def _parse_evt_time(row):
+    """Event time -> datetime|None. Prefers the event's own epoch `time` field
+    (HEC), falls back to Splunk `_time` (epoch number OR ISO8601 string)."""
+    for key in ("time", "_time"):
+        v = row.get(key)
+        if v is None or v == "":
+            continue
+        try:
+            return datetime.fromtimestamp(float(v))
+        except (TypeError, ValueError, OSError, OverflowError):
+            pass
+        if isinstance(v, str):
+            try:
+                return datetime.fromisoformat(v.replace("Z", "+00:00"))
+            except ValueError:
+                for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z",
+                            "%Y-%m-%d %H:%M:%S"):
+                    try:
+                        return datetime.strptime(v, fmt)
+                    except ValueError:
+                        continue
+    return None
+
+
+def _rows_to_lines(rows):
+    """Index search rows (newest-first) -> lp.parse_lines-shaped events in
+    ASCENDING order, so lp.group_runs/audit_tail/audit_stats/event_audit_tail
+    work UNCHANGED (payload keys stay drop-in). Hostile/string payloads are
+    coerced/skipped at the boundary - never a fabricated line."""
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        msg, lvl = r.get("message"), r.get("level")
+        if not isinstance(msg, str) or not isinstance(lvl, str):
+            continue
+        out.append({"ts": _parse_evt_time(r), "level": lvl.upper(), "msg": msg})
+    out.reverse()   # newest-first rows -> ascending for the lp parsers
+    return out
+
+
+def _audit_lines_with_source(session_key, local_state, local_lines):
+    """(lines, source, log_state). Index primary; local log = labeled fallback
+    cache when the index is unreachable. source in {index, local-cache}."""
+    if INDEX_READ_ENABLED and (session_key or INDEX_MGMT_URI):
+        if _AUDIT_IDX_CACHE[1] is None or time.time() - _AUDIT_IDX_CACHE[0] >= INDEX_READ_TTL:
+            try:
+                rows = _idx_transport(session_key).search(AUDIT_SPL)
+                err = None
+            except Exception as e:  # CountError / ImportError / transport - honest fallback
+                rows, err = None, str(e)
+            _AUDIT_IDX_CACHE[0] = time.time()
+            _AUDIT_IDX_CACHE[1] = (rows, err)
+        rows, _err = _AUDIT_IDX_CACHE[1]
+        if rows is not None:
+            return _rows_to_lines(rows), "index", "ok"
+    return local_lines, "local-cache", local_state
+
+
+def _coerce_int(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return int(v) if v == int(v) else None
+    if isinstance(v, str):
+        s = v.strip()
+        if s in ("", "null", "None"):
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _coerce_bool(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "1", "yes")
+    if isinstance(v, (int, float)):
+        return bool(v)
+    return False
+
+
+def _norm_bucket_record(r):
+    """One snapshot row -> a normalized per-bucket state record (coerced)."""
+    return {
+        "index": r.get("index") if isinstance(r.get("index"), str) else "",
+        "bucket": r.get("bucket") if isinstance(r.get("bucket"), str) else "",
+        "guid": r.get("guid") if isinstance(r.get("guid"), str) else "",
+        "state": r.get("state") if isinstance(r.get("state"), str) else "",
+        "subdir": r.get("subdir") if isinstance(r.get("subdir"), str) else "",
+        "size_bytes": _coerce_int(r.get("size_bytes")),
+        "event_count": _coerce_int(r.get("event_count")),
+        "earliest": _coerce_int(r.get("earliest")),
+        "latest": _coerce_int(r.get("latest")),
+        "migrated": _coerce_bool(r.get("migrated")),
+        "run_id": r.get("run_id") if isinstance(r.get("run_id"), str) else "",
+    }
+
+
+def _dedup_snapshot(rows):
+    """Newest-first rows -> one record per (index, bucket), newest wins."""
+    seen, out = set(), []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        rec = _norm_bucket_record(r)
+        key = (rec["index"], rec["bucket"])
+        if not rec["bucket"] or key in seen:
+            continue
+        seen.add(key)
+        out.append(rec)
+    return out
+
+
+def _bucket_state_with_source(session_key, home):
+    """(bucket_state_records, source). Snapshot INDEX primary; filesystem
+    detail = labeled fallback when the index is unreachable."""
+    if INDEX_READ_ENABLED and (session_key or INDEX_MGMT_URI):
+        if _SNAP_IDX_CACHE[1] is None or time.time() - _SNAP_IDX_CACHE[0] >= INDEX_READ_TTL:
+            try:
+                rows = _idx_transport(session_key).search(SNAPSHOT_SPL)
+                recs, err = _dedup_snapshot(rows), None
+            except Exception as e:
+                recs, err = None, str(e)
+            _SNAP_IDX_CACHE[0] = time.time()
+            _SNAP_IDX_CACHE[1] = (recs, err)
+        recs, _err = _SNAP_IDX_CACHE[1]
+        if recs is not None:
+            return recs, "index"
+    return _fs_bucket_detail(home), "local-cache"
+
+
+def _fs_bucket_detail(home):
+    """Per-bucket filesystem inventory (fallback + publish source): name/guid/
+    state/size/earliest/latest/migrated/subdir for every db_/rb_/tb_/hot_v1_
+    bucket dir in db/ + colddb/ of every candidate index."""
+    import br_eventcount as ec
+    out = []
+    dbroot = os.path.join(home, "var", "lib", "splunk")
+    try:
+        idxs = sorted(os.listdir(dbroot))
+    except OSError:
+        return out
+    for idx in idxs:
+        if not lp.is_candidate_index(idx):
+            continue
+        for sub in ("db", "colddb"):
+            d = os.path.join(dbroot, idx, sub)
+            try:
+                names = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for name in names:
+                p = os.path.join(d, name)
+                if not os.path.isdir(p):
+                    continue
+                migrated = bool(lp.GUID_DIR_RE.search(name))
+                rng = ec._range_of_dir(name) if ec.BUCKET_DIR_RE.match(name) else None
+                if name.startswith("hot_v1_"):
+                    state = "hot"
+                elif sub == "colddb":
+                    state = "cold"
+                elif name.startswith("rb_"):
+                    state = "replicated"
+                elif name.startswith("tb_"):
+                    state = "thawed"
+                else:
+                    state = "warm"
+                guid = ""
+                gm = lp.GUID_DIR_RE.search(name)
+                if gm:
+                    guid = name[gm.start() + 1:]
+                out.append({"index": idx, "bucket": name, "guid": guid,
+                            "state": state, "subdir": sub,
+                            "size_bytes": lp._dir_bytes(p), "event_count": None,
+                            "earliest": rng[0] if rng else None,
+                            "latest": rng[1] if rng else None,
+                            "migrated": migrated, "run_id": ""})
+    return out
+
+
+def publish_snapshot(session_key, run_id=None, user=None):
+    """Deliver the CURRENT per-bucket inventory into bucket_roller_snapshot via
+    the operator session (oneshot input REST). This is the write side that makes
+    the snapshot index real WITHOUT a bin/ change; the CLI also emits snapshots
+    at run time (see docs/index-persistence-integration.md). Best-effort enrich
+    of event_count/state from dbinspect. Returns {ok, delivered, error}."""
+    import br_eventcount as ec
+    home = _splunk_home()
+    records = _fs_bucket_detail(home)
+    # enrich event_count + Splunk-side state from dbinspect (bounded to candidates)
+    try:
+        tr = _idx_transport(session_key)
+        by_idx = {}
+        for rec in records:
+            by_idx.setdefault(rec["index"], []).append(rec)
+        for idx, recs in by_idx.items():
+            try:
+                rows = tr.search("| dbinspect index=%s" % idx)
+            except Exception:
+                continue
+            by_path = {}
+            for row in rows:
+                if isinstance(row, dict) and isinstance(row.get("path"), str):
+                    by_path[os.path.basename(row["path"])] = row
+            for rec in recs:
+                row = by_path.get(rec["bucket"])
+                if row:
+                    rec["event_count"] = _coerce_int(row.get("eventCount"))
+                    if isinstance(row.get("state"), str):
+                        rec["state"] = row["state"]
+    except Exception:
+        pass  # enrichment is best-effort; FS inventory still delivers
+    if not records:
+        return {"ok": True, "delivered": 0, "error": None}
+    now = int(time.time())
+    host = os.environ.get("HOSTNAME", "localhost")
+    lines = []
+    for rec in records:
+        evt = dict(rec)
+        evt["run_id"] = run_id or ""
+        evt["requested_via"] = "app"
+        evt["published_by"] = user or ""
+        lines.append(json.dumps({"time": now, "host": host, "index": SNAPSHOT_INDEX,
+                                 "source": "bucket-roller", "sourcetype": SNAPSHOT_SOURCETYPE,
+                                 "event": evt}))
+    tmp = None
+    try:
+        import tempfile
+        fd, tmp = tempfile.mkstemp(prefix="br_snapshot_", suffix=".ndjson")
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        tr = _idx_transport(session_key)
+        tr._request("POST", tr.mgmt + "/services/data/inputs/oneshot",
+                    {"name": tmp, "index": SNAPSHOT_INDEX,
+                     "sourcetype": SNAPSHOT_SOURCETYPE, "output_mode": "json"})
+        return {"ok": True, "delivered": len(records), "error": None}
+    except Exception as e:
+        return {"ok": False, "delivered": 0, "error": str(e)}
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def build_payload(session_key=None):
+    state, local_lines = _read_log()
     home = _splunk_home()
     scan = _scan(home)
     # v3.0.0 candidate honesty (user screenshot: 20+ "0 legacy · clean" rows):
@@ -336,10 +640,18 @@ def build_payload():
     # full scan still ships as "buckets" for the scene/progress totals and
     # the transparent "N indexes clean (not shown)" line.
     cands = [r for r in scan if r["legacy_db"] + r["legacy_colddb"] > 0]
+    # v3.0.6: audit/runs/event_audit come from the bucket_roller INDEX when
+    # reachable (operator session); the local log is a labeled fallback cache.
+    lines, audit_src, log_state = _audit_lines_with_source(session_key, state, local_lines)
+    # v3.0.6: per-bucket inventory from the bucket_roller_snapshot INDEX; the
+    # filesystem detail is the labeled fallback. (buckets/indexes aggregates
+    # stay the live FS scan - var/lib/splunk is index data, NOT app state, so it
+    # survives an app-dir bundle overwrite too.)
+    bucket_state, bs_src = _bucket_state_with_source(session_key, home)
     return {
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "version": _version(),
-        "log": {"state": state, "lines": len(lines)},
+        "log": {"state": log_state, "lines": len(lines)},
         "indexes": cands,
         "buckets": scan,
         "runs": lp.group_runs(lines),
@@ -350,12 +662,17 @@ def build_payload():
         "event_audit": lp.event_audit_tail(lines, 40),
         "guard": _guard(),
         "host": {"disk": lp.disk_free(home), "splunk_home": home},
+        # ---- v3.0.6 additive keys (existing keys above are UNCHANGED) ----
+        "bucket_state": bucket_state,
+        "read_source": audit_src,
+        "sources": {"audit_stream": audit_src, "runs": audit_src,
+                    "event_audit": audit_src, "bucket_state": bs_src},
     }
 
 
 class BrApiHandler(BaseRestHandler):
     def handle_GET(self):
-        payload = build_payload()
+        payload = build_payload(session_key=getattr(self, "sessionKey", None))
         self.response.setHeader("content-type", "application/json")
         self.response.setHeader("cache-control", "no-store")
         self.response.write(json.dumps(payload))
@@ -448,6 +765,24 @@ class BrApiHandler(BaseRestHandler):
                     return
                 auth = {"session_key": self.sessionKey} if getattr(self, "sessionKey", None) else None
                 res = ec.count_events(_splunk_home(), idx, ranges, auth=auth, method=method)
+                self._reply(200 if res.get("ok") else 500, res)
+            elif action == "publish_snapshot":
+                # v3.0.6: deliver the current per-bucket inventory into the
+                # bucket_roller_snapshot INDEX via the operator session. Writes
+                # app audit data only (non-destructive to user indexes/buckets),
+                # so any authenticated session suffices - no admin gate.
+                rid = body.get("run_id")
+                if rid is not None and not isinstance(rid, str):
+                    self._reply(400, {"ok": False, "error": "run_id must be a string"})
+                    return
+                key = getattr(self, "sessionKey", None)
+                if not key:
+                    self._reply(401, {"ok": False, "error":
+                                      "operator session unavailable - cannot publish to the index"})
+                    return
+                res = publish_snapshot(key, run_id=rid, user=user)
+                if res.get("ok"):
+                    invalidate_scan_cache()
                 self._reply(200 if res.get("ok") else 500, res)
             elif action == "queue":
                 idxs = validate_queue_indexes(body.get("indexes"))

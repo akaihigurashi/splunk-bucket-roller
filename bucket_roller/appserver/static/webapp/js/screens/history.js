@@ -6,6 +6,14 @@
   "use strict";
   var D = window.BRData;
 
+  // v3.0.6 source badge: index-backed (survives app-state wipe) vs local cache.
+  function srcBadge(src) {
+    var idx = src === "index";
+    return '<span class="chip ' + (idx ? "ok" : "warn") + '" title="' +
+      (idx ? "read from the bucket_roller index" : "index unreachable - local fallback cache") +
+      '">' + (idx ? "INDEX" : "LOCAL CACHE") + '</span>';
+  }
+
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.history = {
     title: "calaguard · bucket roller — run history",
@@ -17,7 +25,7 @@
         '<svg id="spark" viewBox="0 0 1200 120" preserveAspectRatio="none" aria-hidden="true">' +
         '<path class="ln" d="' + s.sparkLn + '"/><path class="ln2" d="' + s.sparkLn2 + '"/></svg>' +
         '<div class="legend"><span><i></i>buckets per run (newest → oldest)</span><span><i class="b"></i>cumulative run count</span></div></section>' +
-        '<section class="panel" style="animation-delay:.15s;flex:1"><div class="ph"><h2>Runs</h2><span class="sub">newest first</span></div>' +
+        '<section class="panel" style="animation-delay:.15s;flex:1"><div class="ph"><h2>Runs</h2><span class="sub">newest first</span><span class="right">' + srcBadge(s.source) + '</span></div>' +
         '<div class="frow"><button class="pill on" data-f="all">all</button><button class="pill" data-f="ok">ok</button><button class="pill" data-f="warn">warn</button>' +
         '<span class="sp">30-day window · run ids group the log window</span></div>' +
         '<div class="scroll"><table class="runs"><thead><tr><th>time</th><th>run_id</th><th>duration</th><th>buckets</th><th>index</th><th>skipped (run_end)</th><th>mode · status</th><th>events (pre → post)</th></tr></thead><tbody id="tbody"></tbody></table></div>' +
@@ -99,6 +107,7 @@
     return {
       runs: runs.map(function (r) { return [r.time, r.run_id, r.duration_str, r.buckets, (r.indexes || []).join(" ") || "-", r.status, r.skipped, eventAgg(d.event_audit, r), r.mode, r.renamed]; }),
       failed: failed,
+      source: d.read_source || "local-cache",
       median: (med != null ? "median " + Math.floor(med / 60) + " m " + ("0" + (med % 60)).slice(-2) + " s · " : "") + "oldest " + oldest,
       sparkLn: ln, sparkLn2: ln2
     };

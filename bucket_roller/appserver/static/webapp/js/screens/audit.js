@@ -6,6 +6,14 @@
   "use strict";
   var D = window.BRData;
 
+  // v3.0.6 source badge: index-backed (survives app-state wipe) vs local cache.
+  function srcBadge(src) {
+    var idx = src === "index";
+    return '<span class="chip ' + (idx ? "ok" : "warn") + '" title="' +
+      (idx ? "read from the bucket_roller index" : "index unreachable - local fallback cache") +
+      '">' + (idx ? "INDEX" : "LOCAL CACHE") + '</span>';
+  }
+
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.audit = {
     title: "calaguard · bucket roller — audit",
@@ -14,7 +22,7 @@
     env: function () { return "<app>/log/bucket_roller.log via REST"; },
     render: function (s) {
       return '<div class="cols" style="grid-template-columns:1.9fr 1fr">' +
-        '<section class="panel" style="animation-delay:.05s"><div class="ph"><h2>Audit stream</h2><span class="sub">live tail · newest first</span><span class="right">flushing every 3 s</span></div>' +
+        '<section class="panel" style="animation-delay:.05s"><div class="ph"><h2>Audit stream</h2><span class="sub">live tail · newest first</span><span class="right">' + srcBadge(s.source) + ' flushing every 3 s</span></div>' +
         '<div class="frow"><button class="pill on" data-f="all">all</button><button class="pill" data-f="info">info</button><button class="pill" data-f="warn">warn</button><button class="pill" data-f="err">error</button>' +
         '<span class="sp">levels color-coded · guard refusals logged</span></div>' +
         '<div class="scroll"><div id="console"></div></div></section>' +
@@ -37,6 +45,16 @@
                 '<span class="v"><span class="chip ' + chip + '">' + window.BR.esc(e.verdict.toUpperCase()) + '</span> ' + txt + '</span></div>';
             }).join("")
           : '<div class="hint">no event-count records yet — the audit lands with the next REAL run (delta 0 proves no legacy event lost)</div>') +
+        '</section>' +
+        '<section class="panel stats" style="animation-delay:.22s"><div class="ph"><h2>Bucket state</h2><span class="sub">snapshot index · per bucket</span><span class="right">' + srcBadge(s.bsSource) + '</span></div>' +
+        (s.bucketState.length
+          ? '<div class="scroll" style="max-height:220px"><table class="runs"><thead><tr><th>index</th><th>bucket</th><th>state</th><th>migrated</th><th>events</th></tr></thead><tbody>' +
+            s.bucketState.map(function (b) {
+              return '<tr><td>' + window.BR.esc(b.index) + '</td><td class="id">' + window.BR.esc(b.bucket) + '</td><td>' + window.BR.esc(b.state) + '</td>' +
+                '<td>' + (b.migrated ? '<span class="chip ok">GUID</span>' : '<span class="chip warn">legacy</span>') + '</td>' +
+                '<td>' + (b.event_count == null ? '<span class="dim">—</span>' : window.BR.esc(b.event_count)) + '</td></tr>';
+            }).join("") + '</tbody></table></div>'
+          : '<div class="hint">no bucket-state records yet — publish a snapshot or run a migration; the inventory lands in bucket_roller_snapshot</div>') +
         '</section>' +
         '<section class="panel stats" style="animation-delay:.25s"><div class="ph"><h2>Host</h2><span class="sub">' + window.BR.esc(s.guardLabel) + '</span></div>' +
         '<div class="kv"><span class="k">disk free</span><span class="v">' + window.BR.esc(s.host.disk) + '</span></div>' +
@@ -121,6 +139,9 @@
       logState: logState,
       pool: d.audit,
       eventAudit: d.event_audit || [],   // v3.0.4 per-index PRE/POST records
+      source: d.read_source || "local-cache",                 // v3.0.6 audit-stream source
+      bucketState: d.bucket_state || [],                      // v3.0.6 per-bucket inventory
+      bsSource: (d.sources && d.sources.bucket_state) || "local-cache",
       stats: { lines: d.audit_stats.lines, warn: d.audit_stats.warn, error: d.audit_stats.error,
         actions: "run_start " + a.run_start + " · run_end " + a.run_end + " · rolled " + a.rolled,
         lastFlush: d.audit_stats.last_flush },
