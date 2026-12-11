@@ -118,7 +118,9 @@ def run_spl(spl):
     # search index=X sourcetype=Y ... | spath | sort 0 -_time | head N | table ...
     mi = re.search(r"index=(\S+)", spl)
     ms = re.search(r"sourcetype=(\S+)", spl)
-    ma = re.search(r"action=(\S+)", spl)
+    # action is a JSON key in _raw, filtered post-spath via `where action="X"`
+    # (also tolerate a bare action=X); strip optional quotes.
+    ma = re.search(r"action=[\"']?([^\"'\s|]+)", spl)
     idx = mi.group(1) if mi else None
     st = ms.group(1) if ms else None
     ac = ma.group(1) if ma else None
