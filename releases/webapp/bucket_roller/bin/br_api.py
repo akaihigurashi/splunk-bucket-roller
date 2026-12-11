@@ -114,8 +114,8 @@ AUDIT_SPL = (
     "| head %d | table _time, time, level, message, run_id, action"
     % (AUDIT_INDEX, AUDIT_SOURCETYPE, LOG_MAX_LINES))
 SNAPSHOT_SPL = (
-    "search index=%s sourcetype=%s action=snapshot_bucket earliest=-30d | spath | sort 0 -_time "
-    "| head %d | table _time, time, run_id, index, bucket_index, bucket, guid, state, "
+    "search index=%s sourcetype=%s earliest=-30d | spath | where action=\"snapshot_bucket\" "
+    "| sort 0 -_time | head %d | table _time, time, run_id, index, bucket_index, bucket, guid, state, "
     "migrated, event_count, size_on_disk_mb, earliest, latest, old_name, new_name, message"
     % (SNAPSHOT_INDEX, SNAPSHOT_SOURCETYPE, LOG_MAX_LINES))
 
