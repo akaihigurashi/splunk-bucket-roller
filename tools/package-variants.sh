@@ -42,6 +42,12 @@ mkdir -p "$DIST/bucket_roller-classic" "$DIST/bucket_roller-webapp"
 C="$DIST/bucket_roller-classic/bucket_roller"
 mkdir -p "$C"
 cp -a "$SRC/." "$C/"
+# v3.0.5 hygiene: NEVER ship runtime state or logs - the v3.0.4 leak shipped
+# lab-run artifacts (state/runs/*.pre|.post|.eventcount|.fields,
+# state/spool/*.ndjson) to customers in BOTH release zips. A fresh install
+# recreates everything at runtime (ensure_tool_layout makes the log/lock dirs;
+# worker/enqueue mkdir -p queue/inprogress/done/failed).
+rm -rf "$C/state" "$C/log"
 rm -rf "$C/appserver/static/webapp"
 rmdir "$C/appserver/static" "$C/appserver" 2>/dev/null || true
 strip_pycache "$C"
@@ -61,6 +67,9 @@ fi
 W="$DIST/bucket_roller-webapp/bucket_roller"
 mkdir -p "$W"
 cp -a "$SRC/." "$W/"
+# v3.0.5 hygiene: same runtime-strip as classic (see above) - releases must
+# never carry state/runs|spool|... or log/ artifacts.
+rm -rf "$W/state" "$W/log"
 # fresh statics from the repo source (the mirror in SRC is synced by
 # tools/sync-webapp.sh; copying the source keeps this script authoritative)
 rm -rf "$W/appserver/static/webapp"

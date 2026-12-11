@@ -4368,6 +4368,55 @@ EOF
 
 run_test "66. v3.0.4 enterprise auth-wall: roll fallback chain (auth-enforcing stub + live-hot rename), splunkd case fix, cluster-secret redaction, session-key blanking" test_enterprise_authwall_v304
 
+# ----------------------------------------------------------------------------
+# Test 67: v3.0.5 state hygiene - runtime state NEVER tracked or shipped. The
+# v3.0.4 leak: lab-run artifacts (state/runs/*.pre|.post|.eventcount|.fields,
+# state/spool/*.ndjson) got TRACKED and package-variants copied the whole app
+# tree, shipping them to customers in BOTH release zips. Invariant: no state
+# runtime subdir or *.ndjson is tracked (source or releases); fresh package
+# builds carry NO state/ dir (the app recreates it at runtime:
+# ensure_tool_layout + worker/enqueue mkdir -p).
+# ----------------------------------------------------------------------------
+test_state_hygiene_v305() {
+    local bad tracked dist t
+    # 1) tracked-files invariant. git context: git ls-files. Export context
+    #    (no .git - git archive strips it): the archive contains ONLY tracked
+    #    files, so any on-disk artifact under the app/release trees IS a
+    #    tracked one - same assertion, different lens.
+    if git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+        tracked="$(git -C "$REPO_ROOT" ls-files \
+            | grep -E '(^|/)state/(runs|spool|done|queue|inprogress|failed)/|\.ndjson$' || true)"
+        [[ -z "$tracked" ]] || { printf '  tracked runtime state artifacts:\n%s\n' "$tracked" >&2; return 1; }
+    else
+        # Export context: the archive contains ONLY tracked files, all stamped
+        # with the COMMIT-TIME mtime by git archive. Tests earlier in this
+        # suite may create runtime state in the app tree (pre-existing v3.0.4
+        # behavior - exactly how the old artifacts got committed), so anything
+        # NEWER than an extracted reference is run-pollution, not a tracked
+        # artifact: assert no state file OLDER-OR-EQUAL to the archive stamp.
+        bad="$(find "$REPO_ROOT/bucket_roller" "$REPO_ROOT/releases" "$REPO_ROOT/webapp" \
+            -path '*/state/*' -type f ! -newer "$REPO_ROOT/tests/run-tests.sh" 2>/dev/null || true)"
+        [[ -z "$bad" ]] || { printf '  runtime state files present in export:\n%s\n' "$bad" >&2; return 1; }
+    fi
+    # 2) packager invariant: a fresh build (custom DIST - tracked trees
+    #    untouched) ships NO state/ runtime, NO *.ndjson, NO log/ leftovers.
+    dist="$TMPDIR_TEST/pkg-hygiene"
+    rm -rf "$dist"
+    bash "$REPO_ROOT/tools/package-variants.sh" "$dist" >/dev/null 2>&1 \
+        || { printf '  package-variants.sh failed (custom DIST)\n' >&2; return 1; }
+    bad="$(find "$dist" \( -path '*/bucket_roller/state/*' -o -name '*.ndjson' \) -type f || true)"
+    [[ -z "$bad" ]] || { printf '  built tree ships runtime state:\n%s\n' "$bad" >&2; return 1; }
+    for t in classic webapp; do
+        [[ ! -d "$dist/bucket_roller-$t/bucket_roller/state" ]] \
+            || { printf '  %s build carries a state/ dir\n' "$t" >&2; return 1; }
+        [[ ! -d "$dist/bucket_roller-$t/bucket_roller/log" ]] \
+            || { printf '  %s build carries a log/ dir\n' "$t" >&2; return 1; }
+    done
+    return 0
+}
+
+run_test "67. v3.0.5 state hygiene: no runtime run/spool artifacts tracked (source+releases); package builds carry no state/log" test_state_hygiene_v305
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

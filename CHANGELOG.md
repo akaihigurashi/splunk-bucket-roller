@@ -1,5 +1,27 @@
 # Changelog
 
+## v3.0.5
+
+**Hygiene/leak fix: purge runtime run/spool artifacts from the repo AND the
+shipped zips.** User caught 55 TRACKED runtime artifacts - lab/dev-run
+event-count files (`bucket_roller/state/runs/*.pre/.post/.eventcount/.fields`)
+plus `state/spool/oneshot.ndjson` - duplicated into BOTH `releases/` trees, so
+they SHIPPED to customers in the install zips (severity: lab-run metadata -
+run_ids, index names, counts; verified no secret values). Root cause:
+`.gitignore` had no `state/` rule and `package-variants.sh` copied the whole
+app tree into the built variants.
+
+* Untracked (git rm --cached) all runtime state from the source tree AND both
+  releases trees; the lab artifacts are deleted from disk. `.gitignore` now
+  excludes `bucket_roller/state/`, `releases/*/bucket_roller/state/` and
+  `*.ndjson` (a future legit placeholder would need an explicit negation).
+* `package-variants.sh` strips `state/` AND `log/` from BOTH built trees -
+  releases can never carry run artifacts again; a fresh install recreates
+  `state/` at runtime (ensure_tool_layout + worker/enqueue mkdir -p).
+* New harness guard test 67: no state runtime subdir or *.ndjson tracked
+  (source or releases, git-context; on-disk equivalent in the git-archive
+  export), and fresh package builds carry no `state/` dir or `*.ndjson`.
+
 ## v3.0.4
 
 **Corporate-defect fixes (user on 9.4.16 ENTERPRISE clustered indexer, service

@@ -20,3 +20,10 @@ dist/
 
 # runtime lock (never ship)
 *.lock
+
+# runtime state (v3.0.5 leak fix: state/runs|spool|done|queue|inprogress|failed
+# are created AT RUNTIME by the app/CLI - never track, never ship; a legit
+# placeholder under state/ would need an explicit "!..." negation)
+bucket_roller/state/
+releases/*/bucket_roller/state/
+*.ndjson
