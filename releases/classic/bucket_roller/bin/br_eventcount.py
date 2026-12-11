@@ -520,6 +520,90 @@ def count_events(splunk_home, index, ranges, auth=None, method="tstats",
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
+_GUID_SUFFIX_RE = re.compile(
+    r"_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+
+
+def bucket_inventory(splunk_home, index, auth=None, transport=None,
+                     mgmt_uri=None, deadline_s=60):
+    """v3.0.6: per-bucket STATE inventory via ONE `| dbinspect index=X` job.
+
+    Durable-audit-store feed: the CLI delivers the result as events into the
+    bucket_roller_snapshot index (run-linked, rename pairs included). Fields
+    are the live-probed dbinspect set (bucketId, path, state, eventCount,
+    sizeOnDiskMB, startEpoch, endEpoch, guId - same probe as count_events'
+    dbinspect method). Honest contract: transport/auth failure => ok=False +
+    error + EMPTY buckets (the caller falls back to a filesystem-only scan and
+    says so); never a fabricated row. `migrated` = guId present OR the path
+    carries the GUID suffix (cluster-compatible naming).
+    """
+    t0 = time.time()
+    try:
+        index = validate_index(index)
+    except CountError as e:
+        return {"ok": False, "method": "dbinspect", "index": repr(index),
+                "buckets": [], "error": str(e),
+                "elapsed_ms": int((time.time() - t0) * 1000)}
+    try:
+        if transport is None:
+            transport = _default_transport(splunk_home, auth, mgmt_uri, deadline_s)
+    except CountError as e:
+        return {"ok": False, "method": "dbinspect", "index": index,
+                "buckets": [], "error": str(e),
+                "elapsed_ms": int((time.time() - t0) * 1000)}
+
+    buckets = []
+    try:
+        rows = transport.search("| dbinspect index=%s" % index)
+        if not isinstance(rows, list):
+            raise CountError("dbinspect returned no results list")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            path = row.get("path") or ""
+            name = os.path.basename(str(path)) or str(row.get("bucketId") or "")
+            gu = row.get("guId") or row.get("guid") or ""
+            migrated = bool(gu) or bool(_GUID_SUFFIX_RE.search(str(path)))
+            buckets.append({
+                "name": name,
+                "bucket_id": row.get("bucketId"),
+                "path": str(path) or None,
+                "state": row.get("state"),
+                "migrated": migrated,
+                "event_count": _coerce_int(row.get("eventCount")),
+                "size_on_disk_mb": _coerce_float(row.get("sizeOnDiskMB")),
+                "earliest": _coerce_int(row.get("startEpoch")),
+                "latest": _coerce_int(row.get("endEpoch")),
+                "gu_id": str(gu) or None,
+            })
+    except CountError as e:
+        return {"ok": False, "method": "dbinspect", "index": index,
+                "buckets": [], "error": str(e),
+                "elapsed_ms": int((time.time() - t0) * 1000)}
+    return {"ok": True, "method": "dbinspect", "index": index,
+            "buckets": buckets, "error": None,
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+def _coerce_int(value):
+    """dbinspect numbers arrive as strings or ints; None stays None."""
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _coerce_float(value):
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def index_total_event_count(index, auth=None, transport=None, splunk_home=None,
                             mgmt_uri=None):
     """Index-level sanity cross-check: /services/data/indexes/<idx>
@@ -764,6 +848,13 @@ def main(argv=None):
     c.add_argument("--cross-check", action="store_true",
                    help="append index-totalEventCount cross-check (stderr JSON note)")
 
+    i = sub.add_parser("inventory",
+                       help="v3.0.6: per-bucket state inventory (dbinspect rows JSON)")
+    common(i)
+    i.add_argument("--flat", action="store_true",
+                   help="TSV rows (name, state, migrated, event_count, size_on_disk_mb, "
+                        "earliest, latest) for bash consumers; rc 1 + stderr on failure")
+
     r = sub.add_parser("reconcile", help="PRE/POST audit record from two count JSON files")
     r.add_argument("--before", required=True)
     r.add_argument("--after", required=True)
@@ -799,6 +890,23 @@ def main(argv=None):
                 cc = cross_check(args.index, out, auth=_auth_from_args(args),
                                  splunk_home=args.splunk_home, mgmt_uri=args.mgmt_uri)
                 print(json.dumps({"cross_check": cc}), file=sys.stderr)
+        elif args.cmd == "inventory":
+            out = bucket_inventory(args.splunk_home, args.index,
+                                   auth=_auth_from_args(args),
+                                   mgmt_uri=args.mgmt_uri,
+                                   deadline_s=args.deadline_s)
+            if args.flat:
+                # bash-friendly TSV; failure => stderr note + rc 1 (the CLI
+                # degrades to a filesystem-only inventory and says so).
+                if not out.get("ok"):
+                    print("inventory failed: %s" % out.get("error"), file=sys.stderr)
+                    return 1
+                for b in out["buckets"]:
+                    print("\t".join(str(b.get(k)) if b.get(k) is not None else ""
+                                    for k in ("name", "state", "migrated",
+                                              "event_count", "size_on_disk_mb",
+                                              "earliest", "latest")))
+                return 0
         elif args.cmd == "evidence":
             ranges = _ranges_from_args(args)
             after = None
