@@ -1652,11 +1652,13 @@ autoload_cached_session() {
         if (( mt >= newest_mt )); then newest_mt="$mt"; newest="$f"; fi
     done
     if [[ -z "$newest" ]]; then
-        # Directory present but NOT enumerable/readable by this run (e.g. a
-        # non-root run on another user's home): ONE INFO naming the path tried.
-        # Absent directory = never logged in: silent (the v3.0.7 shape).
-        [[ -d "$home_u/.splunk" ]] && \
+        # Directory present but NOT enumerable by this run (e.g. a non-root
+        # run on another user's home): ONE INFO naming the path tried. An
+        # ABSENT directory, or one holding no authToken_* file (never
+        # logged in), stays silent - the v3.0.7 shape.
+        if [[ -d "$home_u/.splunk" && ! -r "$home_u/.splunk" ]]; then
             SESSION_KEY_AUTOLOAD_NOTE="cached session dir ${home_u}/.splunk not readable by this run (service user ${SPLUNK_USER}); autoload skipped"
+        fi
         return 0
     fi
     if [[ ! -r "$newest" ]]; then
@@ -2357,8 +2359,9 @@ discover_hec_from_httpinput() {
 }
 
 # oneshot_ingest FILE INDEX SOURCETYPE -> 0 when `splunk add oneshot` accepted
-# the file. The splunk CLI is invoked as the current user (the splunk user in
-# the standard deployment; no -auth needed for the local instance).
+# the file. v3.0.8: a root run with a dedicated service account invokes the
+# CLI AS that user (run_splunk_as_service) so its NATIVE cached-token session
+# applies; every other run keeps the historical effective-identity path.
 oneshot_ingest() {
     local file="$1" idx="${2:-bucket_roller}" st="${3:-bucket_roller:cli}" code=""
     [[ -x "$SPLUNK_BIN" && -f "$file" ]] || return 1
