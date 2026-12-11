@@ -18,7 +18,7 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="3.0.7"
+SCRIPT_VERSION="3.0.8"
 
 # APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT. Everything the tool
 # writes lives under the app folder - layout:
@@ -122,6 +122,9 @@ SNAPSHOT_INDEX="bucket_roller_snapshot"   # env BUCKET_ROLLER_SNAPSHOT_INDEX ove
 DELIVERED_COUNT=0        # v3.0.6: run-record delivery accounting (run_end tokens)
 SPOOLED_COUNT=0          # v3.0.6: records spooled this run (undelivered yet)
 REST_WARNED=0            # v3.0.6: WARN once per run when the REST ingest channel fails
+AUTH_WALL_WARNED=0       # v3.0.8: the auth-wall REMEDY WARN fires ONCE per run (it
+                         # names EXACTLY ONE standard remedy; per-event spool
+                         # accounting is unchanged - only the remedy line dedups)
 DRAINED_COUNT=0          # v3.0.6: spooled events RE-DELIVERED via drain this run (run_end token)
 
 # Privilege model (v2.1): standard case runs as the `splunk` user with NO sudo
@@ -161,6 +164,16 @@ OPERATOR=""           # effective user (SUDO_USER under sudo); resolved in resol
 # buckets). NEVER logged, never in argv after enqueue (env only); charset-
 # validated in resolve_options.
 SESSION_KEY=""
+# v3.0.8 zero-ritual enterprise auth: when NO operator key is threaded, the app
+# AUTO-LOADS the splunk service user's cached `splunk login` session from
+# ~<user>/.splunk/authToken_* (autoload_cached_session below). Provenance for
+# the end-of-resolve_options audit line: the PATH the key came from (NEVER the
+# value), or "" when the key is operator-supplied / not autoloaded.
+SESSION_KEY_AUTOLOAD_FROM=""
+# v3.0.8: deferred one-line note for a SKIPPED autoload (names the path tried,
+# never a value); emitted at the END of resolve_options (LOG_FILE is final
+# there - same deferral rule as the identity line below).
+SESSION_KEY_AUTOLOAD_NOTE=""
 # HEC spool/replay (v2.2.0): events that cannot be delivered - because Splunk
 # is stopped during the rename phase, or delivery failed - are appended to a
 # local spool file (NDJSON, dir 0700 / file 0600) and re-POSTed after
@@ -171,7 +184,9 @@ HEC_SPOOL_DIR=""      # resolved in resolve_options (default <log-dir>/bucket_ro
 SPOOL_CAP_WARNED=0
 ONESHOT_AUTH_WALL=0   # v3.0.4: set by oneshot_ingest when local management REST
                       # answers 401/403 (enterprise auth wall) -> the delivery
-                      # WARN names the reason + the HEC escape hatch.
+                      # WARN names the reason + the remedy. v3.0.8: the remedy is
+                      # EXACTLY ONE standard command (cached-session refresh);
+                      # no HEC/curl/--auth ritual wording in the primary message.
 RENAMED_TOTAL=0       # buckets actually renamed this run (run_end audit totals)
 SKIPPED_TOTAL=0       # legacy buckets NOT renamed (run_end audit totals)
 HEC_EVENT_EXTRA=""    # pending extra event keys - JSON fragment, see hec_extra()
@@ -378,7 +393,18 @@ oneshot_send_event() {
         SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
     fi
     if [[ "${ONESHOT_AUTH_WALL:-0}" -eq 1 ]]; then
-        log WARN oneshot_error "oneshot delivery failed (action=${action}) AND local management REST answers 401/403 (enterprise auth wall): 'splunk add oneshot' is refused without authentication here. Event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>} (it drains on a later successful run); the local log remains source of truth. For delivery on this instance use HEC (set hec_url/hec_token in <app>/conf/bucket-roller.conf) or run the CLI as the Splunk service user."
+        # v3.0.8 HONEST SINGLE-COMMAND WARN: the keyed REST channel AND oneshot
+        # both answered 401/403. ONCE per run it names EXACTLY ONE standard
+        # remedy - refresh the service user's cached session with `splunk
+        # login`; the next run auto-loads it (autoload_cached_session) and the
+        # spool drains. No HEC/curl/--auth ritual wording in the primary
+        # message (--auth stays a parenthetical for operators who prefer it).
+        if [[ "$AUTH_WALL_WARNED" -eq 0 ]]; then
+            AUTH_WALL_WARNED=1
+            log WARN oneshot_error "oneshot delivery refused (action=${action}): the keyed REST channel AND 'splunk add oneshot' both answer 401/403 (enterprise auth wall). Event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>} (it drains on a later successful run); the local log remains source of truth. Single remedy - refresh the service user's cached session once, then re-run (this spool drains; later runs auto-load the session, no further steps): su - ${SPLUNK_USER} -c '${SPLUNK_HOME:-<splunk-home>}/bin/splunk login'  (--auth KEY remains available for operators who prefer threading it.)"
+        else
+            log WARN oneshot_error "oneshot delivery refused (action=${action}, enterprise auth wall); event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; local log remains source of truth"
+        fi
     else
         log WARN oneshot_error "oneshot delivery failed (action=${action}); event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; local log remains source of truth"
     fi
@@ -749,6 +775,20 @@ run_splunk() {
     else
         su - "$SPLUNK_USER" -c "$SPLUNK_BIN $*"
     fi
+}
+
+# v3.0.8 enterprise auth-wall fix: run ONE Splunk CLI invocation as the
+# SERVICE user when THIS run is root (euid 0) and the service identity is a
+# dedicated account. `su - <user> -c ...` is the same privilege pattern
+# run_splunk/--as-root already use; the point is that the CLI then reuses the
+# service user's NATIVE cached login session (~<user>/.splunk/authToken_*)
+# instead of root's missing one - on an auth-enforcing instance root's own
+# session is exactly what the 401 wall rejects. Non-root runs: unchanged
+# (run_splunk / the direct path stay as they were). Returns 1 when the
+# condition does not hold, so callers can fall through to their normal path.
+run_splunk_as_service() {   # SPLUNK_ARGS... -> rc of the invocation
+    [[ "$EUID_EFFECTIVE" -eq 0 && "${SPLUNK_USER:-root}" != "root" ]] || return 1
+    su - "$SPLUNK_USER" -c "$(printf '%q ' "$SPLUNK_BIN" "$@")" >/dev/null 2>&1
 }
 
 # v3.0.4 event-count audit: run bundled python (the counting module or a pure
@@ -1553,6 +1593,119 @@ declare -a CFG_EXCLUDE_LIST=()
 
 truthy() { [[ "$1" =~ ^([1yY]|true|TRUE|yes|on)$ ]]; }
 
+# ----------------------------------------------------------------------------
+# v3.0.8: CACHED-SESSION AUTOLOAD - zero-ritual enterprise auth.
+#
+# REAL-BOX defect (9.4.16 enterprise indexer-cluster member, service user
+# rcas): a CLI run WITHOUT --auth left SESSION_KEY empty -> rest_send_event
+# skipped -> `splunk add oneshot` was refused 401 (enterprise auth wall) ->
+# EVERY audit event spooled and the indexes stayed empty. The service user's
+# cached `splunk login` session IS a valid /services/ credential - the app
+# reads it itself instead of demanding an --auth ritual, a curl session-key
+# grab, or HEC.
+#
+# Lab-verified file format (2026-12-11, lab Splunk 9.2.1 @172.20.20.90,
+# `sudo -u splunk splunk login -auth admin:changeme`):
+#   path:    ~<osuser>/.splunk/authToken_<osuser>_<port>   (e.g.
+#            authToken_splunk_8089; mode 0600, service-user-owned)
+#   content: ONE line of XML -
+#            <auth><username>U</username><sessionkey>K</sessionkey>
+#                <cookie>splunkd_8089</cookie></auth>
+#            NOTE: 9.2.1 wrote an EMPTY <sessionkey> for that login (a valid
+#            no-usable-key outcome - rejected below). The parser accepts the
+#            XML shape AND a raw key (no markup at all), strips a user-prefixed
+#            `username:` shape, and runs the result through the SAME charset
+#            validation as an operator-supplied key (whitespace/control ->
+#            reject). The VALUE is never logged, never in argv - it rides the
+#            existing curl --config (stdin) discipline only.
+#
+# Read rules: the service user's OWN cached session is always readable by a
+# non-root run as that user; a run as root may read other users' homes. A run
+# that cannot read the file skips with ONE INFO naming the path tried (no
+# value). Called from resolve_options ONLY when no explicit key was given.
+# ----------------------------------------------------------------------------
+
+# splunk_user_home -> echo the splunk service user's home dir (getent; /home
+# fallback for users absent from passwd). Factored out so the test harness can
+# point it at a fixture dir (hermeticity seam - production behaviour unchanged).
+splunk_user_home() {
+    local h
+    h="$(getent passwd "${SPLUNK_USER:-}" 2>/dev/null | cut -d: -f6)"
+    [[ -n "$h" ]] || h="/home/${SPLUNK_USER:-root}"
+    printf '%s\n' "$h"
+}
+
+autoload_cached_session() {
+    # An explicit key (flag/env) always wins; never touched.
+    [[ -n "${SESSION_KEY:-}" ]] && return 0
+    [[ -n "${SPLUNK_USER:-}" ]] || return 0
+
+    local home_u f newest="" newest_mt=-1 content key="" mt
+    home_u="$(splunk_user_home)"
+
+    # Glob authToken_* (lab-verified name pattern authToken_<osuser>_<port>);
+    # pick the NEWEST by mtime. An unreadable home dir simply yields no glob
+    # matches (handled below).
+    for f in "$home_u/.splunk"/authToken_*; do
+        [[ -f "$f" ]] || continue
+        mt="$(stat -c %Y "$f" 2>/dev/null || echo 0)"
+        if (( mt >= newest_mt )); then newest_mt="$mt"; newest="$f"; fi
+    done
+    if [[ -z "$newest" ]]; then
+        # Directory present but NOT enumerable by this run (e.g. a non-root
+        # run on another user's home): ONE INFO naming the path tried. An
+        # ABSENT directory, or one holding no authToken_* file (never
+        # logged in), stays silent - the v3.0.7 shape.
+        if [[ -d "$home_u/.splunk" && ! -r "$home_u/.splunk" ]]; then
+            SESSION_KEY_AUTOLOAD_NOTE="cached session dir ${home_u}/.splunk not readable by this run (service user ${SPLUNK_USER}); autoload skipped"
+        fi
+        return 0
+    fi
+    if [[ ! -r "$newest" ]]; then
+        # Root (--as-root / euid 0) MAY read other users' homes; a non-root
+        # run that cannot read the file skips with one INFO naming it.
+        SESSION_KEY_AUTOLOAD_NOTE="cached session file ${newest} not readable by this run (service user ${SPLUNK_USER}); autoload skipped"
+        return 0
+    fi
+
+    content="$(cat "$newest" 2>/dev/null)" || content=""
+
+    # Parse DEFENSIVELY - lab-verified shape first (see header comment):
+    #  1. XML with a <sessionkey> element -> the key (the <username> element
+    #     is the user-prefixed shape's prefix: stripped by extraction).
+    #  2. Raw key: content with NO markup at all; strip a `username:` prefix
+    #     (':' is not part of the Splunk key charset, so the split is
+    #     unambiguous; only when the remainder still looks like a key).
+    #  3. Anything else (markup without a sessionkey element) -> nothing usable.
+    if [[ "$content" == *"<sessionkey>"* ]]; then
+        key="${content#*<sessionkey>}"
+        key="${key%%</sessionkey>*}"
+    elif [[ "$content" != *"<"* && "$content" != *">"* ]]; then
+        key="$content"
+        if [[ "$key" == *:* ]]; then
+            local maybe="${key#*:}"
+            if [[ -n "$maybe" && "$maybe" != *[[:space:]]* && "$maybe" != *[[:cntrl:]]* ]]; then
+                key="$maybe"
+            fi
+        fi
+    else
+        key=""
+    fi
+    key="${key%$'\r'}"   # defensive: a stray CR never rides the key
+
+    # EXISTING charset validation (same rule as an operator-supplied key):
+    # reject empty, whitespace/control characters, and the length bound.
+    if [[ -z "$key" || "$key" == *[[:space:]]* || "$key" == *[[:cntrl:]]* ]] \
+       || (( ${#key} > 1024 )); then
+        SESSION_KEY_AUTOLOAD_NOTE="cached session file ${newest} holds no usable session key (empty or unsupported characters); autoload skipped"
+        return 0
+    fi
+
+    SESSION_KEY="$key"
+    SESSION_KEY_AUTOLOAD_FROM="$newest"
+    return 0
+}
+
 resolve_options() {
     # SPLUNK_HOME: explicit flag wins; config next (when valid); otherwise
     # auto-detect on-instance (env / app-relative / splunkd process / defaults).
@@ -1621,6 +1774,13 @@ resolve_options() {
             echo "ERROR: --auth/BUCKET_ROLLER_AUTH contains unsupported characters (whitespace or control characters; any other printable charset is accepted)" >&2
             exit 2
         fi
+    else
+        # v3.0.8: no operator key threaded -> auto-load the splunk service
+        # user's CACHED `splunk login` session (zero-ritual enterprise auth;
+        # see autoload_cached_session). The REAL-BOX 9.4.16 defect: an empty
+        # SESSION_KEY skipped the keyed REST channel and the unauth oneshot
+        # hit the 401 wall - every event spooled, indexes stayed empty.
+        autoload_cached_session
     fi
 
     if [[ -n "${FLAG_LOG_FILE:-}" ]]; then LOG_FILE="$FLAG_LOG_FILE"
@@ -1804,8 +1964,17 @@ resolve_options() {
     # v3.0.4: identity + auth-presence audit lines, emitted LAST so they land
     # in the FINAL log file (--log-file/env/config already resolved above).
     log INFO splunk_user "splunk service identity: ${SPLUNK_USER}:${SPLUNK_GROUP} (${SPLUNK_USER_SOURCE})"
+    # v3.0.8: a SKIPPED autoload names the path it tried (one line, no value).
+    if [[ -n "$SESSION_KEY_AUTOLOAD_NOTE" ]]; then
+        log INFO auth "$SESSION_KEY_AUTOLOAD_NOTE"
+    fi
     if [[ -n "$SESSION_KEY" ]]; then
-        log INFO auth "operator session key present (authenticated local REST available for roll-hot-buckets)"
+        if [[ -n "$SESSION_KEY_AUTOLOAD_FROM" ]]; then
+            # v3.0.8: ONE line, the PATH only (never the value).
+            log INFO auth "ingest session auto-loaded from ${SESSION_KEY_AUTOLOAD_FROM} (cached 'splunk login' session of ${SPLUNK_USER}; authenticated local REST available for roll-hot-buckets)"
+        else
+            log INFO auth "operator session key present (authenticated local REST available for roll-hot-buckets)"
+        fi
     fi
 
     # v2.4.0: root-run auto-chown rule + tool-dir layout (helpers above).
@@ -2190,23 +2359,40 @@ discover_hec_from_httpinput() {
 }
 
 # oneshot_ingest FILE INDEX SOURCETYPE -> 0 when `splunk add oneshot` accepted
-# the file. The splunk CLI is invoked as the current user (the splunk user in
-# the standard deployment; no -auth needed for the local instance).
+# the file. v3.0.8: a root run with a dedicated service account invokes the
+# CLI AS that user (run_splunk_as_service) so its NATIVE cached-token session
+# applies; every other run keeps the historical effective-identity path.
 oneshot_ingest() {
     local file="$1" idx="${2:-bucket_roller}" st="${3:-bucket_roller:cli}" code=""
     [[ -x "$SPLUNK_BIN" && -f "$file" ]] || return 1
-    # v3.0.4: run through run_splunk so the delivery uses the EFFECTIVE splunk
-    # service identity (auto-detected, corporate deployments included) instead
-    # of blindly exec'ing as whoever launched the CLI.
-    if run_splunk "add oneshot $file -index $idx -sourcetype $st" >/dev/null 2>&1; then
-        return 0
-    fi
-    # Best-effort fallback (the historical path): direct exec when the service
-    # identity differs - delivery is best-effort by design (spool on failure),
-    # and a non-splunk launching user may still write the instance spool.
-    if [[ "$(id -un)" != "$SPLUNK_USER" ]] \
-        && "$SPLUNK_BIN" add oneshot "$file" -index "$idx" -sourcetype "$st" >/dev/null 2>&1; then
-        return 0
+    # v3.0.8 enterprise auth-wall fix: when THIS run is root (euid 0) and the
+    # service identity is a dedicated account, the oneshot invocation runs AS
+    # that user (su - ... -c: the run_splunk/--as-root privilege pattern) so
+    # the CLI reuses its NATIVE cached login session (~<user>/.splunk/
+    # authToken_*) instead of root's missing one - on an auth-enforcing
+    # instance root's own session is exactly what the 401 wall rejects. The
+    # payload handoff: mktemp defaults 0600 (root-owned) - the service user
+    # must be able to READ it (no credentials inside: the NDJSON audit
+    # envelope, same class as any spool artifact). Non-root runs: unchanged.
+    if [[ "$EUID_EFFECTIVE" -eq 0 && "${SPLUNK_USER:-root}" != "root" ]]; then
+        chmod 644 "$file" 2>/dev/null || true
+        if run_splunk_as_service add oneshot "$file" -index "$idx" -sourcetype "$st"; then
+            return 0
+        fi
+    else
+        # v3.0.4: run through run_splunk so the delivery uses the EFFECTIVE splunk
+        # service identity (auto-detected, corporate deployments included) instead
+        # of blindly exec'ing as whoever launched the CLI.
+        if run_splunk "add oneshot $file -index $idx -sourcetype $st" >/dev/null 2>&1; then
+            return 0
+        fi
+        # Best-effort fallback (the historical path): direct exec when the service
+        # identity differs - delivery is best-effort by design (spool on failure),
+        # and a non-splunk launching user may still write the instance spool.
+        if [[ "$(id -un)" != "$SPLUNK_USER" ]] \
+            && "$SPLUNK_BIN" add oneshot "$file" -index "$idx" -sourcetype "$st" >/dev/null 2>&1; then
+            return 0
+        fi
     fi
     # Enterprise auth-wall probe: a 401/403 on local management REST means the
     # instance refuses unauthenticated local delivery - name it instead of

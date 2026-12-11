@@ -1,5 +1,47 @@
 # Changelog
 
+## v3.0.8
+
+**Zero-ritual enterprise auth: cached-session autoload + service-user oneshot +
+single-command login WARN.** REAL-BOX defect (9.4.16 enterprise
+indexer-cluster member, service user rcas): a CLI run WITHOUT `--auth` left the
+session key empty -> the keyed REST channel skipped -> `splunk add oneshot` was
+refused 401 (enterprise auth wall) -> EVERY audit event spooled and the indexes
+stayed empty. User verbatim: "fix the app itself - NO --auth ritual, NO
+curl-session-key grabbing, NO HEC. Zero manual auth steps."
+
+* **Cached-session autoload**: with no operator key threaded, the app reads the
+  splunk service user's cached `splunk login` session from
+  `~<user>/.splunk/authToken_*` (newest wins) and feeds it to the EXISTING
+  channels - keyed receivers/simple ingest, roll-hot-buckets attempt 2 and the
+  event-count/inventory REST (`--session-key-file` handoff unchanged). Lab-
+  verified format (Splunk 9.2.1, `sudo -u splunk splunk login -auth ...`):
+  `authToken_<osuser>_<port>` (0600) holding one XML line
+  `<auth><username>U</username><sessionkey>K</sessionkey><cookie>C</cookie></auth>`;
+  the parser also accepts a raw key and strips a user-prefixed shape, then runs
+  the value through the v3.0.6 charset validation (whitespace/control -> reject;
+  9.2.1's empty `<sessionkey>` is a valid no-usable-key outcome). The value is
+  NEVER logged and NEVER in argv (curl `--config` stdin only); one INFO line
+  names the path, and a run that cannot read the file skips with one INFO
+  naming the path tried.
+* **Oneshot as the service user**: when a run is root (euid 0) and the service
+  identity is a dedicated account, `splunk add oneshot` runs via
+  `su - <user> -c ...` (the run_splunk/--as-root privilege pattern) so the CLI
+  reuses its NATIVE cached-token session instead of root's missing one; the
+  payload file is made service-user-readable for the handoff. Non-root runs
+  unchanged.
+* **Honest single-command WARN**: when both keyed and oneshot channels answer
+  401/403, the once-per-run WARN names EXACTLY ONE standard remedy -
+  `su - <SPLUNK_USER> -c "$SPLUNK_HOME/bin/splunk login"` (refresh the cached
+  session; the next run auto-loads it and drains the spool). HEC/curl/--auth
+  ritual wording is gone from the primary message (`--auth` survives only as a
+  parenthetical).
+* Spool/drain semantics UNCHANGED: the backlog still drains into
+  bucket_roller / bucket_roller_snapshot on the first successful run through
+  the same channels. Per-migration event counts become real on enterprise for
+  free once the cached session exists (autoload feeds SESSION_KEY; the
+  eventcount wiring is untouched).
+
 ## v3.0.7
 
 Index read uses per-field spath `event{}.key` (9.2.x-proven); post-wipe

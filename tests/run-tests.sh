@@ -4451,6 +4451,22 @@ test_session_key_charset_v306() {
 
 run_test "69. v3.0.6 session-key charset: realistic non-alnum key round-trip, injection opacity, control-char refusal, worker blanking" test_session_key_charset_v306
 
+# ----------------------------------------------------------------------------
+# Test 70: v3.0.8 zero-ritual enterprise auth (A's standalone harness).
+# Real-box defect (9.4.16 enterprise cluster member): run WITHOUT --auth ->
+# empty session key -> keyed channel skips -> oneshot 401 wall -> everything
+# spools, indexes stay empty. v3.0.8: cached-session autoload (~<user>/.splunk/
+# authToken_*, lab-verified format) + service-user oneshot under root + the
+# once-per-run single-command `splunk login` remedy WARN. Covers both test
+# specs (a)-(e) + the scope additions (event-count reality via the autoloaded
+# key, honest unavailable without it, keyed roll).
+# ----------------------------------------------------------------------------
+test_cached_session_autoload_v308() {
+    bash "$REPO_ROOT/tests/test-cached-session-autoload.sh"
+}
+
+run_test "70. v3.0.8 zero-ritual enterprise auth: cached-session autoload (both formats) + service-user oneshot + single-command login WARN + key secrecy + real event counts via autoload" test_cached_session_autoload_v308
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then
