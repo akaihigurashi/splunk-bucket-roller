@@ -17,7 +17,11 @@
   window.BRScreens.overview = {
     title: "calaguard · bucket roller — overview (void swarm)",
     fullBleed: true,
-    mount: {},
+    // v3.0.0 B: the swarm is DATA - one block per real legacy/migrated bucket,
+    // central scatter only; the ember trail appears only with a run in flight.
+    mount: function (s) {
+      return { counts: s.sceneCounts, inflight: s.inflight };
+    },
     load: function () { return D.api().then(map); },
     env: function (s) { return s.env; },
     render: function (s) {
@@ -34,6 +38,7 @@
         '<div class="cap">volume migrated · ' + s.movedGb + ' of ' + s.totalGb + ' GB</div></div></div>' +
         '<div class="st s4"><div class="num">' + window.BR.esc(s.remainingH) + '</div><div class="cap">est. remaining · ' + s.pendingBuckets + ' buckets</div></div>' +
         s.labels.map(function (l) { return '<span class="dlab" style="' + l[1] + '">' + window.BR.esc(l[0]) + '</span>'; }).join("") +
+        (s.empty ? '<div id="emptymsg">no data yet — queue a run</div>' : "") +
         '<div id="recent"><div class="rh">recent events · last 24 h</div>' +
         s.recent.map(function (e, i) {
           return '<div class="ev" style="animation-delay:' + (0.9 + i * 0.25).toFixed(2) + 's"><span class="t">' + window.BR.esc(e[0]) + '</span>  ' +
@@ -48,7 +53,8 @@
   };
 
   function map(d) {
-    var idx = d.indexes; // M1 (v2.9.3): server-side candidate policy is the source
+    var idx = d.buckets || d.indexes; // v3.0.0: totals + scene see EVERY real
+                                      // bucket; "indexes" is candidates-only
     var s = D.sums(idx);
     var totalBytes = s.pendingBytes + s.migratedBytes;
     var pct = totalBytes ? (s.migratedBytes * 100 / totalBytes) : 0;
@@ -70,6 +76,13 @@
       remainingH: durs.length ? Math.max(1, Math.round(avg * s.legacyDb / 3600)) + " h" : "-",
       pendingBuckets: s.legacyDb,
       labels: labels,
+      // v3.0.0 B: scene inputs straight from the payload - no decorative field.
+      sceneCounts: idx.map(function (r) {
+        return { legacy: r.legacy_db, migrated: r.migrated,
+                 pendingBytes: r.pending_bytes, migratedBytes: r.migrated_bytes };
+      }),
+      inflight: d.audit.some(function (a) { return /renamed \S+ -> /.test(a.msg); }),
+      empty: (s.legacyDb + s.migrated) === 0,
       recent: d.audit.slice(0, 4).map(function (a) { return [a.t, chipClass(a.level), chipText(a.level), a.runid, a.msg]; }),
       audit: d.audit.slice(0, 3).map(function (a) { return [a.t, a.runid, a.msg]; })
     };

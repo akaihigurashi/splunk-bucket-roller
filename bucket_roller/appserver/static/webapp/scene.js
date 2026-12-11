@@ -1,50 +1,20 @@
 /* calaguard · bucket roller — shared PS2-swarm void scene engine (scene.js) */
 (function(){
   const rnd=(i)=>{const x=Math.sin(i*12.9898)*43758.5453;return x-Math.floor(x);};
-  const SECT=[["_internal",34,212,41],["main",26,188,28],["os_linux",18,96,14],
-              ["summary",13,52,9],["tsidxcollections",10,25,5],["colddb",15,0,7,1]];
   const FRAG='<i class="ft"></i><i class="fb"></i><i class="ff"></i><i class="fl"></i><i class="fr"></i><i class="fd"></i>';
 
-  const TRAILS=`<svg id="trails" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-  <defs>
-    <path id="t1" d="M -80,150 C 340,40 820,330 1520,110"/>
-    <path id="t2" d="M -80,700 C 420,830 980,520 1520,730"/>
-    <linearGradient id="egg" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#d8232a"/><stop offset="1" stop-color="#ff8a3d"/>
-    </linearGradient>
-    <path id="t3" d="M 1240,-60 C 1020,260 1180,560 760,960"/>
-  </defs>
-  <path href="#t1" fill="none" stroke="rgba(205,184,200,.06)" stroke-width="1"/>
-  <path class="trail" href="#t1" stroke="rgba(205,184,200,.5)" stroke-width="1.7" stroke-dasharray="90 1700"
-        style="animation:sw1 13s linear infinite;filter:drop-shadow(0 0 4px rgba(205,184,200,.5))"/>
-  <path href="#t2" fill="none" stroke="rgba(140,90,128,.09)" stroke-width="1"/>
-  <path class="trail" href="#t2" stroke="rgba(140,90,128,.85)" stroke-width="2" stroke-dasharray="110 1750"
-        style="animation:sw2 17s linear -6s infinite;filter:drop-shadow(0 0 5px rgba(140,90,128,.7))"/>
-  <g id="eglow">
-    <path href="#t3" fill="none" stroke="rgba(216,35,42,.07)" stroke-width="1"/>
-    <path class="trail" href="#t3" stroke="url(#egg)" stroke-width="8" stroke-dasharray="140 1600" opacity=".3"
-          style="animation:sw3 15s linear -4s infinite"/>
-    <path class="trail" href="#t3" stroke="url(#egg)" stroke-width="2.4" stroke-dasharray="140 1600"
-          style="animation:sw3 15s linear -4s infinite;filter:drop-shadow(0 0 9px rgba(255,138,61,.8))"/>
-    <circle r="4.2" fill="#ff8a3d" style="filter:drop-shadow(0 0 8px rgba(216,35,42,.9))">
-      <animateMotion dur="15s" begin="-4s" repeatCount="indefinite"><mpath href="#t3"/></animateMotion></circle>
-  </g>
-  <circle class="head" r="3" fill="#cdb8c8"><animateMotion dur="13s" repeatCount="indefinite"><mpath href="#t1"/></animateMotion></circle>
-  <circle class="head" r="3.2" fill="#8d5f82"><animateMotion dur="17s" begin="-6s" repeatCount="indefinite"><mpath href="#t2"/></animateMotion></circle>
-  <style>
-    @keyframes sw1{from{stroke-dashoffset:0}to{stroke-dashoffset:-1790}}
-    @keyframes sw2{from{stroke-dashoffset:0}to{stroke-dashoffset:-1860}}
-    @keyframes sw3{from{stroke-dashoffset:0}to{stroke-dashoffset:-1740}}
-  </style>
-</svg>`;
 
   function mount(opts={}){
-    const {push=46, swirl=170, near=22, scale=1, travel=null, sceneOpacity=1, trailsOpacity=1}=opts;
+    const {push=46, swirl=170, scale=1, sceneOpacity=1, trailsOpacity=1,
+           counts=[], inflight=false, travel=null}=opts;
     document.body.insertAdjacentHTML("afterbegin",
       `<div class="neb" aria-hidden="true"><span class="n1"></span><span class="n2"></span><span class="n3"></span><span class="n4"></span><span class="n5"></span></div>
        <div id="stage" aria-hidden="true"${sceneOpacity<1?` style="opacity:${sceneOpacity}"`:""}><div id="swirl"${swirl!==170?` style="animation-duration:${swirl}s"`:""}><div id="cam"${push!==46?` style="animation-duration:${push}s"`:""}></div></div></div>`);
-    if(trailsOpacity<1) document.body.insertAdjacentHTML("beforeend", TRAILS), document.getElementById("trails").style.opacity=trailsOpacity;
-    else document.body.insertAdjacentHTML("beforeend", TRAILS);
+    // v3.0.0 B: the ember trail (#eglow) is a MIGRATION-IN-FLIGHT focal only -
+    // on an idle instance it promised motion nothing was doing.
+    const trails = trailsSvg(!!inflight);
+    document.body.insertAdjacentHTML("beforeend", trails);
+    if(trailsOpacity<1) document.getElementById("trails").style.opacity=trailsOpacity;
     // m3 (v2.9.4): the trails' SMIL <animateMotion> ignores CSS
     // prefers-reduced-motion media queries; pause it explicitly.
     if(matchMedia("(prefers-reduced-motion: reduce)").matches){
@@ -64,45 +34,130 @@
       cube.innerHTML=FRAG;
       slot.appendChild(cube);cam.appendChild(slot);k++;
     }
-    for(let pass=0;pass<2;pass++){
-      const zOff=-2500*pass;
-      SECT.forEach(([name,count,gb,n,mig],sec)=>{
-        const vol=gb/Math.max(n,1)||4.5;
-        let left=count;
-        while(left>0){
-          const sz=Math.min(left,3+Math.round(rnd(k)*3));left-=sz;
-          const thc=(sec/SECT.length)*Math.PI*2+(rnd(k+1)-.5)*1.0;
-          const dc=Math.pow(rnd(k+2),1.05);
-          for(let t=0;t<sz;t++){
-            const d=Math.min(.97,Math.max(.03,dc+(rnd(k+3+t*2)-.5)*.16));
-            const th=thc+(rnd(k+4+t*2)-.5)*.26;
-            const R=130+Math.pow(d,1.35)*1500;
-            const x=R*Math.cos(th)+(rnd(k+5+t)-.5)*90;
-            const y=R*Math.sin(th)*.62+(rnd(k+6+t)-.5)*70;
-            const z=-2500+2300*d+zOff;
-            const sf=t===0?1.15:.4+rnd(k+7+t)*.9;
-            let w=Math.round((16+vol*2.2)*sf*(.8+rnd(k+8+t)*.5)*scale);
-            let h=Math.round((18+vol*3.4)*sf*(.75+rnd(k+9+t)*.6)*scale);
-            if(rnd(k+10+t)>.5)h=Math.round(h*(1.4+rnd(k+11+t)*1.3));
-            const dp=Math.max(7,Math.round(Math.min(w,h)*.75));
-            block(w,h,dp,x,y,z,mig,(.4+.6*d).toFixed(2));
-          }
-          k+=14;
-        }
-      });
-      for(let t=0;t<near;t++){
-        const th=rnd(k+t*3)*Math.PI*2;
-        const z=-450+rnd(k+t*3+1)*950+zOff;
-        const R=480+rnd(k+t*3+2)*760;
-        const x=R*Math.cos(th), y=R*Math.sin(th)*.66;
-        const w=Math.round((42+rnd(k+t*3+3)*62)*scale);
-        let h=Math.round((32+rnd(k+t*3+4)*70)*(rnd(k+t*3+5)>.45?2.0:1)*scale);
-        const dp=Math.max(12,Math.round(Math.min(w,h)*.7));
-        block(w,h,dp,x,y,z,0,.95);
-      }
+    // v3.0.0 B: DATA, not decoration. One block per REAL legacy/migrated
+    // bucket (per index, from the REST payload); scattered ONLY in the
+    // central region so the text margins stay clear; zero buckets -> dust.
+    const W=window.innerWidth||1440, H=window.innerHeight||900;
+    // text zones in px: left stats scrim ~460px, right column from W-620px,
+    // top below nav+scrim, bottom above the audit console scrim.
+    const zoneL=460, zoneR=Math.max(zoneL+240, W-620);
+    const bandCX=(zoneL+zoneR)/2, bandHX=(zoneR-zoneL)/2-24;
+    const bandCY=H*0.5+20, bandHY=H*0.30;
+    const recs=[];
+    counts.forEach(c=>{
+      const lg=c.legacy||0, mg=c.migrated||0;
+      const vbL=(c.pendingBytes||0)/Math.max(lg,1), vbM=(c.migratedBytes||0)/Math.max(mg,1);
+      for(let i=0;i<lg;i++) recs.push({mig:0,vol:vbL});
+      for(let i=0;i<mg;i++) recs.push({mig:1,vol:vbM});
+    });
+    const total=recs.length;
+    let pick=recs;
+    if(total>MAX_BLOCKS){ // deterministic stride sample, keep every index seen
+      const stride=total/MAX_BLOCKS; pick=[]; for(let i=0;i<MAX_BLOCKS;i++) pick.push(recs[Math.round(i*stride)]);
     }
-    if(travel) ringTravel(cam,travel);
+    function place(){
+      // depth first, then world x/y so the PROJECTED offset stays inside the
+      // band for every phase of the #cam push (worst case cam translateZ=0:
+      // scale = PERSP/(PERSP-z), which is maximal at z itself).
+      const z=-700-rnd(k*1.7+0.3)*1300;
+      const fmax=PERSP/(PERSP-z);
+      const th=rnd(k*2.3+1.1)*Math.PI*2, rr=Math.sqrt(rnd(k*3.1+2.2));
+      return {x:(Math.cos(th)*rr*bandHX*0.94)/fmax, y:(Math.sin(th)*rr*bandHY*0.94)/fmax, z};
+    }
+    if(total===0){
+      // honest empty state: minimal dust, still central-only
+      for(let t=0;t<10;t++){
+        const p=place();
+        const d=document.createElement("div"); d.className="dust";
+        d.style.transform=`translate3d(${Math.round(p.x)}px,${Math.round(p.y)}px,${Math.round(p.z)}px)`;
+        cam.appendChild(d); k++;
+      }
+    } else {
+      pick.forEach((r,i)=>{
+        const p=place();
+        const base=14+Math.min(34,Math.sqrt(Math.max(r.vol,0)/1e6)*2.6);
+        const sf=.8+rnd(k+7.7)*.8;
+        const w=Math.max(8,Math.round(base*sf*scale));
+        const h=Math.max(10,Math.round((base*1.5+rnd(k+9.3)*base*.8)*sf*scale));
+        const dp=Math.max(7,Math.round(Math.min(w,h)*.75));
+        block(w,h,dp,p.x,p.y,p.z,r.mig,(.5+.5*rnd(k+11.9)).toFixed(2));
+      });
+    }
+    if(inflight&&travel) ringTravel(cam,travel);
+    fpsGuard();
     return cam;
+  }
+
+  // v3.0.0 perf pass: frame-budget guard + hidden-tab pause. The scene is a
+  // compositor hog under remote-desktop/software rendering; MEASURE first
+  // (2 s of rAF), then degrade instead of churning: < 45 fps -> body.degraded
+  // (CSS drops blur, 3 of 6 cube faces, twinkle and the swirl spin).
+  let _fpsRaf = 0, _degraded = false;
+  function setDegraded(on) {
+    if (_degraded === on) return;
+    _degraded = on;
+    document.body.classList.toggle("degraded", on);
+  }
+  function fpsGuard() {
+    cancelAnimationFrame(_fpsRaf);
+    let frames = 0, t0 = 0;
+    function tick(now) {
+      if (!t0) t0 = now;
+      frames++;
+      if (now - t0 < 2000) { _fpsRaf = requestAnimationFrame(tick); return; }
+      setDegraded(frames / ((now - t0) / 1000) < 45);
+    }
+    _fpsRaf = requestAnimationFrame(tick);
+  }
+  function setPaused(p) {
+    document.body.classList.toggle("scene-paused", p);
+    const tr = document.getElementById("trails");
+    if (tr && tr.pauseAnimations) {
+      try {
+        if (p) tr.pauseAnimations();
+        else if (!matchMedia("(prefers-reduced-motion: reduce)").matches) tr.unpauseAnimations();
+      } catch (e) { /* SMIL unsupported - nothing to pause */ }
+    }
+  }
+  document.addEventListener("visibilitychange", function () { setPaused(!!document.hidden); });
+
+  const PERSP=1000;      // must match #stage perspective in scene.css
+  const MAX_BLOCKS=90;   // perf ceiling; small counts render few blocks 1:1
+
+  function trailsSvg(inflight){
+    const eglow = inflight ? `
+    <g id="eglow">
+      <path href="#t3" fill="none" stroke="rgba(216,35,42,.07)" stroke-width="1"/>
+      <path class="trail" href="#t3" stroke="url(#egg)" stroke-width="8" stroke-dasharray="140 1600" opacity=".3"
+            style="animation:sw3 15s linear -4s infinite"/>
+      <path class="trail" href="#t3" stroke="url(#egg)" stroke-width="2.4" stroke-dasharray="140 1600"
+            style="animation:sw3 15s linear -4s infinite;filter:drop-shadow(0 0 9px rgba(255,138,61,.8))"/>
+      <circle r="4.2" fill="#ff8a3d" style="filter:drop-shadow(0 0 8px rgba(216,35,42,.9))">
+        <animateMotion dur="15s" begin="-4s" repeatCount="indefinite"><mpath href="#t3"/></animateMotion></circle>
+    </g>` : "";
+    return `<svg id="trails" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+  <defs>
+    <path id="t1" d="M -80,150 C 340,40 820,330 1520,110"/>
+    <path id="t2" d="M -80,700 C 420,830 980,520 1520,730"/>
+    <linearGradient id="egg" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#d8232a"/><stop offset="1" stop-color="#ff8a3d"/>
+    </linearGradient>
+    <path id="t3" d="M 1240,-60 C 1020,260 1180,560 760,960"/>
+  </defs>
+  <path href="#t1" fill="none" stroke="rgba(205,184,200,.06)" stroke-width="1"/>
+  <path class="trail" href="#t1" stroke="rgba(205,184,200,.5)" stroke-width="1.7" stroke-dasharray="90 1700"
+        style="animation:sw1 13s linear infinite;filter:drop-shadow(0 0 4px rgba(205,184,200,.5))"/>
+  <path href="#t2" fill="none" stroke="rgba(140,90,128,.09)" stroke-width="1"/>
+  <path class="trail" href="#t2" stroke="rgba(140,90,128,.85)" stroke-width="2" stroke-dasharray="110 1750"
+        style="animation:sw2 17s linear -6s infinite;filter:drop-shadow(0 0 5px rgba(140,90,128,.7))"/>${eglow}
+  <circle class="head" r="3" fill="#cdb8c8"><animateMotion dur="13s" repeatCount="indefinite"><mpath href="#t1"/></animateMotion></circle>
+  <circle class="head" r="3.2" fill="#8d5f82"><animateMotion dur="17s" begin="-6s" repeatCount="indefinite"><mpath href="#t2"/></animateMotion></circle>
+  <style>
+    @keyframes sw1{from{stroke-dashoffset:0}to{stroke-dashoffset:-1790}}
+    @keyframes sw2{from{stroke-dashoffset:0}to{stroke-dashoffset:-1860}}
+    @keyframes sw3{from{stroke-dashoffset:0}to{stroke-dashoffset:-1740}}
+  </style>
+</svg>`;
   }
 
   // ember monolith traveling the ring: db/ sector → colddb/ sector, fade in/out at the ends
@@ -160,12 +215,15 @@
       d.innerHTML=`<span class="t">${esc(it[0])}</span>  <span class="r">${esc(it[1])}</span>  ${esc(it[2])}`;
       el.appendChild(d);while(el.children.length>max)el.lastChild.remove();}
     pool.slice(0,max).forEach(it=>add(it,false));
-    if(!reduced&&interval)_timers.push(setInterval(()=>{add(pool[cur%pool.length],true);cur++;},interval));
+    // v3.0.0 (lab bug): a missing/empty log leaves pool=[] - the ticker must
+    // idle, not throw on pool[NaN%0] every interval.
+    if(!reduced&&interval)_timers.push(setInterval(()=>{if(!pool.length)return;add(pool[cur%pool.length],true);cur++;},interval));
   }
 
   // v2.9.0 SPA reuse: the mockups mount the scene once per page; the shell
   // router mounts/unmounts per route change, so drop the injected nodes.
   function unmount(){
+    cancelAnimationFrame(_fpsRaf);
     for (const sel of [".neb", "#stage", "#trails"]) {
       const el = document.querySelector(sel);
       if (el) el.remove();

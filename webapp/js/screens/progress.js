@@ -54,9 +54,9 @@
   };
 
   function map(d) {
-    // M1 (v2.9.3): the server-side candidate policy is the single source - no
-    // client-side "_" filtering here anymore.
-    var s = D.sums(d.indexes);
+    // M1 (v2.9.3): server-side candidate policy is the single source; v3.0.0:
+    // totals/scene read the FULL bucket scan, candidates table reads "indexes"
+    var s = D.sums(d.buckets || d.indexes);
     var total = s.legacyDb + s.legacyCold + s.migrated;
     var pending = s.legacyDb + s.legacyCold;
     var totalBytes = s.pendingBytes + s.migratedBytes;

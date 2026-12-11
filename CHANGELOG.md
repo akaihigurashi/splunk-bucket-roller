@@ -1,5 +1,61 @@
 # Changelog
 
+## v3.0.0
+
+Restructure + honesty + legibility + performance + executing buttons (one
+release, three add-on rounds folded in).
+
+**A. TWO APP VARIANTS, BOTH NAMED bucket_roller** (`tools/package-variants.sh`
+-> `dist/bucket_roller-classic/bucket_roller/` + `dist/bucket_roller-webapp/
+bucket_roller/`; a customer installs exactly ONE; served as
+`splunk-bucket-roller.zip` / `splunk-bucket-roller-webapp.zip`, top level
+`bucket_roller/` in both):
+- *classic* — the app minus the webapp statics and minus the open-webapp nav
+  anchors in the six views; the tree must not mention the webapp at all
+  (harness test 54 greps it). Edition text in `[launcher] description`.
+- *webapp* — same backend + the webapp statics + ONE minimal launcher view
+  (wordmark + a single out-link to the SPA; no fieldset/input/nav tags).
+  The six dashboards are NOT part of this variant.
+
+**B. SCENE DATA HONESTY + LEGIBILITY** — the swarm is DATA: one block per
+REAL legacy/migrated bucket (per index, from the REST payload), scattered
+ONLY in the central region so the text margins stay clear; zero buckets ->
+minimal dust + "no data yet — queue a run"; the ember trail (#eglow) and the
+traveling monolith appear ONLY with a run in flight. Every unboxed readout
+gets a dark scrim + text-shadow. CANDIDATE HONESTY (user screenshot: 20+
+"0 legacy · clean" rows): an index is offered only when it actually holds
+legacy buckets (`payload.indexes`); the full scan ships as `payload.buckets`
+for totals/scene; the migration table shows a transparent "N indexes clean
+(not shown)" line and an honest empty state.
+
+**TYPE SCALE** — every text surface up: body/log/table/console >= 14-15 px,
+labels/captions/heads >= 13-14 px, hero numerals stay display-scale; line
+heights and the row grid widened so nothing wraps or overflows (harness test
+56 fails on any sub-13 px font-size in the shipped css).
+
+**C. ACTION BUTTONS EXECUTE** (webapp variant UX; endpoint shared) — POST
+`/bucket_roller/api` action endpoints run the SAME server-side code paths as
+the CLI (`bucket_roller_setup -action ...`, `bucket-roller-enqueue --index ...`):
+setup's create_indexes/status/detect and the migration queue (selection +
+dry_run/test_mode). Auth choice documented in br_api.py: requireAuthentication
+gates every method; destructive actions (create_indexes, REAL queue) add an
+admin-role check via current-context, FAILING CLOSED; the standalone guard
+refusal and the queue allowlist are enforced server-side, not displayed.
+Buttons render pending/success/error in place; no "print the SPL" handlers
+remain (the SPL blocks stay as documentation). `web.conf` now exposes POST.
+
+**PERF PASS** — measure, don't guess: server scan memoizes bucket bytes on
+dir mtime (unchanged bucket = ONE stat) + the log parse memoizes on
+(size, mtime_ns), so the 3 s audit polling costs a dict hit between changes;
+client: rAF frame-budget guard degrades below 45 fps (blur off, 3 of 6 cube
+faces, twinkle/swirl off - screenshots still intentional), hidden tabs pause
+scene animation AND polling, the audit console is incremental (no innerHTML
+rebuild per flush), panels get `contain:paint`. Harness test 57 gates a
+600+120-bucket tree: cold scan < 4 s, warm <= cold, payload median < 250 ms.
+
+Suite 54 -> 58 tests (54 variants, 55 actions, 56 scene/type, 57 perf; test
+52 extended with the candidate-honesty fixture). Version bump 2.9.5 -> 3.0.0.
+
 ## v2.9.5
 
 `historydb` added to the server-side candidate policy (`SERVICE_INDEXES` in

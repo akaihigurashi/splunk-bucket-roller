@@ -38,29 +38,48 @@
       var con = root.querySelector("#console");
       var reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
       var filter = "all";
-      function fill(items) {
-        // m1 (v2.9.4): the pool is newest-first and the header says newest
-        // first -> APPEND, not prepend (prepend inverted the console). The 3 s
-        // refresh must not yank the scroll: preserve it across the repaint.
+      // v3.0.0 perf pass (c): INCREMENTAL console - the pool is newest-first,
+      // so fresh lines always arrive at the head; insert only those and trim
+      // the tail. The 3 s flush no longer rebuilds the whole console.
+      var rendered = [];
+      function key(it) { return it.t + "|" + it.level + "|" + it.runid + "|" + it.msg; }
+      function show(lv) {
+        return (filter === "all" || filter === lv || (filter === "err" && lv === "err")) ? "" : "none";
+      }
+      function makeLine(it, stagger) {
+        var d = document.createElement("div"); d.className = "line"; d.dataset.lv = it.level;
+        if (reduced || !stagger) { d.style.animation = "none"; d.style.opacity = 1; }
+        else d.style.animationDelay = stagger;
+        d.innerHTML = '<span class="t">' + window.BR.esc(it.t) + '</span>  <span class="lv ' + it.level + '">' + window.BR.esc(it.level.toUpperCase()) + '</span>  <span class="r">' + window.BR.esc(it.runid) + '</span>  ' + window.BR.esc(it.msg);
+        d.style.display = show(it.level);
+        return d;
+      }
+      function fill(items, first) {
         var sc = con.parentElement;
         var st = sc ? sc.scrollTop : 0;
-        con.innerHTML = "";
-        items.forEach(function (it, i) {
-          var d = document.createElement("div"); d.className = "line"; d.dataset.lv = it.level;
-          if (reduced) { d.style.animation = "none"; d.style.opacity = 1; }
-          else d.style.animationDelay = (i * 0.05).toFixed(2) + "s";
-          d.innerHTML = '<span class="t">' + window.BR.esc(it.t) + '</span>  <span class="lv ' + it.level + '">' + window.BR.esc(it.level.toUpperCase()) + '</span>  <span class="r">' + window.BR.esc(it.runid) + '</span>  ' + window.BR.esc(it.msg);
-          d.style.display = (filter === "all" || filter === it.level || (filter === "err" && it.level === "err")) ? "" : "none";
-          con.appendChild(d);
-        });
+        if (first) {
+          con.innerHTML = "";
+          rendered = [];
+          items.forEach(function (it, i) {
+            con.appendChild(makeLine(it, (i * 0.05).toFixed(2) + "s"));
+            rendered.push(key(it));
+          });
+        } else {
+          var head = 0;
+          while (head < items.length && head < rendered.length && key(items[head]) === rendered[head]) head++;
+          for (var i = items.length - 1; i >= head; i--) con.insertBefore(makeLine(items[i], false), con.firstChild);
+          while (con.children.length > items.length) con.removeChild(con.lastChild);
+          rendered = items.slice(0, con.children.length).map(key);
+        }
         if (sc) sc.scrollTop = st;
       }
-      fill(s.pool);
+      fill(s.pool, true);
       var timer = setInterval(function () {
+        if (document.hidden) return; // (b) no polling into a hidden tab
         D.api(true).then(function (d2) {
           var m2 = map(d2);
           s.pool = m2.pool; s.stats = m2.stats;
-          fill(s.pool);
+          fill(s.pool, false);
         }).catch(function () { /* keep last good tail; error panel is for initial load */ });
       }, 3000);
       root._brTimer = timer;

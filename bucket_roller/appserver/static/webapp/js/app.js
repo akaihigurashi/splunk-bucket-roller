@@ -69,7 +69,10 @@
       if (seq !== renderSeq) return;
       view.innerHTML = scr.render(state);
       CalScene.unmount();
-      CalScene.mount(scr.mount || {});
+      // v3.0.0: screens may supply scene options as a FUNCTION of state
+      // (overview feeds the swarm real bucket counts); static objects still work.
+      var mopts = typeof scr.mount === "function" ? scr.mount(state) : (scr.mount || {});
+      CalScene.mount(mopts);
       var env = document.querySelector("#nav .env");
       if (env) env.textContent = (scr.env ? scr.env(state) : "") + " · " + window.brVersion();
       scr.init(view, state);

@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# package-variants.sh (v3.0.0): ONE source tree -> TWO install trees that both
+# occupy the app slot bucket_roller/ (a customer installs exactly one):
+#
+#   dist/bucket_roller-classic/bucket_roller/   CLI + the six Simple-XML
+#       dashboards; NO webapp statics, NO webapp nav anchors in the views.
+#       Served as splunk-bucket-roller.zip. Top level: bucket_roller/.
+#   dist/bucket_roller-webapp/bucket_roller/    the same backend (bin/, conf,
+#       restmap/web.conf, commands/savedsearches/searchbnf) + the webapp
+#       statics + ONE minimal launcher view (wordmark + a single out-link to
+#       the SPA; no fieldset/input/nav tags). Served as
+#       splunk-bucket-roller-webapp.zip. Top level: bucket_roller/.
+#
+# The app metadata ([launcher] description) distinguishes the editions; the
+# version stays in lockstep with the source tree (harness test 54 enforces
+# both trees + the xml + the no-webapp-refs guard on classic).
+set -euo pipefail
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SRC="$REPO_ROOT/bucket_roller"
+WEBAPP_SRC="$REPO_ROOT/webapp"
+DIST="${1:-$REPO_ROOT/dist}"
+[[ -d "$SRC" ]] || { echo "ERROR: $SRC missing" >&2; exit 1; }
+[[ -d "$WEBAPP_SRC" ]] || { echo "ERROR: $WEBAPP_SRC missing" >&2; exit 1; }
+
+VERSION="$(awk -F' = ' '/^version = /{print $2; exit}' "$SRC/default/app.conf")"
+[[ -n "$VERSION" ]] || { echo "ERROR: no version in app.conf" >&2; exit 1; }
+
+rm -rf "$DIST/bucket_roller-classic" "$DIST/bucket_roller-webapp"
+mkdir -p "$DIST/bucket_roller-classic" "$DIST/bucket_roller-webapp"
+
+# ---------------------------------------------------------------- classic --
+C="$DIST/bucket_roller-classic/bucket_roller"
+mkdir -p "$C"
+cp -a "$SRC/." "$C/"
+rm -rf "$C/appserver/static/webapp"
+rmdir "$C/appserver/static" "$C/appserver" 2>/dev/null || true
+# strip the open-webapp nav anchors from the six views (classic has no SPA)
+sed -i '/br-nav-home.*webapp\/index\.html/d' "$C"/default/data/ui/views/*.xml
+# edition metadata (description line only; version untouched)
+sed -i "s|^description = .*|description = Migrate standalone Splunk index buckets to indexer-cluster-compatible GUID-suffixed naming. CLI + Simple-XML dashboards edition.|" \
+    "$C/default/app.conf"
+# guard: the classic tree must not mention the webapp anywhere
+if grep -rni webapp "$C" >/dev/null 2>&1; then
+    echo "ERROR: classic variant contains webapp references:" >&2
+    grep -rni webapp "$C" >&2 || true
+    exit 1
+fi
+
+# ---------------------------------------------------------------- webapp --
+W="$DIST/bucket_roller-webapp/bucket_roller"
+mkdir -p "$W"
+cp -a "$SRC/." "$W/"
+# fresh statics from the repo source (the mirror in SRC is synced by
+# tools/sync-webapp.sh; copying the source keeps this script authoritative)
+rm -rf "$W/appserver/static/webapp"
+mkdir -p "$W/appserver/static"
+cp -a "$WEBAPP_SRC/." "$W/appserver/static/webapp/"
+# ONE minimal launcher view replaces the six dashboards: wordmark + a single
+# out-link to the SPA. Simple-XML-safe: no fieldset, no input, no nav tags.
+rm -f "$W"/default/data/ui/views/*.xml
+mkdir -p "$W/default/data/ui/views" "$W/default/data/ui/nav"
+# nav default: WITHOUT this the app root falls back to the first alphabetical
+# view (or "overview") -> 404, since the six dashboards are not shipped here.
+cat > "$W/default/data/ui/nav/default.xml" <<EOF
+<nav>
+  <view name="launcher" default="true" />
+</nav>
+EOF
+cat > "$W/default/data/ui/views/launcher.xml" <<EOF
+<dashboard>
+  <label>Bucket Roller — webapp UI</label>
+  <row>
+    <panel>
+      <html>
+        <div style="font-family:'Helvetica Neue',Arial,sans-serif;color:#faf8f7;background:linear-gradient(180deg,#3a1030,#140812);border:1px solid rgba(194,179,191,.2);border-radius:16px;padding:28px 32px;max-width:760px">
+          <img src="/static/app/bucket_roller/webapp/logos/calaguard-logo-horizontal-on-dark.svg?v=$VERSION" alt="calaguard" style="height:40px;display:block;margin-bottom:18px" />
+          <p style="font-size:16px;line-height:26px;color:#c2b3bf;margin:0 0 18px">
+            This edition ships the Bucket Roller webapp: six screens over one
+            same-origin REST endpoint. Open it from here — the Simple-XML
+            dashboards are not part of this variant.
+          </p>
+          <a href="/static/app/bucket_roller/webapp/index.html?v=$VERSION"
+             style="display:inline-block;font-size:15px;font-weight:600;color:#fff;text-decoration:none;
+                    background:linear-gradient(180deg,#e0602f,#c9202a);border-radius:12px;padding:12px 22px">
+            open the webapp →
+          </a>
+        </div>
+      </html>
+    </panel>
+  </row>
+</dashboard>
+EOF
+sed -i "s|^description = .*|description = Migrate standalone Splunk index buckets to indexer-cluster-compatible GUID-suffixed naming. Webapp UI edition: six screens over the app REST endpoint.|" \
+    "$W/default/app.conf"
+
+echo "packaged v$VERSION -> $DIST/bucket_roller-classic/bucket_roller + $DIST/bucket_roller-webapp/bucket_roller"

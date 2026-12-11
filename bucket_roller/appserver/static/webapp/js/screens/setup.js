@@ -22,7 +22,7 @@
         '<div class="btnrow"><button class="btn ember" data-act="create_indexes">create_indexes</button>' +
         '<button class="btn ghost" data-act="status">status</button><button class="btn ghost" data-act="detect">detect</button></div>' +
         '<div class="statusline" id="sline"><span class="ic">(i)</span><span id="stxt">Result of the last action appears here.</span></div>' +
-        '<div class="hint">create_indexes is idempotent · status and detect are read-only · side effects stay in the CLI: buttons print the equivalent SPL</div></section>' +
+        '<div class="hint">the buttons EXECUTE server-side through the app REST endpoint (POST · admin role for create_indexes); the SPL reference below is documentation only</div></section>' +
         '<section class="panel" style="animation-delay:.14s"><div class="ph"><h2>Technical reference</h2><span class="sub">SPL commands · runtime paths</span></div>' +
         '<pre class="blk">| brsetup -action status\n| brsetup -action create_indexes\n| brsetup -action detect\n| brsetup -action cluster_check\n| brqueue -index &lt;name&gt; [-dry_run true|false] [-test_mode true]</pre>' +
         '<table class="runs paths"><thead><tr><th>path</th><th>contents</th></tr></thead><tbody>' +
@@ -46,11 +46,30 @@
     },
     init: function (root, s) {
       var sline = root.querySelector("#sline"), stxt = root.querySelector("#stxt");
+      // v3.0.0: buttons EXECUTE - POST action endpoints run the same CLI code
+      // paths server-side; pending/success/error render in place on the line.
+      var peers = root.querySelectorAll("[data-act]");
       root.querySelectorAll("[data-act]").forEach(function (b) {
         b.addEventListener("click", function () {
-          stxt.textContent = s.actions[b.dataset.act] || "—";
+          var act = b.dataset.act;
+          peers.forEach(function (p) { p.disabled = true; });
           sline.classList.remove("done");
-          sline.querySelector(".ic").textContent = "(i)";
+          sline.querySelector(".ic").textContent = "(…)";
+          stxt.textContent = "running " + act + " …";
+          D.post(act).then(function (j) {
+            sline.classList.add("done");
+            sline.querySelector(".ic").textContent = "(✓)";
+            var out = (j.output || "").split("\n").filter(function (l) { return l.trim(); });
+            // skip the CSV header line - the first DATA line is the honest detail
+            var detail = out.filter(function (l) { return l !== "step,result,detail"; })[0] || out[0] || "";
+            stxt.textContent = act + (j.ok ? " ok" : " failed") +
+              (detail ? " · " + detail.slice(0, 200) : "");
+          }).catch(function (e) {
+            if (e.message === "session_expired") return;
+            sline.classList.remove("done");
+            sline.querySelector(".ic").textContent = "(✕)";
+            stxt.textContent = e.message || String(e);
+          }).then(function () { peers.forEach(function (p) { p.disabled = false; }); });
         });
       });
     }
@@ -58,7 +77,9 @@
 
   function map(d) {
     var present = {};
-    d.indexes.forEach(function (r) { present[r.index] = true; });
+    // v3.0.0: presence reads the FULL scan - a snapshot index with zero
+    // legacy buckets is not a "candidate" but it IS present.
+    (d.buckets || d.indexes).forEach(function (r) { present[r.index] = true; });
     var idxNames = ["bucket_roller", "bucket_roller_snapshot"];
     var roles = ["run events · sourcetype bucket_roller:cli", "10-min replication snapshots (| collect target)"];
     return {
@@ -70,12 +91,7 @@
         ["event ingestion", "best-effort · spooled while Splunk is stopped", ""],
         ["splunk_home", d.host.splunk_home + " — detected from running splunkd", ""],
         ["snapshot index", "bucket_roller_snapshot · scheduled 10 min", ""]
-      ],
-      actions: {
-        create_indexes: "| brsetup -action create_indexes  (idempotent; run in CLI or Splunk Web search)",
-        status: "| brsetup -action status  (read-only)",
-        detect: "| brsetup -action detect  (read-only)"
-      }
+      ]
     };
   }
 })();

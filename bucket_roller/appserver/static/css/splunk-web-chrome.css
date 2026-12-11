@@ -1,5 +1,5 @@
 /* ============================================================================
- * Bucket Roller — webapp chrome escape hatch (steer 8).
+ * Bucket Roller — Splunk Web chrome escape hatch (steer 8).
  *
  * These rules hide Splunk's GLOBAL top chrome (#header.splunk-header - the
  * brand bar + app-nav dropdown) inside the app's views so the view area owns
@@ -10,9 +10,9 @@
  * keeps working either way (nothing else depends on these rules).
  *
  * ESCAPE HATCH ("keep Splunk's chrome"): remove the ONE line
- *   @import url("css/webapp-chrome.css");
+ *   @import url("css/splunk-web-chrome.css");
  * from application.css (deploy-time toggle; conceptually
- * BUCKET_ROLLER_WEBAPP_CHROME=keep). The custom nav is unaffected.
+ * BUCKET_ROLLER_SPLUNKWEB_CHROME=keep). The custom nav is unaffected.
  * ==========================================================================*/
 
 /* The Splunk master bar (brand logo, app-nav dropdown, user menu). */

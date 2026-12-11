@@ -289,6 +289,7 @@ test_shellcheck() {
         "$REPO_ROOT/tests/run-tests.sh"
         "$REPO_ROOT/tools/sync-webapp.sh"  # n6 (v2.9.4): the mirror tool is
                                            # part of every ship round - gate it
+        "$REPO_ROOT/tools/package-variants.sh"  # v3.0.0: variant packager
     ) f
     for f in "${scripts[@]}"; do
         [[ -f "$f" ]] || { printf '  missing script: %s\n' "$f" >&2; return 1; }
@@ -1042,7 +1043,8 @@ test_audit_event_keys() {
     rc=$?
     [[ $rc -eq 0 ]] || { printf '  dry-run exit %d\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
 
-    python3 - "$logf" <<'PYEOF' || return 1
+    out="$(python3 -c "import re,sys; print(re.search(r'^version = (.+)$', open(sys.argv[1]).read(), re.M).group(1).strip())" "$REPO_ROOT/bucket_roller/default/app.conf")"
+    python3 - "$logf" "$out" <<'PYEOF' || return 1
 import json, sys
 events = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 by_action = {}
@@ -1056,7 +1058,8 @@ for key in ("operator", "hostname", "splunk_home", "tool_version", "requested_vi
     assert key in k, "run_start missing key: %s" % key
 assert k["requested_via"] == "app", k["requested_via"]
 assert k["job_id"] == "job-audit-1", k["job_id"]
-assert k["tool_version"].startswith("2."), k["tool_version"]
+# version-agnostic pin (v3.0.0): tool_version must equal the shipped app.conf
+assert k["tool_version"] == sys.argv[2], (k["tool_version"], sys.argv[2])
 
 re_ = by_action.get("run_end")
 assert re_, "no run_end event captured"
@@ -2212,8 +2215,8 @@ test_nav_markup() {
         grep -q '<nav' "$f" && { printf '  %s: <nav> tag (sanitizer strips it)\n' "$v" >&2; return 1; }
     done
     # chrome escape hatch present + documented
-    grep -q 'webapp-chrome.css' "$APP_DIR/appserver/static/application.css" \
-        || { printf '  webapp-chrome import missing from application.css\n' >&2; return 1; }
+    grep -q 'splunk-web-chrome.css' "$APP_DIR/appserver/static/application.css" \
+        || { printf '  splunk-web-chrome import missing from application.css\n' >&2; return 1; }
     return 0
 }
 
@@ -2914,6 +2917,10 @@ PYEOF
         printf '  web.conf [expose] for the data endpoint missing\n' >&2
         return 1
     fi
+    # v3.0.0: POST actions ride the same endpoint - the web layer must expose
+    # POST or the SPA's action calls 404/405 at port 8000.
+    grep -q '^methods = GET,POST$' "$APP_DIR/default/web.conf" \
+        || { printf '  web.conf does not expose POST\n' >&2; return 1; }
 
     # NO mock-data fallback in shipped webapp code (standing rule)
     if grep -rnw 'MOCK' "$REPO_ROOT/webapp/js/" >/dev/null 2>&1; then
@@ -2970,14 +2977,37 @@ for d in ("summarydb/db/db_1700000001_1", "osk3s/db/db_1700000002_2",
           # v2.9.5: historydb carries db/ + colddb/ with legacy buckets -
           # passes the dir-requirement gate, so ONLY the service-set
           # membership keeps it out (fails pre-fix).
-          "historydb/db/db_1700000030_7", "historydb/colddb/db_1700000031_8"):
+          "historydb/db/db_1700000030_7", "historydb/colddb/db_1700000031_8",
+          # v3.0.0: a NON-service index with db/ but ZERO legacy buckets -
+          # scanned (for totals + the clean-count line) but never a candidate.
+          "cleanidx/db"):
     os.makedirs(os.path.join(db, d))
 os.makedirs(os.path.join(db, "kvstore"))  # no db/ or colddb/ at all
 scan = {r["index"]: r for r in lp.scan_indexes(db)}
-assert set(scan) == {"main", "os"}, "M1 leak: %s" % sorted(scan)
+assert set(scan) == {"main", "os", "cleanidx"}, "M1 leak: %s" % sorted(scan)
 assert (scan["main"]["legacy_db"], scan["main"]["legacy_colddb"],
         scan["main"]["migrated"]) == (1, 1, 1), scan["main"]
 assert scan["os"]["legacy_db"] == 1 and "kvstore" not in scan
+# v3.0.0 candidate honesty: build_payload offers ONLY legacy>0 non-service
+# indexes as candidates; the full scan ships separately as "buckets".
+home = os.path.join(os.path.dirname(db), "home_splunk")
+os.makedirs(os.path.join(home, "var", "lib"), exist_ok=True)
+link = os.path.join(home, "var", "lib", "splunk")
+if not os.path.lexists(link):
+    os.symlink(db, link)
+os.environ["SPLUNK_HOME"] = home
+os.environ["BUCKET_ROLLER_CLUSTER_PROBE_FILE"] = os.path.join(os.path.dirname(db), "probe_stub")
+with open(os.environ["BUCKET_ROLLER_CLUSTER_PROBE_FILE"], "w") as fh:
+    fh.write("free license features gate\n")
+api_path = os.path.join(os.path.dirname(sys.argv[1]), "br_api.py")
+spec2 = importlib.util.spec_from_file_location("br_api", api_path)
+ba2 = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(ba2)
+ba2.LOG_FILE = os.path.join(os.path.dirname(db), "absent.log")
+payload = ba2.build_payload()
+cand = {r["index"] for r in payload["indexes"]}
+assert cand == {"main", "os"}, "v3.0.0 candidate leak: %s" % sorted(cand)
+buckets = {r["index"] for r in payload["buckets"]}
+assert "cleanidx" in buckets and "historydb" not in buckets and "osk3s" not in buckets
 print("M1 candidate policy OK")
 PYEOF
 
@@ -3012,7 +3042,8 @@ const captured = [];
 const ctx = {
   window: {}, matchMedia: () => ({ matches: true }),
   document: { createElement: () => ({ style: {}, className: "",
-    set innerHTML(v) { captured.push(v); } }) },
+    set innerHTML(v) { captured.push(v); } }),
+    addEventListener() {} },  // scene.js registers visibilitychange at module level (v3.0.0)
 };
 vm.runInNewContext(src, ctx);
 const el = { prepend(d) {}, appendChild(d) {}, children: { length: 0 }, lastChild: { remove() {} } };
@@ -3152,6 +3183,321 @@ PYEOF
 }
 
 run_test "53. polish v2.9.4: session-expiry bounce (data.js), log-state m5, tail-bounded read m4" test_polish_v294
+
+# ----------------------------------------------------------------------------
+# Tests 54-57: v3.0.0 gates - variant packaging, POST action policy, scene
+# data honesty + type floor, and the perf guard (scan memo + payload budget).
+# ----------------------------------------------------------------------------
+test_variants_v300() {
+    local d="$TMPDIR_TEST/dist" f V
+    bash "$REPO_ROOT/tools/package-variants.sh" "$d" || return 1
+    local C="$d/bucket_roller-classic/bucket_roller" W="$d/bucket_roller-webapp/bucket_roller"
+    [[ -f "$C/default/app.conf" ]] || { printf '  classic app.conf missing\n' >&2; return 1; }
+    [[ ! -e "$C/appserver/static/webapp" ]] || { printf '  classic ships webapp statics\n' >&2; return 1; }
+    if grep -rni webapp "$C" >/dev/null 2>&1; then
+        printf '  classic tree mentions the webapp:\n' >&2
+        grep -rni webapp "$C" | head -5 >&2
+        return 1
+    fi
+    [[ $(find "$C/default/data/ui/views" -maxdepth 1 -name '*.xml' | wc -l) -eq 6 ]] || { printf '  classic view count != 6\n' >&2; return 1; }
+    grep -q 'br-nav-version' "$C/default/data/ui/views/overview.xml" || { printf '  classic pill stripped\n' >&2; return 1; }
+    [[ $(find "$W/default/data/ui/views" -maxdepth 1 -name '*.xml' | wc -l) -eq 1 ]] || { printf '  webapp variant must ship ONE view\n' >&2; return 1; }
+    [[ -f "$W/appserver/static/webapp/index.html" ]] || { printf '  webapp statics missing\n' >&2; return 1; }
+    grep -q 'open the webapp' "$W/default/data/ui/views/launcher.xml" || { printf '  launcher link missing\n' >&2; return 1; }
+    # app-root landing: the webapp nav must mark launcher default (else the
+    # root URL falls back to a view that does not ship -> 404)
+    grep -q 'name="launcher" default="true"' "$W/default/data/ui/nav/default.xml" \
+        || { printf '  webapp nav does not default to launcher\n' >&2; return 1; }
+    # view-XML safety in BOTH variants: no fieldset/input ELEMENTS, ever
+    # (9.2.1 renderer); comment mentions of the tags are documentation.
+    if ! python3 - "$C"/default/data/ui/views/*.xml "$W"/default/data/ui/views/*.xml <<'PYEOF'
+import sys, xml.etree.ElementTree as ET
+for f in sys.argv[1:]:
+    for el in ET.parse(f).getroot().iter():
+        if el.tag.split('}')[-1] in ("fieldset", "input"):
+            print("  form control <%s> in %s" % (el.tag, f))
+            sys.exit(1)
+PYEOF
+    then
+        printf '  form control in a view XML\n' >&2; return 1
+    fi
+    for f in "$C"/default/data/ui/views/*.xml "$W"/default/data/ui/views/*.xml; do
+        python3 -c "import xml.etree.ElementTree as ET; ET.parse('$f')" \
+            || { printf '  xml fail %s\n' "$f" >&2; return 1; }
+    done
+    # version lockstep: source == both variant trees == SCRIPT_VERSION == pills == BR_VERSION
+    V="$(awk -F' = ' '/^version = /{print $2; exit}' "$REPO_ROOT/bucket_roller/default/app.conf")"
+    local conf
+    for conf in "$REPO_ROOT/bucket_roller/default/app.conf" "$C/default/app.conf" "$W/default/app.conf"; do
+        [[ "$(awk -F' = ' '/^version = /{print $2; exit}' "$conf")" == "$V" ]] \
+            || { printf '  version drift in %s\n' "$conf" >&2; return 1; }
+    done
+    grep -q "SCRIPT_VERSION=\"$V\"" "$REPO_ROOT/bucket_roller/bin/bucket-roller" || { printf '  SCRIPT_VERSION drift\n' >&2; return 1; }
+    grep -q "br-nav-version\">v$V<" "$C/default/data/ui/views/overview.xml" || { printf '  classic pill drift\n' >&2; return 1; }
+    grep -q "window.BR_VERSION = \"$V\"" "$REPO_ROOT/webapp/js/version.js" || { printf '  BR_VERSION drift\n' >&2; return 1; }
+    return 0
+}
+
+run_test "54. v3.0.0 variants: classic (no webapp refs) + webapp (one launcher view) pack clean, xml + version lockstep" test_variants_v300
+
+test_actions_v300() {
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+assert hasattr(ba.BrApiHandler, "handle_POST"), "no POST handler"
+assert not hasattr(ba.BrApiHandler, "handle_PUT"), "method surface wider than GET/POST"
+# allowlist re-validation with the SAME semantics enqueue uses
+for bad in ([], ["_x"], ["audit"], ["osk3s"], ["bad name!"], ["os"] * 9, [1]):
+    try:
+        ba.validate_queue_indexes(bad)
+        raise AssertionError("accepted %r" % (bad,))
+    except ValueError:
+        pass
+assert ba.validate_queue_indexes(["os", "main"]) == ["os", "main"]
+# standalone guard refusal enforced server-side; rehearsal unaffected
+assert ba.guard_refusal("standalone", False, False)
+assert ba.guard_refusal("unknown", False, False)
+assert ba.guard_refusal("standalone", True, False) is None
+assert ba.guard_refusal("standalone", False, True) is None
+assert ba.guard_refusal("clustered", False, False) is None
+# role gate fails closed for destructive actions
+assert not ba.roles_ok(None, True) and not ba.roles_ok([], True)
+assert ba.roles_ok(["admin"], True) and not ba.roles_ok(["user"], True)
+assert ba.roles_ok(None, False) and ba.roles_ok(["user"], False)
+# queue command shape + rehearsal knob ranges ('app' is the CLI's audit
+# vocabulary for anything via the Splunk Web surface - 'ui' exits 2, lab-proved)
+cmd = ba.queue_command(["os"], False, True, 4, 100)
+assert cmd[:4] == ["bash", ba.ENQUEUE_BIN, "--requested-via", "app"]
+assert "--index" in cmd and "os" in cmd and "--test-mode" in cmd and "--dry-run" not in cmd
+try:
+    ba.queue_command(["os"], False, True, 99, None)
+    raise AssertionError("test_buckets range not enforced")
+except ValueError:
+    pass
+# failure bodies carry the honest reason (no bare "http_500" in the UI)
+assert ba._tail_error("ok line\nERROR: --requested-via must be 'app' or 'cli'") == "ERROR: --requested-via must be 'app' or 'cli'"
+assert ba._tail_error("") == "action exited non-zero"
+# _roles consumes the (status, content) TUPLE splunk.rest.simpleRequest
+# returns (lab-proved v3.0.0: json.loads on the tuple failed closed for admin)
+import types as _types
+_splunk = _types.ModuleType("splunk")
+_rest = _types.ModuleType("splunk.rest")
+_rest.simpleRequest = lambda path, sessionKey=None: (
+    200, '{"entry":[{"content":{"username":"admin","roles":["admin","user"]}}]}')
+_splunk.rest = _rest
+import sys as _sys
+_sys.modules.setdefault("splunk", _splunk)
+_sys.modules["splunk.rest"] = _rest
+h = ba.BrApiHandler.__new__(ba.BrApiHandler)
+h.request = {"userName": "admin", "query": {}, "form": {}}
+h.sessionKey = "fake-session-key"
+user, roles = h._roles()
+assert (user, roles) == ("admin", ["admin", "user"]), (user, roles)
+assert ba.roles_ok(roles, True)
+# introspection failure still fails closed
+_rest.simpleRequest = lambda path, sessionKey=None: (_ for _ in ()).throw(RuntimeError("down"))
+user2, roles2 = h._roles()
+assert roles2 is None and not ba.roles_ok(roles2, True)
+print("action policy OK")
+PYEOF
+    grep -q '^requireAuthentication = true$' "$APP_DIR/default/restmap.conf" \
+        || { printf '  restmap requireAuthentication missing\n' >&2; return 1; }
+    grep -q '^methods = GET,POST$' "$APP_DIR/default/web.conf" \
+        || { printf '  web.conf does not expose POST\n' >&2; return 1; }
+    # buttons EXECUTE: no "print the SPL" click handler left in the SPA
+    if grep -rn 'var cmd = "| brqueue"' "$REPO_ROOT/webapp/js/" >/dev/null 2>&1; then
+        printf '  SPL-print button handler survived\n' >&2; return 1
+    fi
+    grep -q 'D.post(' "$REPO_ROOT/webapp/js/screens/setup.js" \
+        || { printf '  setup buttons not wired to POST actions\n' >&2; return 1; }
+    grep -q 'D.post("queue"' "$REPO_ROOT/webapp/js/screens/migration.js" \
+        || { printf '  queue button not wired to POST action\n' >&2; return 1; }
+    # Splunk Web CSRF contract (lab-proved): non-GET through /splunkd/__raw
+    # needs the XHR marker + form-key header or it 401s "CSRF validation
+    # failed" - data.js must send both.
+    grep -q 'X-Splunk-Form-Key' "$REPO_ROOT/webapp/js/data.js" \
+        || { printf '  post() lacks the X-Splunk-Form-Key header\n' >&2; return 1; }
+    grep -q 'X-Requested-With' "$REPO_ROOT/webapp/js/data.js" \
+        || { printf '  post() lacks the XHR marker header\n' >&2; return 1; }
+    return 0
+}
+
+run_test "55. v3.0.0 actions: POST-only policy, allowlist + guard + role gates, buttons execute" test_actions_v300
+
+test_scene_and_type_v300() {
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary\n' >&2; return 1; }
+    "$node_bin" - "$REPO_ROOT/webapp/scene.js" "$REPO_ROOT/webapp/js/screens/migration.js" <<'EOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+const made = [], trailsHtml = [];
+const camStub = { appendChild(el) { made.push(el); } };
+const intervalCbs = [];
+const ctx = {
+  window: { innerWidth: 1440, innerHeight: 900 },
+  matchMedia: () => ({ matches: false }),
+  document: {
+    body: { insertAdjacentHTML(pos, html) { if (html.indexOf("<svg") >= 0) trailsHtml.push(html); } },
+    getElementById(id) { return id === "cam" ? camStub : null; },
+    createElement() { return { style: {}, className: "", innerHTML: "", dataset: {}, appendChild() {} }; },
+    addEventListener() {}, head: { appendChild() {} }, querySelector() { return null; },
+  },
+  requestAnimationFrame() { return 0; }, cancelAnimationFrame() {},
+  performance: { now: () => 0 },
+  setInterval(fn) { intervalCbs.push(fn); return intervalCbs.length; }, clearInterval() {},
+};
+vm.runInNewContext(src, ctx);
+const S = ctx.window.CalScene;
+// data-driven: 3 legacy + 1 migrated = exactly 4 blocks (slots)
+S.mount({ counts: [{ legacy: 3, migrated: 1, pendingBytes: 3e6, migratedBytes: 1e6 }, { legacy: 0, migrated: 0 }] });
+const slots = made.filter(e => e.className === "slot");
+if (slots.length !== 4) { console.error("scene FAIL: slots=" + slots.length); process.exit(1); }
+// central-only scatter: projected offset stays inside the text-clear band
+const W = 1440, H = 900, zoneL = 460, zoneR = W - 620;
+const bandHX = (zoneR - zoneL) / 2 - 24, bandHY = H * 0.30;
+for (const e of made) {
+  if (!e.style || !e.style.transform) continue;
+  const m = /translate3d\((-?\d+)px,(-?\d+)px,(-?\d+)px\)/.exec(e.style.transform);
+  if (!m) continue;
+  const x = +m[1], y = +m[2], z = +m[3], f = 1000 / (1000 - z);
+  if (Math.abs(x) * f > bandHX + 2 || Math.abs(y) * f > bandHY + 2) {
+    console.error("scene FAIL: block outside central band " + e.style.transform); process.exit(1);
+  }
+}
+// empty state: zero buckets -> NO blocks, dust only
+made.length = 0;
+S.mount({ counts: [{ legacy: 0, migrated: 0 }] });
+if (made.some(e => e.className === "slot")) { console.error("scene FAIL: blocks on empty"); process.exit(1); }
+if (!made.some(e => e.className === "dust")) { console.error("scene FAIL: no dust on empty"); process.exit(1); }
+// ember focal only with a run in flight
+trailsHtml.length = 0; made.length = 0;
+S.mount({ counts: [{ legacy: 1, migrated: 0, pendingBytes: 1e6 }], inflight: false });
+if (trailsHtml[0] && trailsHtml[0].indexOf("eglow") >= 0) { console.error("scene FAIL: eglow without inflight"); process.exit(1); }
+S.mount({ counts: [{ legacy: 1, migrated: 0, pendingBytes: 1e6 }], inflight: true });
+if (trailsHtml[trailsHtml.length - 1].indexOf("eglow") < 0) { console.error("scene FAIL: eglow missing with inflight"); process.exit(1); }
+// empty-pool audit ticker (lab bug v3.0.0): pool=[] must idle, not throw.
+// The audit() element stub collects appended lines; fire every captured
+// interval callback and require no exception + no appended garbage.
+const auditLines = [];
+const auditEl = {
+  children: { get length() { return auditLines.length; } },
+  appendChild(el) { auditLines.push(el); },
+  get lastChild() { return { remove() { auditLines.pop(); } }; },
+};
+S.audit(auditEl, [], 3, 100);
+try {
+  for (const cb of intervalCbs) cb();
+} catch (e) {
+  console.error("scene FAIL: empty-pool audit ticker threw: " + e.message); process.exit(1);
+}
+if (auditLines.length !== 0) { console.error("scene FAIL: empty pool appended lines"); process.exit(1); }
+// ---- migration map TYPE contract (v3.0.0 lab bug: a string pending_bytes
+// made sync()'s GB reduce concatenate and gb.toFixed throw) ----
+const migSrc = fs.readFileSync(process.argv[3], "utf8");
+const fixture = {
+  // hostile types on purpose: strings where numbers belong
+  indexes: [{ index: "os", legacy_db: "40", legacy_colddb: "4", migrated: 0, pending_bytes: "1234567890" },
+            { index: "br", legacy_db: 2, legacy_colddb: 0, migrated: 1, pending_bytes: 5e8 }],
+  buckets: [{ index: "os" }, { index: "br" }, { index: "clean1" }],
+  guard: { mode: "standalone", detail: "test" },
+  runs: [],
+};
+const mctx = { window: { BRScreens: {}, BR: { esc: (s) => String(s) } } };
+mctx.window.BRData = {
+  api: () => Promise.resolve(fixture),
+  sums: () => ({ legacyDb: 0, legacyCold: 0, migrated: 0, pendingBytes: 0, migratedBytes: 0 }),
+  gb: (b) => ((Number(b) || 0) / 1e9).toFixed(1),
+};
+vm.runInNewContext(migSrc, mctx);
+const mig = mctx.window.BRScreens.migration;
+mig.load().then(function (s) {
+  if (typeof s.indexes[0][2] !== "number" || s.indexes[0][2] !== 1234567890) {
+    console.error("migration FAIL: [2] must be a coerced NUMBER, got " + JSON.stringify(s.indexes[0][2])); process.exit(1);
+  }
+  if (s.indexes[0][1] !== 44) {
+    console.error("migration FAIL: [1] legacy total must coerce \"40\"+4 to 44, got " + JSON.stringify(s.indexes[0][1])); process.exit(1);
+  }
+  const sum = s.indexes.reduce(function (a, x) { return a + x[2]; }, 0);
+  if (typeof sum !== "number" || !isFinite(sum)) { console.error("migration FAIL: GB reduce not numeric"); process.exit(1); }
+  if (sum !== 1734567890) { console.error("migration FAIL: sum=" + sum); process.exit(1); }
+  // the display path formats the NUMBER through D.gb (rows are built in
+  // init, so render() itself carries no GB text)
+  const shown = mctx.window.BRData.gb(s.indexes[0][2]);
+  if (!/^\d+\.\d$/.test(shown)) { console.error("migration FAIL: GB display '" + shown + "'"); process.exit(1); }
+  // unit contract (v3.0.0 lab bug: sync() printed toFixed on RAW BYTES -
+  // "10870754501.0 GB"): selStats must divide through D.gb, not stringify bytes
+  const st = mig.selStats(s, [0, 1]);
+  if (st.n !== 2 || st.buckets !== 46) { console.error("migration FAIL: selStats counts " + JSON.stringify(st)); process.exit(1); }
+  if (st.gbText !== "1.7") { console.error("migration FAIL: selStats GB text '" + st.gbText + "' (want '1.7' from 1734567890 bytes)"); process.exit(1); }
+  const html = mig.render(s);
+  if (html.indexOf("idxrows") < 0) { console.error("migration FAIL: render lost the table host"); process.exit(1); }
+  console.log("migration map types OK");
+}).catch(function (e) { console.error("migration FAIL: " + e.message); process.exit(1); });
+console.log("scene data honesty OK");
+EOF
+    # type floor: nothing below 13px in the shipped webapp css
+    if grep -En "font-size:(9|10|11|12|12\.5|13\.5)px" "$REPO_ROOT"/webapp/*.css >/dev/null 2>&1; then
+        printf '  sub-floor font size found:\n' >&2
+        grep -En "font-size:(9|10|11|12|12\.5|13\.5)px" "$REPO_ROOT"/webapp/*.css >&2
+        return 1
+    fi
+    grep -q 'font-size:14px' "$REPO_ROOT/webapp/app.css" \
+        || { printf '  type floor (14px) not applied\n' >&2; return 1; }
+    grep -q 'font-size:15px' "$REPO_ROOT/webapp/app.css" \
+        || { printf '  type floor (15px) not applied\n' >&2; return 1; }
+    # perf hooks present (degraded mode + hidden-tab pause)
+    grep -q 'body.degraded' "$REPO_ROOT/webapp/scene.css" \
+        || { printf '  degraded-mode hooks missing\n' >&2; return 1; }
+    grep -q 'body.scene-paused' "$REPO_ROOT/webapp/scene.css" \
+        || { printf '  hidden-tab pause hooks missing\n' >&2; return 1; }
+    return 0
+}
+
+run_test "56. v3.0.0 scene honesty (data-driven blocks, central band, dust, ember gate) + type floor + perf hooks" test_scene_and_type_v300
+
+test_perf_v300() {
+    python3 - "$APP_DIR/bin" "$TMPDIR_TEST/perf" <<'PYEOF' || return 1
+import importlib.util, os, statistics, sys, time
+bindir, tmp = sys.argv[1], sys.argv[2]
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(bindir, name + ".py"))
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+lp, ba = load("br_logparse"), load("br_api")
+# bucket-heavy synthetic tree: 600 legacy + 120 migrated buckets, 4 files each
+idx = os.path.join(tmp, "var", "lib", "splunk", "heavy")
+for kind, count, prefix in (("db", 600, "db_%010d_1"), ("colddb", 120, "db_%010d_A1B2C3D4-E5F6-7A8B-9C0D-EF1234567890")):
+    for i in range(count):
+        p = os.path.join(idx, kind, prefix % i)
+        os.makedirs(p, exist_ok=True)
+        for f in range(4):
+            with open(os.path.join(p, "f%d.thrift" % f), "wb") as fh:
+                fh.write(b"x" * 64)
+dbdir = os.path.dirname(os.path.dirname(os.path.dirname(idx)))  # <tmp>/var/lib
+home = os.path.dirname(dbdir)                                  # <tmp> = SPLUNK_HOME
+t0 = time.time(); lp.scan_indexes(dbdir); cold = time.time() - t0
+t0 = time.time(); lp.scan_indexes(dbdir); warm = time.time() - t0
+assert cold < 4.0 and warm <= cold, (cold, warm)
+os.environ["SPLUNK_HOME"] = home
+ba.LOG_FILE = os.path.join(tmp, "absent.log")
+probe = os.path.join(tmp, "probe")
+with open(probe, "w") as fh:
+    fh.write("free license features gate\n")
+os.environ["BUCKET_ROLLER_CLUSTER_PROBE_FILE"] = probe
+ts = []
+for _ in range(5):
+    t0 = time.time(); payload = ba.build_payload(); ts.append(time.time() - t0)
+med = statistics.median(ts)
+assert med < 0.25, med
+assert len(payload["indexes"]) == 1 and payload["indexes"][0]["index"] == "heavy"
+print("perf guard OK: cold=%.3fs warm=%.3fs payload-median=%.4fs" % (cold, warm, med))
+PYEOF
+}
+
+run_test "57. v3.0.0 perf guard: bucket-heavy scan memo + payload median < 250 ms under poll cadence" test_perf_v300
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

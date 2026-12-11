@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bucket Roller webapp data layer - PURE parsers (no splunk imports).
+"""Bucket Roller SPA data layer - PURE parsers (no splunk imports).
 
 Source of truth per the shipped design: <app>/log/bucket_roller.log (the CLI
 local log; ingested events mirror it but may lag during a stopped Splunk) plus
@@ -38,7 +38,7 @@ def is_legacy_name(name):
     return bool(LEGACY_PREFIX_RE.match(name)) and not GUID_DIR_RE.search(name)
 
 
-# Candidate-index policy - THE single source of truth for what the webapp
+# Candidate-index policy - THE single source of truth for what the SPA
 # offers as migration candidates (audit M1, v2.9.3): live lab showed service/
 # app stores (osk3s, siw, ame_default, defaultdb, fishbucket, hashDb, kvstore,
 # modinputs, persistentstorage, summarydb) and the audit index leaking into
@@ -237,14 +237,52 @@ def audit_stats(lines, now=None, window_days=7):
     }
 
 
+# perf pass v3.0.0: per-bucket-dir byte memo (path -> (mtime_ns, bytes)).
+_SIZE_CACHE = {}
+_SIZE_CACHE_MAX = 60000
+
+
 def _dir_bytes(path):
+    """Bytes under a bucket dir, memoized on the dir mtime (perf pass v3.0.0):
+    an UNCHANGED bucket costs ONE stat instead of a walk over every file; the
+    30 s scan cache in br_api sits on top, so the 3 s audit polling never
+    re-walks. Bucket dirs are flat in practice (Thotsis.idx etc. are direct
+    children); a nested change updates the top dir mtime one level down and
+    is picked up on the next cold walk."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 0
+    ent = _SIZE_CACHE.get(path)
+    if ent is not None and ent[0] == st.st_mtime_ns:
+        return ent[1]
+    total = _walk_bytes(path)
+    if len(_SIZE_CACHE) >= _SIZE_CACHE_MAX:
+        _SIZE_CACHE.clear()
+    _SIZE_CACHE[path] = (st.st_mtime_ns, total)
+    return total
+
+
+def _walk_bytes(path):
     total = 0
-    for root, _dirs, files in os.walk(path):
-        for f in files:
-            try:
-                total += os.path.getsize(os.path.join(root, f))
-            except OSError:
-                pass
+    stack = [path]
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    if e.is_symlink():
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                    else:
+                        total += e.stat(follow_symlinks=False).st_size
+                except OSError:
+                    pass
     return total
 
 

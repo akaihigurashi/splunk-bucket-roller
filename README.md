@@ -9,14 +9,23 @@ Splunk index buckets to **indexer-cluster-compatible naming** by appending the
 instance GUID to bucket directories. Runs as the `splunk` user — **no sudo
 required in the standard case**.
 
-## Dual UI (v2.9.0)
+## Two app variants, one source tree (v3.0.0)
 
-Besides the Simple-XML dashboards, the app ships a static webapp
-(`webapp/` in the repo, mirrored to `appserver/static/webapp/` by
-`tools/sync-webapp.sh`) — vanilla HTML/CSS/JS, hash-routed six screens, opened
-via the `open webapp` anchor in every view's nav band. Since v2.9.1 its numbers
-are real: one authenticated same-origin REST endpoint over the local log + a
-filesystem scan (see docs/app.md).
+`tools/package-variants.sh` turns the single repo tree into TWO install trees
+that both occupy the app slot `bucket_roller/` (a customer installs exactly
+ONE; top level is `bucket_roller/` in both):
+
+| variant | contents | served as |
+|---|---|---|
+| `dist/bucket_roller-classic/` | CLI + the six Simple-XML dashboards; NO webapp statics, NO webapp anchors | `splunk-bucket-roller.zip` |
+| `dist/bucket_roller-webapp/` | same backend + webapp statics + ONE minimal launcher view (wordmark + out-link to the SPA) | `splunk-bucket-roller-webapp.zip` |
+
+The webapp (repo `webapp/`, mirrored to `appserver/static/webapp/` by
+`tools/sync-webapp.sh`) is vanilla HTML/CSS/JS: hash-routed six screens over
+one authenticated same-origin REST endpoint (real numbers since v2.9.1;
+executing action buttons since v3.0.0 — see docs/app.md). Harness test 54
+gates both variants (classic tree must not mention the webapp; webapp variant
+ships exactly one view; xml + version lockstep in both).
 
 ## What & why
 

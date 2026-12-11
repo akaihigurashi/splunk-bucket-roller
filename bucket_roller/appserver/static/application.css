@@ -19,7 +19,7 @@
  * ==========================================================================*/
 
 @import url("css/calaguard.css");
-@import url("css/webapp-chrome.css");   /* escape hatch: remove this line to keep Splunk's global chrome */
+@import url("css/splunk-web-chrome.css");   /* escape hatch: remove this line to keep Splunk's global chrome */
 
 /* ---- v2.7.2 DARK GROUND (steer 2026-12-10): full-bleed aubergine-800 ->
    granite-950 gradient + ridge-contour watermark; EVERY surface dark. Splunk's
@@ -112,11 +112,11 @@ body.dashboard-dashboardpage::before {
 .dashboard-header { display: none; }
 
 /* ---- v2.6.0 custom in-view navigation (steer 8): the app feels like a real
-   webapp - logo left, view pills centre, version + Splunk-home right. Same
+   Splunk Web views - logo left, view pills centre, version + Splunk-home right. Same
    aubergine gradient + ridge drift as the header band. Active state: deeper
    aubergine fill + red underline accent (tokens; one accent moment per view).
    Pure CSS/markup - no JS, no logic changes. Splunk's app-nav dropdown is
-   hidden via css/webapp-chrome.css (escape hatch documented there).
+   hidden via css/splunk-web-chrome.css (escape hatch documented there).
    v2.7.2: the nav FUSES into the page gradient - transparent band, ridge
    drift only, no card edge. */
 .br-nav {

@@ -178,7 +178,7 @@ Navigation is a custom Calaguard bar rendered inside each view (logo, view
 pills, version + Splunk-home) — the app behaves like a standalone webapp and
 Splunk's app-nav dropdown / global top bar are hidden inside the app. To keep
 Splunk's chrome instead (e.g. if its selectors change in a future version),
-delete the single `@import url("css/webapp-chrome.css");` line in
+delete the single `@import url("css/splunk-web-chrome.css");` line in
 `appserver/static/application.css`; the custom nav keeps working either way.
 `nav/default.xml` remains valid so deep links and the app launcher keep
 working.
