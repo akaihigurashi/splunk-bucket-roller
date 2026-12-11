@@ -52,8 +52,8 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v3.0.2</span>
-            <a class="br-nav-home" href="/static/app/bucket_roller/webapp/index.html?v=3.0.2">open webapp</a>
+            <span class="br-nav-version">v3.0.3</span>
+            <a class="br-nav-home" href="/static/app/bucket_roller/webapp/index.html?v=3.0.3">open webapp</a>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
@@ -81,11 +81,13 @@
           <div class="br-cluster-banner-icon" aria-hidden="true">(!)</div>
           <div class="br-cluster-banner-body">
             <strong>Cluster guard:</strong> REAL migrations are REFUSED on instances
-            that are not part of an indexer cluster. The GUID suffix exists to give
-            cluster peers a replication target - without peers there is nothing to
-            replicate to. Dry runs and test mode are unaffected. Documented
-            CLI-only escape hatch: <code class="br-mono">--i-know-standalone</code>
-            (the queue path has no override - see the live verdict below).
+            that are not part of an indexer cluster (no replication target). The
+            machine has to be clustered to run by default; the explicit bypass is
+            <b>Force past cluster guard</b> in the queue panel (REAL only, confirm
+            click, audited) or the CLI <code class="br-mono">--force</code>.
+            Dry runs and test mode are unaffected. Legacy hatch:
+            <code class="br-mono">--i-know-standalone</code> (CLI only - see the
+            live verdict below).
           </div>
         </div>
       </html>
@@ -103,7 +105,7 @@
         </search>
         <option name="drilldown">none</option>
         <format type="color" field="result">
-          <colorPalette type="map">{"clustered":#1D7348,"standalone":#D8232A,"unknown":#D8232A}</colorPalette>
+          <colorPalette type="map">{"clustered":#1D7348,"standalone":#D8232A,"unknown":#E0602F}</colorPalette>
         </format>
       </table>
     </panel>

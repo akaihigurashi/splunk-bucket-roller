@@ -66,8 +66,8 @@
 #                       BUCKET_ROLLER_STATE_DIR; app dir = BUCKET_ROLLER_HOME)
 #   --lock-file PATH    lock file (same default logic as the CLI)
 #   --cli-bin PATH      bucket-roller CLI (default: sibling of this script)
-#   --splunk-home PATH  passed through to the CLI (default /opt/splunk; a job's
-#                       splunk_home option wins over this default)
+#   --splunk-home PATH  passed through to the CLI (v3.0.3: unset = shared
+#                       resolution chain; a job's splunk_home option wins)
 #   --interval SECS     daemon poll interval (default 5)
 #   --lock-timeout SECS max wait for the lock per job (default 60)
 #   --hec-url URL / --hec-token TOKEN / --hec-index NAME
@@ -110,7 +110,7 @@ CLI_BIN="${BUCKET_ROLLER_CLI_BIN:-$(dirname "$SCRIPT_PATH")/bucket-roller}"
 # exec check there logs a WARN). Initialized here so SOURCED callers (harness
 # test 39 calls process_job directly) always have a valid command.
 CLI_CMD=("$CLI_BIN")
-SPLUNK_HOME="${BUCKET_ROLLER_SPLUNK_HOME:-/opt/splunk}"
+SPLUNK_HOME="${BUCKET_ROLLER_SPLUNK_HOME:-}"   # v3.0.3: resolved via the shared chain post-parse (never a bare /opt/splunk default)
 WORKER_SH_FLAGGED=0   # 1 when --splunk-home was given explicitly (operator config:
                       # trusted without validation; env/default must validate)
 SPLUNK_USER="splunk"
@@ -139,51 +139,12 @@ splunk_home_has_dotdot() {
     return 1
 }
 
-# validate_splunk_home - MIRROR of bin/bucket-roller (house style: every
-# executable is self-contained). Used for the v2.6.0 fast-ship decision below.
-validate_splunk_home() {
-    local d="$1"
-    [[ -n "$d" && -f "$d/etc/instance.cfg" && -x "$d/bin/splunk" ]]
-}
-
-# resolve_splunk_home - MIRROR of bin/bucket-roller (same order + validation).
-# Used ONLY as the on-instance fallback when the worker's own --splunk-home /
-# env default does not validate; the CLI's resolve_options is the primary.
-resolve_splunk_home() {
-    local override="${1:-}" cand src tried="" pid binpath
-    local -a cands=()
-    if [[ -n "$override" ]]; then cands+=("$override|explicit flag/option"); fi
-    if [[ -n "${BUCKET_ROLLER_SPLUNK_HOME:-}" ]]; then cands+=("$BUCKET_ROLLER_SPLUNK_HOME|env BUCKET_ROLLER_SPLUNK_HOME"); fi
-    if [[ -n "${SPLUNK_HOME:-}" ]]; then cands+=("$SPLUNK_HOME|env SPLUNK_HOME"); fi
-    cands+=("$APP_ROOT/../../..|app-relative APP_ROOT/../../..")
-    pid="$(pgrep -x splunkd 2>/dev/null | head -1 || true)"   # rc 1 when none: not an error
-    if [[ -n "$pid" ]]; then
-        binpath="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
-        if [[ -n "$binpath" ]]; then
-            cand="$(dirname "$(dirname "$binpath")")"
-            cands+=("$cand|running splunkd process /proc/$pid/exe")
-        fi
-    fi
-    cands+=("/opt/splunk|default /opt/splunk")
-    cands+=("/opt/splunkforwarder|default /opt/splunkforwarder")
-    if [[ -n "${HOME:-}" ]]; then cands+=("$HOME/splunk|default \$HOME/splunk"); fi
-    for cand in "${cands[@]}"; do
-        src="${cand#*|}"; cand="${cand%%|*}"
-        if [[ -n "$cand" ]]; then
-            cand="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
-            tried+="  - ${cand} (${src})"
-            if validate_splunk_home "$cand"; then
-                printf '%s\t%s\n' "$cand" "$src"
-                return 0
-            fi
-        else
-            tried+="  - (empty candidate) (${src})"
-        fi
-        tried+=$'\n'
-    done
-    printf 'resolve_splunk_home: no valid Splunk base dir (need etc/instance.cfg + bin/splunk). Tried:%s\n' "$tried" >&2
-    return 1
-}
+# v3.0.3: ONE shared Splunk base-dir resolution (br-splunk-home.sh), same
+# pattern as br-cluster-guard.sh - sourced, never executed directly.
+# shellcheck disable=SC1091
+source "$(dirname "$SCRIPT_PATH")/br-splunk-home.sh"
+validate_splunk_home() { br_validate_splunk_home "$@"; }
+resolve_splunk_home() { br_resolve_splunk_home "$@"; }
 
 WORKER_LOG="$APP_ROOT/log/worker.log"   # log/ is tool-dir-local (v2.4.0)
 LOCK_HELD=0
@@ -487,9 +448,11 @@ process_job() {
     worker_log INFO "job ${job_id}: picked up from ${job_file}"
 
     # --- extract options (job file is re-validated below; nothing is eval'd) ---
-    local via dry_run roll_wait test_mode test_buckets test_events hec_url hec_token hec_index log_file splunk_home job_splunk_home
+    local via dry_run roll_wait test_mode test_buckets test_events hec_url hec_token hec_index log_file splunk_home job_splunk_home force
     via="$(json_field "$job_file" requested_via)"; via="${via:-cli}"
     dry_run="$(grep -o '"dry_run":[a-z]*' "$job_file" 2>/dev/null | head -1 | sed 's/.*://' || true)"
+    # v3.0.3: force knob (operator bypass). Absent key (old jobs) = false.
+    force="$(grep -o '"force":[a-z]*' "$job_file" 2>/dev/null | head -1 | sed 's/.*://' || true)"
     roll_wait="$(grep -o '"roll_wait":[0-9]*' "$job_file" 2>/dev/null | head -1 | sed 's/.*://' || true)"
     [[ "$roll_wait" =~ ^[0-9]+$ ]] || roll_wait=10
     hec_url="$(json_field "$job_file" hec_url)"
@@ -516,6 +479,15 @@ process_job() {
     if [[ "$test_mode" == "true" ]]; then WORKER_TEST_MODE=1
     elif [[ -n "$test_mode" && "$test_mode" != "false" ]]; then
         message="invalid test_mode in job options: '$test_mode'"
+        worker_log ERROR "job ${job_id}: ${message}"
+        send_hec "$run_id" ERROR job_end "$job_id" "$via" "$message"
+        finalize_job "$job_file" failed 2 "$message" "" 0 "$(date +%s)"
+        HEC_URL="$saved_url"; HEC_TOKEN="$saved_token"; HEC_INDEX="$saved_index"
+        return 1
+    fi
+    # v3.0.3: force knob re-validation (same never-trust-the-queue pattern).
+    if [[ -n "$force" && "$force" != "true" && "$force" != "false" ]]; then
+        message="invalid force in job options: '$force'"
         worker_log ERROR "job ${job_id}: ${message}"
         send_hec "$run_id" ERROR job_end "$job_id" "$via" "$message"
         finalize_job "$job_file" failed 2 "$message" "" 0 "$(date +%s)"
@@ -671,6 +643,12 @@ process_job() {
     # v2.6.0: test-mode jobs seed synthetic data instead of migrating.
     if [[ $WORKER_TEST_MODE -eq 1 ]]; then
         cli_args+=(--test-mode --test-buckets "$test_buckets" --test-events "$test_events")
+    fi
+    # v3.0.3: a forced REAL job propagates the operator decision to the CLI
+    # (the CLI would otherwise re-refuse on its own guard) and is logged LOUDLY.
+    if [[ "$force" == "true" && "$dry_run" != "true" ]]; then
+        worker_log WARN "job ${job_id}: FORCED REAL run (force=true via ${via}) - cluster-guard bypass by operator decision; CLI invoked with --force"
+        cli_args+=(--force)
     fi
     for idx in "${indexes[@]}"; do cli_args+=(--index "$idx"); done
     [[ -n "$log_file" ]] && cli_args+=(--log-file "$log_file")
@@ -952,6 +930,18 @@ main() {
     # auto-chown rule, see worker_root_chown).
 
     [[ -f "$CLI_BIN" ]] || { echo "ERROR: CLI not found: $CLI_BIN (use --cli-bin)" >&2; exit 1; }
+    # v3.0.3: explicit --splunk-home is trusted without validation (operator
+    # config); everything else goes through the SHARED chain (env > app-
+    # relative > running splunkd > defaults), each candidate validated.
+    if [[ $WORKER_SH_FLAGGED -eq 0 ]] && ! validate_splunk_home "$SPLUNK_HOME"; then
+        local _wh
+        if _wh="$(resolve_splunk_home "")"; then
+            SPLUNK_HOME="${_wh%%$'\t'*}"
+        else
+            SPLUNK_HOME=""
+            worker_log WARN "no valid Splunk base dir (shared chain exhausted); REAL jobs will fail until --splunk-home or a job splunk_home is set"
+        fi
+    fi
     # v3.0.2 hardening (lab clean-room evidence): a mode-DROPPING extractor
     # (python zipfile et al.) strips exec bits from bin/. Rather than fail the
     # whole worker, fall back to invoking the CLI via its interpreter and log a

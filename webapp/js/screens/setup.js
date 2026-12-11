@@ -136,7 +136,7 @@
         ["cluster guard", d.guard.mode + " — " + d.guard.detail, d.guard.mode === "standalone" ? "warnv" : ""],
         ["cadence", "normal · auto roll-wait 10 s (CLI default)", ""],
         ["event ingestion", "best-effort · spooled while Splunk is stopped", ""],
-        ["splunk_home", d.host.splunk_home + " — detected from running splunkd", ""],
+        ["splunk_home", (d.host.splunk_home || "-") + " — resolved via the shared chain (app-relative / env / splunkd; never assumed)", ""],
         ["snapshot index", "bucket_roller_snapshot · scheduled 10 min", ""]
       ]
     };

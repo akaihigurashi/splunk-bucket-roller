@@ -88,35 +88,65 @@ def _version():
 
 
 def _splunk_home():
-    return os.environ.get("SPLUNK_HOME") or "/opt/splunk"
+    """v3.0.3: shared resolution chain, APP-RELATIVE first-class (the app lives
+    in <home>/etc/apps/<app>, so home = APP_ROOT/../../.. - correct for ANY
+    install location; splunkd does NOT reliably export SPLUNK_HOME to handler
+    contexts, so env vars are fallbacks, never the assumption). Every candidate
+    validated: etc/instance.cfg + bin/splunk. '' when nothing validates (callers
+    show '-' rather than guessing /opt/splunk)."""
+    def ok(d):
+        return bool(d) and os.path.isfile(os.path.join(d, "etc", "instance.cfg")) \
+            and os.access(os.path.join(d, "bin", "splunk"), os.X_OK)
+    apprel = os.path.abspath(os.path.join(APP_ROOT, "..", "..", ".."))
+    for cand in (os.environ.get("BUCKET_ROLLER_SPLUNK_HOME"),
+                 os.environ.get("SPLUNK_HOME"),
+                 apprel):
+        if ok(cand):
+            return cand
+    for d in ("/opt/splunk", "/opt/splunkforwarder",
+              os.path.join(os.path.expanduser("~"), "splunk")):
+        if ok(d):
+            return d
+    return ""
 
 
 def _guard():
-    """Cluster verdict via the shared lib; fail-safe unknown (never a guess)."""
+    """Cluster verdict via the shared lib; fail-safe unknown (never a guess).
+
+    v3.0.3: ONE subprocess call (br_cluster_report) returns the mode line plus
+    CSV-safe evidence lines; the evidence is appended to the detail so the
+    browser guard panel explains WHY the box landed on its verdict (user
+    report 9.4.16: probe + server.conf "inconclusive" with zero diagnosis)."""
     if _GUARD_CACHE[1] and time.time() - _GUARD_CACHE[0] < 30:
         return _GUARD_CACHE[1]
     out = {"mode": "unknown", "detail": "guard probe unavailable from the web UI"}
     try:
+        # v3.0.3: the guard's conf scan + btool signal need a VALID home;
+        # splunkd-inherited env is not reliable in handler contexts, so pass
+        # the app-relative-resolved home EXPLICITLY (never guess).
+        env = dict(os.environ)
+        env["BUCKET_ROLLER_SPLUNK_HOME"] = _splunk_home()
         proc = subprocess.run(
-            ["bash", "-c", 'source "$1"; br_detect_cluster_mode', "bash", GUARD_LIB],
-            capture_output=True, text=True, timeout=10)
-        mode = (proc.stdout or "").strip().splitlines()[-1] if proc.stdout.strip() else ""
+            ["bash", "-c", 'source "$1"; br_cluster_report', "bash", GUARD_LIB],
+            capture_output=True, text=True, timeout=15, env=env)
+        lines = [l.strip() for l in (proc.stdout or "").splitlines() if l.strip()]
+        mode = lines[0] if lines else ""
         if mode in ("standalone", "clustered", "unknown"):
+            # M2 (v2.9.3): br_cluster_detail takes the MODE as $1 - kept as a
+            # second tiny call so the canonical wording stays single-sourced.
             detail = out["detail"]
             try:
-                # M2 (v2.9.3): br_cluster_detail takes the MODE as $1 (the lib's
-                # case switch); without it every verdict fell through to the
-                # wildcard "could not be determined" text, contradicting the
-                # mode chip shown next to it.
                 d = subprocess.run(
                     ["bash", "-c", 'source "$1"; br_cluster_detail "$2"',
                      "bash", GUARD_LIB, mode],
                     capture_output=True, text=True, timeout=10)
-                lines = [l for l in (d.stdout or "").splitlines() if l.strip()]
-                if lines:
-                    detail = lines[-1].strip()
+                dlines = [l for l in (d.stdout or "").splitlines() if l.strip()]
+                if dlines:
+                    detail = dlines[-1].strip()
             except (subprocess.SubprocessError, OSError):
                 pass
+            if len(lines) > 1:
+                detail += " | evidence: " + " ".join(lines[1:])
             out = {"mode": mode, "detail": detail}
     except (subprocess.SubprocessError, OSError):
         pass
@@ -225,13 +255,32 @@ def validate_queue_indexes(idxs):
     return list(idxs)
 
 
-def guard_refusal(mode, dry_run, test_mode):
-    """The CLI's standalone policy, enforced server-side: a REAL run on a
-    non-clustered instance is refused and the queue path has NO override."""
-    if mode in ("standalone", "unknown") and not dry_run and not test_mode:
+def guard_refusal(mode, dry_run, test_mode, force=False):
+    """v3.0.3 policy, enforced server-side: a REAL run needs a clustered
+    verdict OR an explicit force=true (operator bypass, audited). Standalone
+    and unknown verdicts refuse otherwise; dry runs and test mode never do."""
+    if dry_run or test_mode or force:
+        return None
+    if mode in ("standalone", "unknown"):
         return ("refused: %s instance - a REAL migration is only meaningful on "
-                "an indexer cluster; dry_run / test_mode are unaffected" % mode)
+                "an indexer cluster; dry_run / test_mode / force=true are the "
+                "unaffected paths" % mode)
     return None
+
+
+def audit_force_line(user, mode, force, outcome):
+    """v3.0.3: append the operator-bypass audit line (verdict + force flag) to
+    the app log - best effort, never fails the request."""
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = ('[%s] [WARN] cluster_force user=%s verdict=%s force=%s outcome=%s '
+            '(v3.0.3 operator bypass)\n' % (ts, user or "?", mode,
+                                            "true" if force else "false", outcome))
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        with open(LOG_FILE, "a") as fh:
+            fh.write(line)
+    except OSError:
+        pass
 
 
 def roles_ok(roles, destructive):
@@ -242,7 +291,7 @@ def roles_ok(roles, destructive):
     return bool(roles) and "admin" in roles
 
 
-def queue_command(idxs, dry_run, test_mode, test_buckets, test_events):
+def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=False):
     # requested-via 'app': the CLI's audit vocabulary knows exactly two origins
     # ('app' = via the Splunk Web app surface - dashboards AND the SPA - 'cli');
     # lab-proved v3.0.0: anything else exits 2 before the queue file exists.
@@ -251,6 +300,8 @@ def queue_command(idxs, dry_run, test_mode, test_buckets, test_events):
         cmd += ["--index", name]
     if dry_run:
         cmd.append("--dry-run")
+    if force:
+        cmd.append("--force")  # v3.0.3 operator bypass (job spec records it)
     if test_mode:
         cmd.append("--test-mode")
         for knob, val, lo, hi in (("test_buckets", test_buckets, 1, 50),
@@ -365,24 +416,34 @@ class BrApiHandler(BaseRestHandler):
                 self._reply(200 if rc == 0 else 500, payload)
             elif action == "queue":
                 idxs = validate_queue_indexes(body.get("indexes"))
-                refusal = guard_refusal(_guard()["mode"],
-                                        bool(body.get("dry_run")), bool(body.get("test_mode")))
+                force = bool(body.get("force"))  # v3.0.3 operator bypass
+                mode = _guard()["mode"]
+                refusal = guard_refusal(mode, bool(body.get("dry_run")),
+                                        bool(body.get("test_mode")), force)
                 if refusal:
+                    audit_force_line(user, mode, force, "refused")
                     self._reply(403, {"ok": False, "error": refusal})
                     return
                 rc, out = _run(queue_command(idxs, bool(body.get("dry_run")),
                                              bool(body.get("test_mode")),
-                                             body.get("test_buckets"), body.get("test_events")), 300)
+                                             body.get("test_buckets"), body.get("test_events"),
+                                             force), 300)
                 m = JOB_ID_RE.search(out or "")
                 payload = {"ok": rc == 0, "action": "queue", "user": user,
                            "job_id": m.group(1) if m else None,
                            "dry_run": bool(body.get("dry_run")),
                            "test_mode": bool(body.get("test_mode")),
+                           "force": force,
                            "output": out}
                 if rc == 0:
                     invalidate_scan_cache()  # v3.0.2: a queued job moves buckets
-                if rc != 0:
+                    if force:
+                        # audit records verdict + forced flag on every queue
+                        audit_force_line(user, mode, force, "queued")
+                else:
                     payload["error"] = _tail_error(out)
+                    if force:
+                        audit_force_line(user, mode, force, "failed")
                 self._reply(200 if rc == 0 else 500, payload)
             else:
                 self._reply(400, {"ok": False, "error": "unknown action %r" % (action,)})

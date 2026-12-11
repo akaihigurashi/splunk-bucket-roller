@@ -18,7 +18,7 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="3.0.2"
+SCRIPT_VERSION="3.0.3"
 
 # APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT. Everything the tool
 # writes lives under the app folder - layout:
@@ -44,6 +44,12 @@ fi
 # the CLI, the queue path and the views can never disagree on the answer.
 # shellcheck disable=SC1091
 source "$(dirname "$SCRIPT_PATH")/br-cluster-guard.sh"
+# v3.0.3: ONE shared Splunk base-dir resolution (br-splunk-home.sh); the CLI's
+# historical names stay as thin wrappers (harness test 43 sources the CLI).
+# shellcheck disable=SC1091
+source "$(dirname "$SCRIPT_PATH")/br-splunk-home.sh"
+validate_splunk_home() { br_validate_splunk_home "$@"; }
+resolve_splunk_home() { br_resolve_splunk_home "$@"; }
 
 # UUID shape used by Splunk for clustered bucket names.
 # Confirmed naming convention (hot_v1_<localid> for hot, db_/rb_<times>_<localid>[_<guid>]
@@ -56,7 +62,6 @@ ALWAYS_EXCLUDE_DEFAULT=(_internaldb audit _metrics _introspection _configtracker
 # ----------------------------------------------------------------------------
 # Global state (mutable so tests can source this file and override)
 # ----------------------------------------------------------------------------
-SPLUNK_HOME_DEFAULT="/opt/splunk"
 SPLUNK_USER_DEFAULT="splunk"
 SPLUNK_GROUP_DEFAULT="splunk"
 # v2.4.0: all tool-written files live under APP_ROOT (see above). The HEC
@@ -72,7 +77,8 @@ LEGACY_OLD_CONFIG="/etc/bucket-roller.conf"          # pre-v2.4.0 config path; h
 LEGACY_OLD_TOOL_DIR="/opt/splunk-bucket-roller"      # pre-v2.5.0 tool dir; hint only
 
 # Resolved at runtime by resolve_options():
-SPLUNK_HOME="$SPLUNK_HOME_DEFAULT"
+SPLUNK_HOME=""   # v3.0.3: never a bare /opt/splunk default - the shared chain
+                 # (br-splunk-home.sh) fills it, every candidate validated.
 SPLUNK_DB=""
 SPLUNK_BIN=""
 SPLUNK_USER="$SPLUNK_USER_DEFAULT"
@@ -147,6 +153,9 @@ HEC_EVENT_EXTRA=""    # pending extra event keys - JSON fragment, see hec_extra(
 # v2.7.1 cluster guard: 1 only via the documented CLI-only escape hatch
 # --i-know-standalone (no env var: the hatch stays an explicit, logged choice).
 I_KNOW_STANDALONE=0
+# v3.0.3 operator decision: --force is the explicit bypass for ANY guard
+# verdict (flag-only, no env var; loud WARN audit line on every use).
+FORCE=0
 # Safety tracking: if a run stops Splunk it MUST end with Splunk started,
 # even on the failure paths (see on_exit).
 SPLUNK_STOPPED=0
@@ -1235,56 +1244,6 @@ declare -a CFG_EXCLUDE_LIST=()
 
 truthy() { [[ "$1" =~ ^([1yY]|true|TRUE|yes|on)$ ]]; }
 
-# validate_splunk_home DIR -> 0 when DIR looks like a Splunk base dir:
-# etc/instance.cfg present AND bin/splunk executable. (v2.6.0 fast-ship.)
-validate_splunk_home() {
-    local d="$1"
-    [[ -n "$d" && -f "$d/etc/instance.cfg" && -x "$d/bin/splunk" ]]
-}
-
-# resolve_splunk_home [OVERRIDE] -> prints "<dir><TAB><source>" for the first
-# VALID candidate; rc 1 + empty output when nothing validates (stderr lists
-# what was tried). Detection order (v2.6.0 fast-ship "grab splunk install dir
-# automatically"): explicit override > env BUCKET_ROLLER_SPLUNK_HOME > env
-# SPLUNK_HOME > app-relative APP_ROOT/../.. (normal self-contained deploy) >
-# running splunkd process path (/proc/<pid>/exe) > common defaults.
-# INVALID candidates are rejected, not fatal: the next one is tried.
-resolve_splunk_home() {
-    local override="${1:-}" cand src tried="" pid binpath
-    local -a cands=()
-    if [[ -n "$override" ]]; then cands+=("$override|explicit flag/option"); fi
-    if [[ -n "${BUCKET_ROLLER_SPLUNK_HOME:-}" ]]; then cands+=("$BUCKET_ROLLER_SPLUNK_HOME|env BUCKET_ROLLER_SPLUNK_HOME"); fi
-    if [[ -n "${SPLUNK_HOME:-}" ]]; then cands+=("$SPLUNK_HOME|env SPLUNK_HOME"); fi
-    cands+=("$APP_ROOT/../../..|app-relative APP_ROOT/../../..")
-    pid="$(pgrep -x splunkd 2>/dev/null | head -1 || true)"   # rc 1 when none: not an error
-    if [[ -n "$pid" ]]; then
-        binpath="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
-        if [[ -n "$binpath" ]]; then
-            cand="$(dirname "$(dirname "$binpath")")"
-            cands+=("$cand|running splunkd process /proc/$pid/exe")
-        fi
-    fi
-    cands+=("/opt/splunk|default /opt/splunk")
-    cands+=("/opt/splunkforwarder|default /opt/splunkforwarder")
-    if [[ -n "${HOME:-}" ]]; then cands+=("$HOME/splunk|default \$HOME/splunk"); fi
-    for cand in "${cands[@]}"; do
-        src="${cand#*|}"; cand="${cand%%|*}"
-        if [[ -n "$cand" ]]; then
-            cand="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
-            tried+="  - ${cand} (${src})"
-            if validate_splunk_home "$cand"; then
-                printf '%s\t%s\n' "$cand" "$src"
-                return 0
-            fi
-        else
-            tried+="  - (empty candidate) (${src})"
-        fi
-        tried+=$'\n'
-    done
-    printf 'resolve_splunk_home: no valid Splunk base dir (need etc/instance.cfg + bin/splunk). Tried:%s\n' "$tried" >&2
-    return 1
-}
-
 resolve_options() {
     # SPLUNK_HOME: explicit flag wins; config next (when valid); otherwise
     # auto-detect on-instance (env / app-relative / splunkd process / defaults).
@@ -1400,6 +1359,8 @@ resolve_options() {
 
     # v2.7.1: the escape hatch is flag-only (no env/config path on purpose).
     if [[ -n "${FLAG_I_KNOW_STANDALONE:-}" ]]; then I_KNOW_STANDALONE=1; fi
+    # v3.0.3: --force is flag-only too (no env/config path on purpose).
+    if [[ -n "${FLAG_FORCE:-}" ]]; then FORCE=1; fi
 
     if [[ -n "${FLAG_MULTI:-}" ]]; then MULTI_MODE=1
     elif truthy "${BUCKET_ROLLER_MULTI:-}"; then MULTI_MODE=1
@@ -1494,7 +1455,8 @@ Options:
                            Can be combined with -m/--multi.
   -y, --yes                Skip the "type yes" confirmation.
   -x, --exclude NAME       Additional index to always exclude (repeatable).
-      --splunk-home PATH   Splunk installation path (default: /opt/splunk).
+      --splunk-home PATH   Splunk installation path (default: auto-detected
+                          via the shared chain: env > app-relative > splunkd > defaults).
       --splunk-user USER   OS user owning Splunk (default: splunk).
       --splunk-group GRP   OS group owning Splunk (default: splunk).
       --log-file PATH      Log file path (default: <app dir>/log/
@@ -1529,10 +1491,16 @@ Options:
                            Uses systemctl stop/start on the service unit and
                            enables the chown safety net. Requires sudo.
       --i-know-standalone  v2.7.1 cluster-guard escape hatch (CLI ONLY, no UI
-                           path, no env var): proceed with a REAL migration
-                           on a NON-clustered (or undeterminable) instance,
+                           path, no env var): proceed with a REAL migration on
+                           a NON-clustered (or undeterminable) instance,
                            against the guard policy that reserves REAL runs
                            for indexer clusters. Logged loudly on every use.
+      --force              v3.0.3 operator bypass (CLI ONLY, no env var):
+                           proceed with a REAL migration past the cluster
+                           guard for ANY verdict (clustered / standalone /
+                           unknown). Loud WARN audit line + stderr evidence
+                           summary on every use. The queue path carries the
+                           same decision as force=true in the job spec.
                            Dry runs and test mode are unaffected either way.
       --splunk-service UNIT  systemd unit for --as-root (default: Splunk).
       --test-mode          SEED synthetic legacy buckets into an explicitly
@@ -1642,6 +1610,7 @@ parse_args() {
             --hec-spool-dir=*) FLAG_HEC_SPOOL_DIR="${1#*=}"; FLAG_HEC_SPOOL_DIR_GIVEN=1 ;;
             --as-root)         FLAG_AS_ROOT=1 ;;
             --i-know-standalone) FLAG_I_KNOW_STANDALONE=1 ;;
+            --force)           FLAG_FORCE=1 ;;
             --test-mode)      FLAG_TEST_MODE=1 ;;
             --test-buckets)   [[ $# -ge 2 ]] || { echo "ERROR: --test-buckets requires a value" >&2; exit 2; }; FLAG_TEST_BUCKETS="$2"; shift ;;
             --test-buckets=*) FLAG_TEST_BUCKETS="${1#*=}" ;;
@@ -2100,7 +2069,8 @@ main() {
     if [[ ! -d "$SPLUNK_HOME" || ! -d "$SPLUNK_DB" ]]; then
         echo "ERROR: Splunk base dir not found: '$SPLUNK_HOME' (data dir expected: $SPLUNK_DB)" >&2
         echo "Choose the correct Splunk base dir via --splunk-home, BUCKET_ROLLER_SPLUNK_HOME," >&2
-        echo "or splunk_home= in the config file (default: /opt/splunk)." >&2
+        echo "or splunk_home= in the config file. Without one, the shared chain" >&2
+        echo "auto-detects (env > app-relative > running splunkd > common defaults)." >&2
         exit 1
     fi
 
@@ -2205,15 +2175,27 @@ main() {
     # CLUSTER peers a replication target; on a non-clustered (or unknown)
     # instance there is nothing to replicate to, so REAL runs are REFUSED
     # here - before ANY side effect (no rolling, no promotion, no stop).
+    # v3.0.3 (operator decision): --force is the explicit bypass for ANY
+    # verdict (the machine "has to be clustered to run" by default; force is
+    # the human override when detection is wrong, e.g. an auth-walled REST
+    # probe). Loud WARN audit line + stderr warning naming the verdict and
+    # summarising the evidence. --i-know-standalone stays the legacy
+    # standalone hatch (unchanged v2.7.1 semantics).
     # Dry-run previews stay allowed (with a WARN); test mode exited above;
-    # the documented CLI-only escape hatch is --i-know-standalone (logged
-    # loudly). The queue path (bucket-roller-enqueue) refuses REAL jobs with
-    # NO override at all - the UI stays clean.
+    # the queue path carries its own force flag (v3.0.3) - see enqueue.
     local cluster_mode cluster_detail
     cluster_mode="$(br_detect_cluster_mode)"
     cluster_detail="$(br_cluster_detail "$cluster_mode")"
     log INFO cluster_check "cluster membership: ${cluster_mode} - ${cluster_detail}"
-    if [[ "$cluster_mode" != "clustered" ]]; then
+    if [[ $FORCE -eq 1 ]]; then
+        log WARN cluster_force "ESCAPE --force: REAL run proceeding with verdict '${cluster_mode}' against the guard policy - ${cluster_detail}"
+        echo -e "${YELLOW}WARNING: --force - REAL run proceeding past the cluster guard (verdict: ${cluster_mode}).${NC}" >&2
+        echo -e "${YELLOW}Evidence summary (brsetup -action cluster_check for the full chain):${NC}" >&2
+        local e
+        for e in "${BR_EVIDENCE[@]:0:3}"; do
+            echo -e "${YELLOW}  ${e}${NC}" >&2
+        done
+    elif [[ "$cluster_mode" != "clustered" ]]; then
         if [[ $DRY_RUN -eq 1 ]]; then
             log WARN cluster_guard "[dry-run] ${cluster_detail}"
         elif [[ $I_KNOW_STANDALONE -eq 1 ]]; then
