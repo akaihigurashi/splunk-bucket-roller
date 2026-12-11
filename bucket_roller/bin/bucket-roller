@@ -1501,17 +1501,23 @@ resolve_options() {
     # (identity logged at the END of resolve_options - LOG_FILE must be final
     #  first, or the line lands in the default log instead of --log-file)
 
-    # v3.0.4: operator session key (--auth > env). Charset-validated (Splunk
-    # session keys are alphanumerics); the VALUE is never logged, and the
-    # queue path delivers it via env only (never argv past enqueue).
+    # v3.0.4: operator session key (--auth > env). v3.0.6: the VALUE is never
+    # logged, and the queue path delivers it via env only (never argv past
+    # enqueue). Charset: REAL Splunk session keys are NOT strictly alphanumeric
+    # (they can carry ^ * + / = and other base64-ish characters); the old
+    # alphanumeric-only guard REFUSED legitimate operator keys before any work.
+    # Safety comes from the handoff discipline (0600 session-key-file / quoted
+    # env, never argv-interpolated, never shell-eval'd), NOT from the charset:
+    # reject only whitespace / control characters (+ a generous length bound).
     if [[ -n "${FLAG_AUTH:-}" ]]; then SESSION_KEY="$FLAG_AUTH"
     elif [[ -n "${BUCKET_ROLLER_AUTH:-}" ]]; then SESSION_KEY="$BUCKET_ROLLER_AUTH"
     fi
     if [[ -n "$SESSION_KEY" ]]; then
-        [[ "$SESSION_KEY" =~ ^[A-Za-z0-9]{1,200}$ ]] || {
-            echo "ERROR: --auth/BUCKET_ROLLER_AUTH contains unsupported characters (session keys are alphanumeric)" >&2
+        if [[ "$SESSION_KEY" == *[[:space:]]* || "$SESSION_KEY" == *[[:cntrl:]]* ]] \
+           || (( ${#SESSION_KEY} > 1024 )); then
+            echo "ERROR: --auth/BUCKET_ROLLER_AUTH contains unsupported characters (whitespace or control characters; any other printable charset is accepted)" >&2
             exit 2
-        }
+        fi
     fi
 
     if [[ -n "${FLAG_LOG_FILE:-}" ]]; then LOG_FILE="$FLAG_LOG_FILE"

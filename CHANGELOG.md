@@ -44,6 +44,19 @@ must reach an INDEX (replicated; survives bundle pushes + peer rebuilds).
 * Additive run_end tokens only; br_api payload keys UNCHANGED (the UI
   source-of-truth swap to index reads is drop-in on the br_api/webapp side).
 
+* **Session-key charset fix (v3.0.5 regression, operator-reported)**: the
+  alphanumeric-only guard REFUSED legitimate operator keys - real Splunk
+  session keys carry `^ * + / =` and other base64-ish characters - so REAL
+  forced runs died with "unsupported characters" before any work.
+  enqueue/CLI/worker now reject ONLY whitespace / control characters (+ a
+  generous 1024-char bound); safety comes from the handoff discipline (0600
+  session-key-file / quoted env, never argv-interpolated, never shell-eval'd),
+  NOT from the charset. HEC-token / job-id guards unchanged (known formats).
+  Harness: `tests/test-session-key-charset.sh` - realistic key round-trips
+  byte-identical through enqueue -> worker -> CLI env -> keyed roll (HTTP 200
+  against an auth-enforcing stub); `$(...)`/backtick injection payloads are
+  never executed (delivered literally); worker blanking of hand-edited unsafe
+  keys intact.
 ## v3.0.5
 
 **Hygiene/leak fix: purge runtime run/spool artifacts from the repo AND the

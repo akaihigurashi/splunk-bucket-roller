@@ -112,8 +112,11 @@ splunk_home_has_dotdot() {
 # keeps json_escape from ever producing \" inside the token, which makes the
 # worker's pre-filing token blanking (sed) safe.
 HEC_TOKEN_RE='^[A-Za-z0-9_.:\-]+$'
-# v3.0.4: session keys are alphanumerics (matches the CLI's --auth validation)
-SESSION_KEY_RE='^[A-Za-z0-9]{1,200}$'
+# v3.0.6: session-key charset - REAL Splunk session keys are NOT strictly
+# alphanumeric (they can carry ^ * + / = and other base64-ish characters).
+# The guard is validated inline at the --session-key site (whitespace /
+# control chars only); safety comes from the quoted-JSON handoff + env
+# delivery, not from the charset. No SESSION_KEY_RE anymore.
 
 # Robust header extraction: comment/blank lines from line 2 until the FIRST
 # code line (no fragile hard-coded end range).
@@ -298,11 +301,17 @@ main() {
         }
     fi
     if [[ -n "$JOB_SESSION_KEY" ]]; then
-        # Never echo the key itself in the error message.
-        [[ "$JOB_SESSION_KEY" =~ $SESSION_KEY_RE ]] || {
-            echo "ERROR: --session-key contains unsupported characters (session keys are alphanumeric)" >&2
+        # Never echo the key itself in the error message. v3.0.6: real Splunk
+        # session keys are NOT strictly alphanumeric (^ * + / = and other
+        # base64-ish characters are common) - the old alphanumeric-only guard
+        # refused legitimate operator keys. Reject ONLY whitespace / control
+        # characters (+ a generous length bound); safety comes from the
+        # quoted-JSON handoff + env delivery, not from the charset.
+        if [[ "$JOB_SESSION_KEY" == *[[:space:]]* || "$JOB_SESSION_KEY" == *[[:cntrl:]]* ]] \
+           || (( ${#JOB_SESSION_KEY} > 1024 )); then
+            echo "ERROR: --session-key contains unsupported characters (whitespace or control characters; any other printable charset is accepted)" >&2
             exit 2
-        }
+        fi
     fi
     if [[ ${#JOB_INDEXES[@]} -eq 0 ]]; then
         echo "ERROR: at least one --index NAME is required" >&2

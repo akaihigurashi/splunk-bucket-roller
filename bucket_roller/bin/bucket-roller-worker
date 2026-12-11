@@ -469,8 +469,16 @@ process_job() {
     # v3.0.4: operator session key (enterprise auth-wall fix). Charset-checked
     # here even though enqueue validated it (job files can be hand-edited);
     # rides to the CLI via ENV only, never argv; blanked before terminal moves.
+    # v3.0.6: real Splunk session keys are NOT strictly alphanumeric (^ * + / =
+    # and other base64-ish characters are common) - the old alphanumeric-only
+    # check silently blanked legitimate keys. Reject only whitespace / control
+    # characters; an invalid key blanks (the run degrades to oneshot delivery,
+    # never aborts over a charset).
     session_key="$(json_field "$job_file" session_key)"
-    [[ "$session_key" =~ ^[A-Za-z0-9]{1,200}$ ]] || session_key=""
+    if [[ "$session_key" == *[[:space:]]* || "$session_key" == *[[:cntrl:]]* ]] \
+       || (( ${#session_key} > 1024 )); then
+        session_key=""
+    fi
 
     # Job-level HEC options win over worker-side defaults for job events.
     local saved_url="$HEC_URL" saved_token="$HEC_TOKEN" saved_index="$HEC_INDEX"
