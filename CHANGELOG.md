@@ -54,8 +54,14 @@ Management Record per run, and restart-lifecycle visibility.
   loading / stanza G-scope + explicit-_time gates), delivery sub-suite;
   version lockstep extended for the v3.1.0 surfaces (eight screens,
   single-valued ?v= asset refs).
-* **Deferred (§6.3)**: Overview redesign deferred pending D5 - Overview ships
-  with the v3.0.9 layout + the v3.1.0 data plumbing.
+* **Overview redesign (§6.3, ships per the approved mockups)**: the void-art
+  overview is replaced by the boxed state surface of
+  overview-v310-{cluster,standalone}.html - KPI row, per-index table, last
+  runs + recent events, standalone guard strip; no primary CTA (§6.6),
+  restart catch-up card on top (§6A.6), 10 s poll + live stamp (§6.9). Every
+  figure is filesystem-scan- or index-derived and source-labeled (INDEX vs
+  LOCAL CACHE, unavailable != 0); the v3.0.9 contradictory-stats family
+  (extrapolated "est. remaining" + volume-% over 0/0) does not ship.
 
 ## v3.0.9
 

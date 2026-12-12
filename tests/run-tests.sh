@@ -5204,6 +5204,180 @@ test_delivery_v310() {
 
 run_test "75. v3.1.0 §7.1/§7.2 delivery: warm-up-window rc=0-but-unread SURVIVES spool (fails on v3.0.9 by design) + per-record granularity (N records -> N single-line deliveries, confirmed-before-truncate)" test_delivery_v310
 
+# ----------------------------------------------------------------------------
+# Test 76: v3.1.0 §6.3 Overview redesign (approved mockups
+# overview-v310-{cluster,standalone}.html) under the node-vm screen pattern
+# (test 73 D-leg): NO primary CTA (§6.6), platform adaptation from guard.mode,
+# KPI/table internal consistency (the v3.0.9 contradictory-stats family is
+# gone), honest fallbacks (INDEX UNREACHABLE / LOCAL CACHE / unavailable!=0),
+# 10 s poll wiring (§6.9) and the MOCKUP tag never shipping (§6.4).
+# ----------------------------------------------------------------------------
+test_v310_overview_redesign() {
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary for UI fixtures\n' >&2; return 1; }
+
+    "$node_bin" - "$REPO_ROOT/webapp/js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const jsDir = process.argv[2];
+function fail(m) { console.error("  " + m); process.exit(1); }
+function count(h, sub) { let n = 0, i = 0; while ((i = h.indexOf(sub, i)) >= 0) { n++; i += sub.length; } return n; }
+
+// synchronous thenable (test-73 pattern): screen .load() resolves inline
+function syn(res) {
+  const p = { v: undefined, then(f) { p.v = f(res); return p; }, catch() { return p; } };
+  return p;
+}
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// fixtures: cluster (verification records present) + standalone (guard)
+const G = "A1B2C3D4-E5F6-7A8B-9C0D-EF1234567890";
+function basePayload(guardMode, extra) {
+  return Object.assign({
+    buckets: [
+      { index: "os", legacy_db: 53, legacy_colddb: 0, migrated: 0, pending_bytes: 10900000000, migrated_bytes: 0 },
+      { index: "bucket_roller", legacy_db: 17, legacy_colddb: 0, migrated: 8, pending_bytes: 30000000, migrated_bytes: 370000000 },
+      { index: "t_ocp_bl", legacy_db: 6, legacy_colddb: 0, migrated: 2, pending_bytes: 900000000, migrated_bytes: 300000000 },
+      { index: "clean_a", legacy_db: 0, legacy_colddb: 0, migrated: 0, pending_bytes: 0, migrated_bytes: 0 }
+    ],
+    indexes: [
+      { index: "os", legacy_db: 53, legacy_colddb: 0, migrated: 0, pending_bytes: 10900000000, migrated_bytes: 0 },
+      { index: "bucket_roller", legacy_db: 17, legacy_colddb: 0, migrated: 8, pending_bytes: 30000000, migrated_bytes: 370000000 },
+      { index: "t_ocp_bl", legacy_db: 6, legacy_colddb: 0, migrated: 2, pending_bytes: 900000000, migrated_bytes: 300000000 }
+    ],
+    runs: [
+      { run_id: "r76a", time: "17:36", date: "2026-12-12", duration_s: 132, duration_str: "2 m 12 s",
+        indexes: ["bucket_roller"], buckets: 2, skipped: "none", status: "warn", event_verdict: null,
+        mode: "real", renamed: 2, start_ts: Math.floor(Date.now() / 1000) - 7200 },
+      { run_id: "r76b", time: "16:11", date: "2026-12-12", duration_s: 12, duration_str: "0 m 12 s",
+        indexes: ["os"], buckets: 0, skipped: "none", status: "ok", event_verdict: null,
+        mode: "dry", renamed: null, start_ts: Math.floor(Date.now() / 1000) - 9000 }
+    ],
+    audit: [
+      { t: "17:38:45", level: "warn", runid: "r76a", msg: "oneshot delivery refused - spooled, will drain" },
+      { t: "17:36:52", level: "ok", runid: "r76a", msg: "migration complete; renamed=2" }
+    ],
+    event_audit: [
+      { index: "bucket_roller", events_before: 120, events_after: 120, delta: 0, verdict: "pass", run_id: "r76a" },
+      { index: "t_ocp_bl", events_before: 88, events_after: 86, delta: -2, verdict: "mismatch", run_id: "r76a" },
+      { index: "os", events_before: 10, events_after: 10, delta: 0, verdict: "pass", run_id: "r76b" }
+    ],
+    guard: { mode: guardMode, detail: "fixture" },
+    host: { splunk_home: "/opt/splunk" },
+    read_source: "index",
+    sources: { audit_stream: "index", runs: "index", event_audit: "index", bucket_state: "local-cache" },
+    lifecycle: { source: "none", transitions: [], current: null, in_flight: false, downtime: null }
+  }, extra || {});
+}
+const clusterVerify = { source: "index", error: null, records: [
+  { bucket_old: "db_1", bucket_new: "db_1_" + G, index: "bucket_roller", run_id: "r76a", pre: 40, post: 40,
+    delta: 0, verdict: "match", indexers_count: 2, threshold: 2, ok: true, peers_found: ["p1", "p2"],
+    verified_at: 1797001000, via: "scheduled", note: null },
+  { bucket_old: "db_2", bucket_new: "db_2_" + G, index: "bucket_roller", run_id: "r76a", pre: 33, post: 33,
+    delta: 0, verdict: "match", indexers_count: 2, threshold: 2, ok: true, peers_found: ["p1", "p2"],
+    verified_at: 1797001000, via: "scheduled", note: null },
+  { bucket_old: "db_3", bucket_new: "db_3_" + G, index: "t_ocp_bl", run_id: "r76a", pre: 88, post: null,
+    delta: null, verdict: "pending", indexers_count: null, threshold: null, ok: null, peers_found: null,
+    verified_at: null, via: null, note: null }
+] };
+
+function overviewSandbox(payload) {
+  const sb = { console, location: { hash: "#/overview", href: "http://x/#/overview" },
+               document: { cookie: "", addEventListener() {}, removeEventListener() {} } };
+  sb.window = sb;
+  sb.BR = { esc };
+  const pollCalls = [];
+  sb.BRShell = { poll(ms, fn) { pollCalls.push({ ms, fn }); }, stopPoll() { pollCalls.push({ stop: true }); } };
+  vm.runInNewContext(fs.readFileSync(jsDir + "/data.js", "utf8"), sb);   // real gb/sums
+  sb.BRData.api = () => syn(payload);
+  vm.runInNewContext(fs.readFileSync(jsDir + "/screens/overview.js", "utf8"), sb);
+  sb.__poll = pollCalls;
+  return sb;
+}
+const fakeRoot = { querySelector: () => null, insertAdjacentHTML() {} };
+
+// ---- A: cluster variant --------------------------------------------------
+let sb = overviewSandbox(basePayload("clustered", { verify: clusterVerify }));
+let st = sb.BRScreens.overview.load().v;
+let html = sb.BRScreens.overview.render(st);
+if (count(html, "btn ember") !== 0) fail("overview cluster: primary CTA shipped (§6.6)");
+if (count(html, "<button") !== 0) fail("overview cluster: any button shipped (§6.6 state surface)");
+if (html.indexOf("MOCKUP") >= 0) fail("MOCKUP tag shipped (§6.4)");
+if (html.indexOf("est. remaining") >= 0) fail("contradiction-family KPI (est. remaining) shipped");
+// KPI1 = FS truth: 53+17+6 legacy dirs on this node
+if (html.indexOf('id="k1n">76<') < 0) fail("overview cluster: KPI1 legacy total wrong");
+// KPI3 = verification truth: 2 records on >=2 indexers, 1 pending/unverified
+if (html.indexOf('id="k3n">2<') < 0) fail("overview cluster: KPI3 verified count wrong");
+if (html.indexOf("verified on ≥2 indexers") < 0) fail("overview cluster: KPI3 label wrong");
+if (html.indexOf("unverified: ") < 0 || html.indexOf("unverified: <span class=\"warnv\">1</span>") < 0)
+  fail("overview cluster: KPI3 unverified sub wrong");
+// KPI4 = event-audit truth: 3 records, 2 pass + 1 mismatch
+if (html.indexOf('id="k4n">3<') < 0) fail("overview cluster: KPI4 count wrong");
+if (html.indexOf('<span class="okv">2</span> pass') < 0 || html.indexOf('<span class="badv">1</span> mismatch') < 0)
+  fail("overview cluster: KPI4 sub wrong");
+// per-index table: clustered columns + honest verdicts + source footnote
+if (html.indexOf("<th>verified ≥2</th>") < 0) fail("overview cluster: verified column missing");
+if (html.indexOf('<span class="chip warn">pending</span>') < 0) fail("overview cluster: pending verdict pill missing");
+// the event-audit mismatch surfaces in the last-runs Events cell (upper chip)
+if (html.indexOf('<span class="chip err">MISMATCH</span>') < 0) fail("overview cluster: mismatch events cell missing");
+if (html.indexOf("live filesystem scan") < 0) fail("overview cluster: source line missing");
+// internal consistency: table legacy-left cells must sum to KPI1 (76)
+let sum = 0, re = /<tr><td class="mono">([a-z_]+)<\/td><td>(\d+)<\/td>/gi, m;
+while ((m = re.exec(html))) sum += Number(m[2]);
+if (sum !== 76) fail("overview cluster: table legacy cells sum " + sum + " != KPI1 76");
+// last-runs rows link to the management record; dry row shows honest "—"
+if (html.indexOf('href="#/record/r76a"') < 0) fail("overview cluster: record link missing");
+if (html.indexOf('<span class="dim" title=') < 0) fail("overview cluster: dry renamed honest dash missing");
+
+// ---- B: standalone variant ------------------------------------------------
+sb = overviewSandbox(basePayload("standalone", { verify: { source: "index", error: null, records: [] } }));
+st = sb.BRScreens.overview.load().v;
+html = sb.BRScreens.overview.render(st);
+if (count(html, "btn ember") !== 0) fail("overview standalone: primary CTA shipped");
+if (html.indexOf("Guard: STANDALONE") < 0) fail("overview standalone: guard strip missing");
+if (html.indexOf("REAL migrations refused") < 0) fail("overview standalone: guard wording missing");
+if (html.indexOf("<th>verified ≥2</th>") >= 0) fail("overview standalone: replication column must not ship");
+if (html.indexOf('id="k3n">10<') < 0) fail("overview standalone: KPI3 migrated count wrong (8+2)");
+if (html.indexOf("n/a — standalone") < 0) fail("overview standalone: replication n/a line missing");
+// no verification records on standalone -> verdicts fall back to the event audit
+if (html.indexOf('<span class="chip warn">pending</span>') >= 0) fail("overview standalone: phantom pending verdict");
+if (html.indexOf('<span class="chip ok">pass</span>') < 0) fail("overview standalone: event-audit verdict fallback missing");
+
+// ---- C: honest fallbacks (index unreachable / local cache) ----------------
+sb = overviewSandbox(basePayload("clustered", {
+  verify: { source: "unavailable", error: "indexes down", records: [] }, read_source: "local-cache" }));
+st = sb.BRScreens.overview.load().v;
+html = sb.BRScreens.overview.render(st);
+if (html.indexOf('id="k3n">0<') < 0) fail("overview unreachable: KPI3 must be 0, never fabricated");
+if (html.indexOf("INDEX UNREACHABLE") < 0) fail("overview unreachable: badge missing");
+if (html.indexOf("LOCAL CACHE") < 0) fail("overview local-cache: badge missing");
+
+// ---- D: §6.9 poll wiring + §6A.6 catch-up card on top ---------------------
+sb = overviewSandbox(basePayload("clustered", { verify: clusterVerify }));
+st = sb.BRScreens.overview.load().v;
+sb.BRScreens.overview.init(fakeRoot, st);
+if (sb.__poll.length !== 1 || sb.__poll[0].ms !== 10000) fail("overview: poll must be registered at 10 s (§6.9)");
+sb.BRScreens.overview.teardown();
+if (!sb.__poll.some((p) => p.stop)) fail("overview: teardown must stop the poll");
+const lc = { source: "state-file", transitions: [], current: { run_id: "r76a", state: "recovering" },
+             in_flight: false, downtime: { begin_ts: Math.floor(Date.now() / 1000) - 300,
+             end_ts: Math.floor(Date.now() / 1000) - 240, seconds: 60 } };
+sb = overviewSandbox(basePayload("clustered", { verify: clusterVerify, lifecycle: lc }));
+st = sb.BRScreens.overview.load().v;
+html = sb.BRScreens.overview.render(st);
+if (html.indexOf('id="catchup"') < 0) fail("overview: catch-up card missing after a fresh restart window (§6A.6)");
+if (count(html, "btn ember") !== 0) fail("overview: catch-up must stay ghost-actions-only (§6.6)");
+if (html.indexOf('id="catchup"') > html.indexOf('class="kpis"')) fail("overview: catch-up must sit at the TOP of the screen");
+JSEOF
+
+    return 0
+}
+
+run_test "76. v3.1.0 §6.3 overview redesign (approved mockups): no CTA (§6.6) + platform adaptation + KPI/table consistency + honest fallbacks + 10 s poll (§6.9) + catch-up on top (§6A.6) + no MOCKUP tag" test_v310_overview_redesign
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

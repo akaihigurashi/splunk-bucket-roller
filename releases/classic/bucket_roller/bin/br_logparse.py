@@ -232,6 +232,12 @@ def _close(r, unfinished=False):
         t, d = "--:--", ""
     return {
         "run_id": r["run_id"], "start": r["start"], "time": t, "date": d,
+        # v3.1.0 §6.3 additive: epoch of the run start (server-local naive ->
+        # .timestamp() resolves it on THIS host). The SPA overview's "last REAL
+        # N h ago" stamp needs an absolute instant; date+time strings alone
+        # would be re-read in the BROWSER's timezone (a fabrication across
+        # zones). "start" itself stays popped by the sort key (test 51/71).
+        "start_ts": int(r["start"].timestamp()) if r["start"] else None,
         "duration_s": dur,
         "duration_str": _hms(dur), "indexes": r["indexes"], "buckets": r["buckets"],
         "skipped": r["skipped"], "status": status,
