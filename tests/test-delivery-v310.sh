@@ -87,7 +87,10 @@ scenario_warmup() {
             "warm-up scenario record (delivered rc=0, never read back)"
         unconf=""
         if type -t confirm_window_end >/dev/null 2>&1; then
-            unconf="$(confirm_window_end)"
+            # log() echoes to stdout as well - take the verdict from the
+            # variable confirm_window_end sets, not from its captured stdout.
+            confirm_window_end >/dev/null
+            unconf="${REC_UNCONFIRMED:-}"
         fi
         # --- §7.1 assertions: the record SURVIVES, honestly unconfirmed ---
         key="warmup-run:1:guid_append"
@@ -126,14 +129,39 @@ scenario_perrecord() {
     (
         # shellcheck source=/dev/null
         source "$CLI"; trap - ERR EXIT; set +e
+        # these vars are consumed by the SOURCED CLI (delivery/drain paths);
+        # static analysis cannot see the consumer.
+        # shellcheck disable=SC2034
         SPLUNK_USER="$(id -un)"
+        # shellcheck disable=SC2034
         SPLUNK_BIN="$T/splunk-stub"
+        # shellcheck disable=SC2034
         ONESHOT_SPOOL_DIR="$sp"
-        HEC_INDEX="bucket_roller"; SNAPSHOT_INDEX="bucket_roller_snapshot"
+        # shellcheck disable=SC2034
+        HEC_INDEX="bucket_roller"
+        # shellcheck disable=SC2034
+        SNAPSHOT_INDEX="bucket_roller_snapshot"
+        # shellcheck disable=SC2034
         LOG_FILE="$T/perrecord-run.log"
-        RUN_ID="perrecord-run"; REC_SEQ=0; DELIVERED_COUNT=0; SPOOLED_COUNT=0; DRAINED_COUNT=0
-        PENDING_KEYS=(); PENDING_GROUPS=()
-        SESSION_KEY=""; HEC_URL=""; HEC_TOKEN=""
+        # shellcheck disable=SC2034
+        RUN_ID="perrecord-run"
+        # shellcheck disable=SC2034
+        REC_SEQ=0
+        # shellcheck disable=SC2034
+        DELIVERED_COUNT=0
+        # shellcheck disable=SC2034
+        SPOOLED_COUNT=0
+        DRAINED_COUNT=0
+        # shellcheck disable=SC2034
+        PENDING_KEYS=()
+        # shellcheck disable=SC2034
+        PENDING_GROUPS=()
+        # shellcheck disable=SC2034
+        SESSION_KEY=""
+        # shellcheck disable=SC2034
+        HEC_URL=""
+        # shellcheck disable=SC2034
+        HEC_TOKEN=""
         export BUCKET_ROLLER_CONFIRM_RETRIES=1
         export BUCKET_ROLLER_CONFIRM_SEARCH_CMD="$T/confirm-all"   # read-back: all 3 landed
         export BR_TRANSPORT_LOG="$tlog"
