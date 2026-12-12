@@ -62,6 +62,22 @@ Management Record per run, and restart-lifecycle visibility.
   figure is filesystem-scan- or index-derived and source-labeled (INDEX vs
   LOCAL CACHE, unavailable != 0); the v3.0.9 contradictory-stats family
   (extrapolated "est. remaining" + volume-% over 0/0) does not ship.
+* **Perf (SPA GET path, lab-measured)**: the endpoint cost a constant
+  1.0-1.8 s per call on a cluster peer with ZERO benefit between
+  back-to-back calls - the module-level 30 s memos die with the handler
+  worker - while baseline splunkd REST (server/info) is 0.011 s. Every
+  expensive GET stage (guard subprocess, var/lib scan, fs bucket-detail
+  fallback, log parse, the five index searches) now persists its SAME 30 s
+  memo in a file-backed tier under <app>/state/rest-cache/ (atomic replace;
+  schema- + input-identity-checked; corrupt/foreign/stale entries are honest
+  misses that fall through to the live path; write-action invalidation drops
+  the tier with the existing in-memory split). The fs bucket-detail fallback -
+  previously re-walked on EVERY request while the snapshot index was down -
+  gains the same memo (publish_snapshot keeps the raw walk: a delivery sees
+  the tree as it is NOW). Harness bench, fresh process per request (= worker
+  churn): median 0.264 s -> 0.024 s; unreachable-index path 8.3 s -> 0.07 s;
+  semantics unchanged (read_source/sources honesty, guard verdicts, no mock
+  data). Tests 77/78.
 
 ## v3.0.9
 

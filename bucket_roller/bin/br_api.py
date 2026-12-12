@@ -20,6 +20,21 @@ Guard verdict is read from the shared cluster-guard lib via a short-lived
 subprocess with a 30 s cache; ANY failure degrades to "unknown" (the SPA shows
 it honestly - there is NO mock-data fallback anywhere in shipped code).
 
+v3.1.0 PERF FIX: every expensive GET stage (guard subprocess, var/lib scan,
+the fs bucket-detail fallback, the log parse, the five index reads) keeps its
+30 s memo in a FILE-BACKED tier under <app>/state/rest-cache/ in addition to
+the module-level memo. Lab evidence 2026-12-12: back-to-back requests on a
+cluster peer share NO module state (constant 1.0-1.8 s per call, zero cache
+benefit while baseline splunkd REST is 0.011 s), so a TTL that dies with the
+worker is no TTL at all. The file tier changes nothing semantically: same
+30 s cadence, values are exactly what the live path computed (successes AND
+honest errors), every entry is identity-checked against its inputs (home, mgmt
+endpoint, probe hook, log path+key), and ANY miss/corruption falls through to
+the live path - which stays the only source of truth. state/ is runtime
+state (git-ignored, packager-stripped, bundle-overwrite-wiped: harmless for a
+cache - it rebuilds cold). Harness tests 77/78 prove the sharing + honesty
+legs.
+
 POST (v3.0.0): action endpoints that EXECUTE server-side, running the SAME
 code paths as the CLI (bin/bucket_roller_setup -action ..., bin/
 bucket-roller-enqueue). AUTH CHOICE (documented): requireAuthentication=true
@@ -45,6 +60,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 
@@ -79,6 +95,98 @@ _SCAN_CACHE = [0.0, None]  # m4 (v2.9.4): the SPA polls every 3 s; a full
                            # 30 s TTL as the guard verdict.
 # perf pass v3.0.0: parsed log memo, keyed on (size, mtime_ns) of the log file
 _LOG_CACHE = [None, None]
+# v3.1.0 PERF FIX: the fs bucket-detail fallback memo (see
+# _fs_bucket_detail_cached): [ts, records] + the home it was walked for.
+_FS_DETAIL_CACHE = [0.0, None]
+_FS_DETAIL_CACHE_ID = [None]
+
+# ---- v3.1.0 PERF FIX: file-backed TTL cache tier (survives handler-worker churn)
+# Lab evidence 2026-12-12 (orchestrator probe, v3.1.0 on a cluster peer): the
+# SPA endpoint costs 1.0-1.8 s per call and BACK-TO-BACK calls show NO cache
+# benefit (cold 1.42 s, immediately-warm 1.19 s, +35 s-cold 1.14 s) while
+# baseline splunkd REST (server/info) is 0.011 s -> a CONSTANT per-request cost
+# inside the handler path. Every memo above is MODULE-level: it dies with
+# whatever worker/context served the previous request, so on the lab node each
+# request re-pays the guard subprocess + var/lib walk + index searches + log
+# parse. This tier persists the SAME 30 s TTL semantics as JSON files under
+# <app>/state/rest-cache/ (atomic replace, input-identity checked): whichever
+# worker serves the next request can reuse it. HONESTY (semantics unchanged):
+# the cache stores exactly what the live path computed - rows, verdicts and
+# errors included, NEVER mock data; a miss / corrupt / foreign / stale entry
+# falls through to the live path, which remains the only source of truth.
+# state/ is runtime state: git-ignored, packager-stripped, and wiped by a
+# cluster bundle overwrite - all harmless for a cache (it rebuilds cold).
+CACHE_DIR = os.environ.get("BUCKET_ROLLER_CACHE_DIR") or \
+    os.path.join(APP_ROOT, "state", "rest-cache")
+CACHE_TTL = 30                      # same cadence as every in-memory memo above
+CACHE_MAX_BYTES = 8 * 1024 * 1024   # never churn multi-MB files; the in-memory
+                                    # tier keeps serving those within a worker
+_CACHE_SCHEMA = 1
+
+
+def _cache_file(name):
+    return os.path.join(CACHE_DIR, name + ".json")
+
+
+def _cache_read(name):
+    """Stored value | None. ANY problem (missing / corrupt / stale / foreign
+    schema) is a MISS - the caller falls through to the live path. Never
+    raises, never serves data it cannot validate."""
+    try:
+        with open(_cache_file(name)) as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("schema") != _CACHE_SCHEMA:
+        return None
+    try:
+        age = time.time() - float(doc.get("ts"))
+    except (TypeError, ValueError):
+        return None
+    if age < 0 or age >= CACHE_TTL:
+        return None
+    return doc.get("value")
+
+
+def _cache_write(name, value):
+    """Best-effort atomic persist (never raises). Oversized payloads are
+    skipped - the in-memory tier still serves them within one worker."""
+    tmp = None
+    try:
+        blob = json.dumps({"schema": _CACHE_SCHEMA, "ts": time.time(),
+                           "value": value})
+        if len(blob) > CACHE_MAX_BYTES:
+            return
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(_cache_file(name)) + ".",
+                                   dir=CACHE_DIR)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(blob)
+        os.replace(tmp, _cache_file(name))
+    except (OSError, ValueError, TypeError):
+        pass
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)          # no-op once the replace succeeded
+            except OSError:
+                pass
+
+
+def _cache_drop(names):
+    """Drop cache files by stage name (best-effort; used by the write-action
+    invalidation so a stale memo cannot outlive the action that changed truth)."""
+    for name in names:
+        try:
+            os.remove(_cache_file(name))
+        except OSError:
+            pass
+
+
+def _idx_identity():
+    """What an index read depends on: the mgmt endpoint override (test seam) +
+    the resolved splunk home. A mismatch is a MISS, never cross-box data."""
+    return [INDEX_MGMT_URI or "", _splunk_home()]
 
 # m4 (v2.9.4): tail-bounded log read. The console polls every 3 s and only
 # ever shows the newest 40 lines + 7-day stats; reading a multi-MB log whole
@@ -237,14 +345,44 @@ def _splunk_home():
     return ""
 
 
+def _guard_identity():
+    """What the verdict depends on: the resolved home (passed to the guard
+    subprocess) + the probe hooks the shared lib reads from the environment
+    (probe file path AND its stat - a rewritten stub is a different input;
+    REST base). Any change is a cache MISS, never a stale verdict."""
+    ident = {"home": _splunk_home(),
+             "rest_base": os.environ.get("BUCKET_ROLLER_CLUSTER_REST_BASE", "")}
+    probe = os.environ.get("BUCKET_ROLLER_CLUSTER_PROBE_FILE", "")
+    ident["probe"] = probe
+    ident["probe_stat"] = None
+    if probe:
+        try:
+            st = os.stat(probe)
+            ident["probe_stat"] = [st.st_size, st.st_mtime_ns]
+        except OSError:
+            pass
+    return ident
+
+
 def _guard():
     """Cluster verdict via the shared lib; fail-safe unknown (never a guess).
 
     v3.0.3: ONE subprocess call (br_cluster_report) returns the mode line plus
     CSV-safe evidence lines; the evidence is appended to the detail so the
     browser guard panel explains WHY the box landed on its verdict (user
-    report 9.4.16: probe + server.conf "inconclusive" with zero diagnosis)."""
+    report 9.4.16: probe + server.conf "inconclusive" with zero diagnosis).
+    v3.1.0 PERF FIX: the 30 s verdict memo gained a file-backed tier (same
+    TTL, identity-checked) so a fresh handler worker reuses the verdict
+    instead of re-spawning the guard subprocess per request."""
     if _GUARD_CACHE[1] and time.time() - _GUARD_CACHE[0] < 30:
+        return _GUARD_CACHE[1]
+    ident = _guard_identity()
+    fc = _cache_read("guard")
+    if isinstance(fc, dict) and fc.get("identity") == ident and \
+            isinstance(fc.get("verdict"), dict) and \
+            fc["verdict"].get("mode") in ("standalone", "clustered", "unknown"):
+        _GUARD_CACHE[0] = time.time()
+        _GUARD_CACHE[1] = fc["verdict"]
         return _GUARD_CACHE[1]
     out = {"mode": "unknown", "detail": "guard probe unavailable from the web UI"}
     try:
@@ -279,6 +417,7 @@ def _guard():
         pass
     _GUARD_CACHE[0] = time.time()
     _GUARD_CACHE[1] = out
+    _cache_write("guard", {"identity": ident, "verdict": out})
     return out
 
 
@@ -293,6 +432,10 @@ def _read_log():
     perf pass v3.0.0: parsed lines are memoized on (size, mtime_ns) - the 3 s
     audit polling re-reads the log only when it actually changed; between
     changes the tail read is one dict hit, not a 4 MiB parse.
+    v3.1.0 PERF FIX: the memo gained a file-backed tier (same (size, mtime_ns)
+    key + log path identity): a fresh handler worker reuses the previous parse
+    instead of re-parsing up to 20k lines per request (bench: the parse alone
+    was 0.16 s of the 0.26 s cold-process request).
     """
     try:
         st = os.stat(LOG_FILE)
@@ -305,6 +448,20 @@ def _read_log():
     key = (st.st_size, st.st_mtime_ns)
     if _LOG_CACHE[0] == key and _LOG_CACHE[1] is not None:
         return _LOG_CACHE[1]
+    ident = [LOG_FILE, st.st_size, st.st_mtime_ns]
+    fc = _cache_read("log")
+    if isinstance(fc, dict) and fc.get("identity") == ident and \
+            fc.get("state") == "ok" and isinstance(fc.get("lines"), list):
+        try:
+            lines = [{"ts": datetime.fromisoformat(t) if t else None,
+                      "level": lv, "msg": msg} for t, lv, msg in fc["lines"]]
+        except (TypeError, ValueError):
+            lines = None
+        if lines is not None:
+            out = ("ok", lines)
+            _LOG_CACHE[0] = key
+            _LOG_CACHE[1] = out
+            return out
     try:
         with open(LOG_FILE, errors="replace") as fh:
             if st.st_size > LOG_TAIL_BYTES:
@@ -320,16 +477,51 @@ def _read_log():
     out = ("ok", lines)
     _LOG_CACHE[0] = key
     _LOG_CACHE[1] = out
+    _cache_write("log", {"identity": ident, "state": "ok",
+                         "lines": [[ev["ts"].isoformat() if ev["ts"] else None,
+                                    ev["level"], ev["msg"]] for ev in lines]})
     return out
 
 
 def _scan(home):
-    """Candidate scan with a 30 s TTL (m4, v2.9.4)."""
+    """Candidate scan with a 30 s TTL (m4, v2.9.4). v3.1.0 PERF FIX: the memo
+    gained a file-backed tier (identity = home) so worker churn cannot re-walk
+    var/lib/splunk per request."""
     if _SCAN_CACHE[1] and time.time() - _SCAN_CACHE[0] < 30:
         return _SCAN_CACHE[1]
-    out = lp.scan_indexes(os.path.join(home, "var", "lib", "splunk"))
+    fc = _cache_read("scan")
+    if isinstance(fc, dict) and fc.get("identity") == home and \
+            isinstance(fc.get("records"), list):
+        out = fc["records"]
+    else:
+        out = lp.scan_indexes(os.path.join(home, "var", "lib", "splunk"))
+        _cache_write("scan", {"identity": home, "records": out})
     _SCAN_CACHE[0] = time.time()
     _SCAN_CACHE[1] = out
+    return out
+
+
+def _fs_bucket_detail_cached(home):
+    """v3.1.0 PERF FIX: the per-bucket filesystem fallback inventory had NO
+    cache of any kind - with the snapshot index unreachable it re-walked every
+    candidate index's db/ + colddb/ (and _dir_bytes over every bucket dir) on
+    EVERY request (bench: the walk dominated the unreachable-index path).
+    Same 30 s TTL as the scan/guard memos, file-backed tier included (identity
+    = home). publish_snapshot keeps calling the RAW _fs_bucket_detail: a
+    delivery must see the tree as it is NOW, never a 30 s-old memo."""
+    if _FS_DETAIL_CACHE[1] and time.time() - _FS_DETAIL_CACHE[0] < 30 \
+            and _FS_DETAIL_CACHE_ID[0] == home:
+        return _FS_DETAIL_CACHE[1]
+    fc = _cache_read("fsdetail")
+    if isinstance(fc, dict) and fc.get("identity") == home and \
+            isinstance(fc.get("records"), list):
+        out = fc["records"]
+    else:
+        out = _fs_bucket_detail(home)
+        _cache_write("fsdetail", {"identity": home, "records": out})
+    _FS_DETAIL_CACHE[0] = time.time()
+    _FS_DETAIL_CACHE[1] = out
+    _FS_DETAIL_CACHE_ID[0] = home
     return out
 
 
@@ -342,13 +534,21 @@ def invalidate_scan_cache():
     actions never do (they change nothing). v3.1.0: the verification/lifecycle
     index caches join the reset - a verify_now dispatch or a queued run moves
     what the Proofs screen / lifecycle stepper must show (§6.9 immediate
-    re-poll reads FRESH index truth, not a 30 s-old memo)."""
+    re-poll reads FRESH index truth, not a 30 s-old memo). v3.1.0 PERF FIX:
+    the file-backed tier joins the reset with the SAME split as the in-memory
+    memos (scan + fs-detail + verify + lifecycle; the audit/snapshot/guard/log
+    memos keep their 30 s TTL exactly as before) - a write action must not
+    leave a stale file for the next worker to serve."""
     _SCAN_CACHE[0] = 0.0
     _SCAN_CACHE[1] = None
     _VERIFY_IDX_CACHE[0] = 0.0
     _VERIFY_IDX_CACHE[1] = None
     _LIFECYCLE_IDX_CACHE[0] = 0.0
     _LIFECYCLE_IDX_CACHE[1] = None
+    _FS_DETAIL_CACHE[0] = 0.0
+    _FS_DETAIL_CACHE[1] = None
+    _FS_DETAIL_CACHE_ID[0] = None
+    _cache_drop(("scan", "fsdetail", "verify", "lifecycle"))
 
 
 # ---- v3.0.0 action helpers (pure where possible; harness test 55) --------
@@ -573,14 +773,23 @@ def _rows_to_lines(rows):
 
 def _audit_lines_with_source(session_key, local_state, local_lines):
     """(lines, source, log_state). Index primary; local log = labeled fallback
-    cache when the index is unreachable. source in {index, local-cache}."""
+    cache when the index is unreachable. source in {index, local-cache}.
+    v3.1.0 PERF FIX: the 30 s read memo gained a file-backed tier (identity =
+    mgmt endpoint + home; successes AND honest errors cached) so worker churn
+    cannot re-run the export search per request."""
     if INDEX_READ_ENABLED and (session_key or INDEX_MGMT_URI):
         if _AUDIT_IDX_CACHE[1] is None or time.time() - _AUDIT_IDX_CACHE[0] >= INDEX_READ_TTL:
-            try:
-                rows = _idx_transport(session_key).search(AUDIT_SPL)
-                err = None
-            except Exception as e:  # CountError / ImportError / transport - honest fallback
-                rows, err = None, str(e)
+            ident = _idx_identity()
+            fc = _cache_read("audit")
+            if isinstance(fc, dict) and fc.get("identity") == ident:
+                rows, err = fc.get("rows"), fc.get("error")
+            else:
+                try:
+                    rows = _idx_transport(session_key).search(AUDIT_SPL)
+                    err = None
+                except Exception as e:  # CountError / ImportError / transport - honest fallback
+                    rows, err = None, str(e)
+                _cache_write("audit", {"identity": ident, "rows": rows, "error": err})
             _AUDIT_IDX_CACHE[0] = time.time()
             _AUDIT_IDX_CACHE[1] = (rows, err)
         rows, _err = _AUDIT_IDX_CACHE[1]
@@ -702,20 +911,29 @@ def _dedup_snapshot(rows):
 
 def _bucket_state_with_source(session_key, home):
     """(bucket_state_records, source). Snapshot INDEX primary; filesystem
-    detail = labeled fallback when the index is unreachable."""
+    detail = labeled fallback when the index is unreachable. v3.1.0 PERF FIX:
+    file-backed read memo (identity = mgmt endpoint + home) + the fallback's
+    new 30 s memo (_fs_bucket_detail_cached) - the fallback walk used to run
+    on EVERY request while the index was down."""
     if INDEX_READ_ENABLED and (session_key or INDEX_MGMT_URI):
         if _SNAP_IDX_CACHE[1] is None or time.time() - _SNAP_IDX_CACHE[0] >= INDEX_READ_TTL:
-            try:
-                rows = _idx_transport(session_key).search(SNAPSHOT_SPL)
-                recs, err = _dedup_snapshot(rows), None
-            except Exception as e:
-                recs, err = None, str(e)
+            ident = _idx_identity()
+            fc = _cache_read("snapshot")
+            if isinstance(fc, dict) and fc.get("identity") == ident:
+                recs, err = fc.get("records"), fc.get("error")
+            else:
+                try:
+                    rows = _idx_transport(session_key).search(SNAPSHOT_SPL)
+                    recs, err = _dedup_snapshot(rows), None
+                except Exception as e:
+                    recs, err = None, str(e)
+                _cache_write("snapshot", {"identity": ident, "records": recs, "error": err})
             _SNAP_IDX_CACHE[0] = time.time()
             _SNAP_IDX_CACHE[1] = (recs, err)
         recs, _err = _SNAP_IDX_CACHE[1]
         if recs is not None:
             return recs, "index"
-    return _fs_bucket_detail(home), "local-cache"
+    return _fs_bucket_detail_cached(home), "local-cache"
 
 
 def _mv(v):
@@ -752,13 +970,19 @@ def _verify_records_with_source(session_key):
     if not INDEX_READ_ENABLED or not (session_key or INDEX_MGMT_URI):
         return [], "unavailable", "index read disabled"
     if _VERIFY_IDX_CACHE[1] is None or time.time() - _VERIFY_IDX_CACHE[0] >= INDEX_READ_TTL:
-        try:
-            tr = _idx_transport(session_key)
-            reg_rows = tr.search(_VERIFY_REGISTRY_SPL)
-            ver_rows = tr.search(_VERIFY_SPL)
-            res = (_join_verify(reg_rows, ver_rows), None)
-        except Exception as e:   # noqa: BLE001 - any failure is an honest empty
-            res = (None, str(e))
+        ident = _idx_identity()
+        fc = _cache_read("verify")
+        if isinstance(fc, dict) and fc.get("identity") == ident:
+            res = (fc.get("records"), fc.get("error"))
+        else:
+            try:
+                tr = _idx_transport(session_key)
+                reg_rows = tr.search(_VERIFY_REGISTRY_SPL)
+                ver_rows = tr.search(_VERIFY_SPL)
+                res = (_join_verify(reg_rows, ver_rows), None)
+            except Exception as e:   # noqa: BLE001 - any failure is an honest empty
+                res = (None, str(e))
+            _cache_write("verify", {"identity": ident, "records": res[0], "error": res[1]})
         _VERIFY_IDX_CACHE[0] = time.time()
         _VERIFY_IDX_CACHE[1] = res
     recs, err = _VERIFY_IDX_CACHE[1]
@@ -951,11 +1175,17 @@ def _lifecycle_anchors(session_key=None):
     if not INDEX_READ_ENABLED or not (session_key or INDEX_MGMT_URI):
         return [], "index read disabled"
     if _LIFECYCLE_IDX_CACHE[1] is None or time.time() - _LIFECYCLE_IDX_CACHE[0] >= INDEX_READ_TTL:
-        try:
-            rows = _idx_transport(session_key).search(_LIFECYCLE_SPL)
-            res = (_norm_anchors(rows), None)
-        except Exception as e:   # noqa: BLE001
-            res = (None, str(e))
+        ident = _idx_identity()
+        fc = _cache_read("lifecycle")
+        if isinstance(fc, dict) and fc.get("identity") == ident:
+            res = (fc.get("anchors"), fc.get("error"))
+        else:
+            try:
+                rows = _idx_transport(session_key).search(_LIFECYCLE_SPL)
+                res = (_norm_anchors(rows), None)
+            except Exception as e:   # noqa: BLE001
+                res = (None, str(e))
+            _cache_write("lifecycle", {"identity": ident, "anchors": res[0], "error": res[1]})
         _LIFECYCLE_IDX_CACHE[0] = time.time()
         _LIFECYCLE_IDX_CACHE[1] = res
     anchors, err = _LIFECYCLE_IDX_CACHE[1]

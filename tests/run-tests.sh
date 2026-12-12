@@ -5378,6 +5378,248 @@ JSEOF
 
 run_test "76. v3.1.0 §6.3 overview redesign (approved mockups): no CTA (§6.6) + platform adaptation + KPI/table consistency + honest fallbacks + 10 s poll (§6.9) + catch-up on top (§6A.6) + no MOCKUP tag" test_v310_overview_redesign
 
+# ----------------------------------------------------------------------------
+# Test 77 (v3.1.0 PERF FIX): the FILE-BACKED TTL cache tier. Lab evidence
+# 2026-12-12: back-to-back GETs on a cluster peer share NO module state
+# (constant 1.0-1.8 s/call, zero cache benefit while baseline splunkd REST is
+# 0.011 s), so every expensive GET stage now persists its 30 s memo under
+# <app>/state/rest-cache/ (BUCKET_ROLLER_CACHE_DIR override here). Proven:
+#   a) worker sharing - a FRESH module instance (worker churn) serves scan /
+#      guard / log from the files; the walk / subprocess / parse are patched
+#      to RAISE, proving they are never re-run inside the TTL
+#   b) invalidation - write actions drop the file tier with the SAME split as
+#      the in-memory memos (scan/fsdetail/verify/lifecycle; guard/log keep
+#      their TTL) and a fresh scan sees the post-action tree (v3.0.2 semantics)
+#   c) honesty - corrupt / foreign-identity / stale / foreign-schema entries
+#      are MISSes: recompute, never served, never crash
+# ----------------------------------------------------------------------------
+test_perf_file_cache_v310() {
+    local fx="$TMPDIR_TEST/perf77"
+    rm -rf "$fx"
+    mkdir -p "$fx/cache" "$fx/home/etc" "$fx/home/bin" \
+        "$fx/home/var/lib/splunk/main/db/db_1600000000_1599999400_1" \
+        "$fx/home/var/lib/splunk/main/db/db_1600000600_1600000000_2_A1B2C3D4-E5F6-7A8B-9C0D-EF1234567890"
+    printf 'guid = perf77\n' > "$fx/home/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$fx/home/bin/splunk"; chmod +x "$fx/home/bin/splunk"
+    printf '[2026-12-12 10:00:00] [INFO] bucket-roller v3.1.0 starting; run id: br_p77; dry_run=0\n[2026-12-12 10:00:09] [INFO] migration complete; indexes=main; total_legacy_buckets=1; outcome=success; renamed=1\n' > "$fx/app.log"
+    printf '{"cluster_name":"perf77","master_guid":"00000000-0000-0000-0000-000000000099"}' > "$fx/probe.json"
+    export BUCKET_ROLLER_SPLUNK_HOME="$fx/home"
+    export BUCKET_ROLLER_CLUSTER_PROBE_FILE="$fx/probe.json"
+    export BUCKET_ROLLER_CACHE_DIR="$fx/cache"
+    export P77="$fx"
+
+    # --- worker A: prime the three tiers ------------------------------------
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+ba.LOG_FILE = os.path.join(os.environ["P77"], "app.log")
+home = os.environ["BUCKET_ROLLER_SPLUNK_HOME"]
+scan = ba._scan(home)
+assert len(scan) == 1 and scan[0]["index"] == "main", scan
+assert scan[0]["legacy_db"] == 1 and scan[0]["migrated"] == 1, scan
+g = ba._guard()
+assert g["mode"] == "clustered", g
+state, lines = ba._read_log()
+assert state == "ok" and len(lines) == 2, (state, lines)
+for n in ("scan.json", "guard.json", "log.json"):
+    assert os.path.isfile(os.path.join(ba.CACHE_DIR, n)), "worker A did not persist " + n
+print("worker A primed scan/guard/log into the file tier")
+PYEOF
+
+    # --- worker B (FRESH module = worker churn): serve from the files -------
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, os, sys
+from datetime import datetime
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+ba.LOG_FILE = os.path.join(os.environ["P77"], "app.log")
+home = os.environ["BUCKET_ROLLER_SPLUNK_HOME"]
+# any re-run of the expensive work inside the TTL is a test failure:
+def boom(*a, **k):
+    raise AssertionError("expensive stage re-ran inside the TTL - file tier missed")
+ba.lp.scan_indexes = boom
+ba.lp.parse_lines = boom
+ba.subprocess.run = boom
+g = ba._guard()
+assert g["mode"] == "clustered", g
+assert "indexer-cluster membership detected" in g["detail"], g
+s = ba._scan(home)
+assert len(s) == 1 and s[0]["index"] == "main" and s[0]["legacy_db"] == 1, s
+state, lines = ba._read_log()
+assert state == "ok" and len(lines) == 2, (state, lines)
+assert lines[0]["ts"] == datetime(2026, 12, 12, 10, 0, 0), lines[0]
+assert lines[1]["msg"].startswith("migration complete"), lines[1]
+print("worker B served guard/scan/log from the file tier (no spawn/walk/parse)")
+PYEOF
+
+    # --- worker C: invalidation split + post-action freshness ---------------
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+ba.LOG_FILE = os.path.join(os.environ["P77"], "app.log")
+home = os.environ["BUCKET_ROLLER_SPLUNK_HOME"]
+cd = ba.CACHE_DIR
+ba.invalidate_scan_cache()
+for n in ("scan.json", "fsdetail.json", "verify.json", "lifecycle.json"):
+    assert not os.path.exists(os.path.join(cd, n)), "invalidate kept " + n
+assert ba._SCAN_CACHE[1] is None, "in-memory scan memo not reset"
+# the v3.1.0 split: guard/log memos keep their 30 s TTL across invalidation
+assert os.path.exists(os.path.join(cd, "guard.json")), "guard file must survive invalidation"
+assert os.path.exists(os.path.join(cd, "log.json")), "log file must survive invalidation"
+def boom(*a, **k):
+    raise AssertionError("guard subprocess re-spawned - invalidation dropped the guard tier")
+ba.subprocess.run = boom
+g = ba._guard()   # still the shared verdict (file tier survived, no re-spawn)
+assert g["mode"] == "clustered", g
+# v3.0.2 semantics across the file tier: a created index is visible at once
+os.makedirs(os.path.join(home, "var", "lib", "splunk", "newidx", "db"), exist_ok=True)
+s = ba._scan(home)
+assert {r["index"] for r in s} == {"main", "newidx"}, s
+print("invalidation: file tier dropped with the in-memory split; post-action tree visible")
+PYEOF
+
+    # --- worker D: corrupt / foreign / stale / foreign-schema are MISSes ----
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+ba.LOG_FILE = os.path.join(os.environ["P77"], "app.log")
+home = os.environ["BUCKET_ROLLER_SPLUNK_HOME"]
+cd = ba.CACHE_DIR
+path = os.path.join(cd, "scan.json")
+WANT = {"main", "newidx"}
+
+def scan_cold():
+    """Memory tier cold: the next _scan MUST consult the file tier."""
+    ba._SCAN_CACHE[0] = 0.0
+    ba._SCAN_CACHE[1] = None
+    return ba._scan(home)
+
+def prime_valid():
+    s = scan_cold()                      # walk (file whatever-state) + rewrite valid
+    assert {r["index"] for r in s} == WANT, s
+    assert os.path.isfile(path), "prime did not persist scan.json"
+
+# 1. corrupt entry: recompute, never served, never crash
+prime_valid()
+with open(path, "w") as fh:
+    fh.write("{not json at all")
+s = scan_cold()
+assert {r["index"] for r in s} == WANT, s
+assert os.path.isfile(path), "a miss must not crash the writer"
+# 2. foreign identity: another box's scan is never served here
+ba._cache_write("scan", {"identity": "/no/such/home", "records": [{"index": "FAKE"}]})
+s = scan_cold()
+assert {r["index"] for r in s} == WANT, "foreign identity was served!"
+# 3. stale timestamp: past the 30 s TTL -> miss
+prime_valid()
+doc = json.load(open(path))
+doc["ts"] = time.time() - (ba.CACHE_TTL + 1)
+with open(path, "w") as fh:
+    json.dump(doc, fh)
+s = scan_cold()
+assert {r["index"] for r in s} == WANT, s
+# 4. foreign schema: an unknown format is never served
+doc = json.load(open(path))
+doc["schema"] = 999
+with open(path, "w") as fh:
+    json.dump(doc, fh)
+s = scan_cold()
+assert {r["index"] for r in s} == WANT, s
+print("corrupt/foreign/stale/foreign-schema entries are honest MISSes")
+PYEOF
+    return 0
+}
+
+run_test "77. v3.1.0 perf fix: file-backed TTL tier - cross-worker sharing, invalidation split, corrupt/foreign/stale = miss" test_perf_file_cache_v310
+
+# ----------------------------------------------------------------------------
+# Test 78 (v3.1.0 PERF FIX, honesty legs): the fs bucket-detail fallback used
+# to re-walk var/lib/splunk on EVERY request while the snapshot index was down
+# (no cache of any kind) and every fresh worker re-paid the index-read retry
+# sleeps. Proven here (hermetic, dead mgmt endpoint, no real network):
+#   a) an honest ERROR verdict cached by one worker is shared with the next -
+#      zero re-paid retries (the bench measured 8.3 s -> 0.07 s on this leg)
+#   b) the fallback stays LABELED local-cache and the records equal the live
+#      filesystem walk (never fabricated, never stale-within-the-walk)
+#   c) the new 30 s fs-detail memo: second request within TTL = zero walks;
+#      invalidate_scan_cache() resets it (write actions see the fresh tree)
+#   d) publish_snapshot keeps calling the RAW walk (a delivery must see the
+#      tree as it is NOW - structural check)
+# ----------------------------------------------------------------------------
+test_perf_fsdetail_v310() {
+    local fx="$TMPDIR_TEST/perf78"
+    rm -rf "$fx"
+    mkdir -p "$fx/cache" "$fx/home/etc" "$fx/home/bin" \
+        "$fx/home/var/lib/splunk/main/db/db_1600000000_1599999400_1" \
+        "$fx/home/var/lib/splunk/main/colddb/db_1599999000_1599998400_7"
+    printf 'guid = perf78\n' > "$fx/home/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$fx/home/bin/splunk"; chmod +x "$fx/home/bin/splunk"
+    printf '[2026-12-12 11:00:00] [INFO] bucket-roller v3.1.0 starting; run id: br_p78; dry_run=0\n[2026-12-12 11:00:09] [INFO] migration complete; indexes=main; total_legacy_buckets=1; outcome=success; renamed=1\n' > "$fx/app.log"
+    printf '{"cluster_name":"perf78","master_guid":"00000000-0000-0000-0000-000000000098"}' > "$fx/probe.json"
+    export BUCKET_ROLLER_SPLUNK_HOME="$fx/home"
+    export BUCKET_ROLLER_CLUSTER_PROBE_FILE="$fx/probe.json"
+    export BUCKET_ROLLER_CACHE_DIR="$fx/cache"
+    export P78="$fx"
+
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+ba.LOG_FILE = os.path.join(os.environ["P78"], "app.log")
+ba.LIFECYCLE_FILE = os.path.join(os.environ["P78"], "absent-lifecycle.ndjson")
+home = os.environ["BUCKET_ROLLER_SPLUNK_HOME"]
+DEAD = "http://127.0.0.1:1"          # unreachable mgmt endpoint (no listener)
+ba.INDEX_MGMT_URI = DEAD
+ident = ba._idx_identity()           # [mgmt override, resolved home]
+now = time.time()
+# worker A already paid the honest failures (2 s retry sleeps per stage) and
+# cached them - worker B must NOT re-pay them:
+value_key = {"audit": "rows", "snapshot": "records", "verify": "records",
+             "lifecycle": "anchors"}
+for name, vkey in value_key.items():
+    ba._cache_write(name, {"identity": ident, vkey: None,
+                           "error": "management REST unreachable after retry: fixture"})
+walks = [0]
+raw = ba._fs_bucket_detail
+def counted(h):
+    walks[0] += 1
+    return raw(h)
+ba._fs_bucket_detail = counted
+t0 = time.time()
+p = ba.build_payload(session_key="perf78-key")
+elapsed = time.time() - t0
+assert elapsed < 3.0, "shared error verdicts did not skip the retries: %.1fs" % elapsed
+# (b) labeled fallback + records equal the live walk (honesty preserved)
+assert p["read_source"] == "local-cache", p["read_source"]
+assert p["sources"] == {"audit_stream": "local-cache", "runs": "local-cache",
+                        "event_audit": "local-cache", "bucket_state": "local-cache"}, p["sources"]
+assert p["verify"]["source"] == "unavailable" and p["verify"]["records"] == [], p["verify"]
+assert p["verify"]["error"], "the honest error must surface"
+assert isinstance(p["lifecycle"]["anchors_error"], str), p["lifecycle"]
+assert any(r["run_id"] == "br_p78" for r in p["runs"]), p["runs"]
+assert p["bucket_state"] == raw(home), "fallback records must equal the live walk"
+assert walks[0] == 1, walks
+# (c) the new memo: second request within TTL = zero extra walks
+p2 = ba.build_payload(session_key="perf78-key")
+assert p2["bucket_state"] == p["bucket_state"] and walks[0] == 1, walks
+ba.invalidate_scan_cache()
+p3 = ba.build_payload(session_key="perf78-key")
+assert walks[0] == 2, "invalidate did not reset the fs-detail memo"
+assert p3["bucket_state"] == p["bucket_state"], walks
+print("shared error verdicts (%.2fs), labeled fallback, fs-detail memo + invalidation OK" % elapsed)
+PYEOF
+
+    # (d) structural: publish_snapshot delivers the RAW walk, never a memo
+    grep -q 'records = _fs_bucket_detail(home)' "$APP_DIR/bin/br_api.py" \
+        || { printf '  publish_snapshot must call the RAW _fs_bucket_detail\n' >&2; return 1; }
+    return 0
+}
+
+run_test "78. v3.1.0 perf fix honesty: shared error verdicts skip retries, labeled local-cache fallback, fs-detail memo + invalidation, publish_snapshot raw walk" test_perf_fsdetail_v310
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then
