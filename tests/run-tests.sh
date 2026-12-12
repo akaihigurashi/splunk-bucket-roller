@@ -2856,7 +2856,7 @@ test_webapp_mirror_sync() {
     [[ -d "$mirror" ]] || { printf '  webapp mirror missing - run tools/sync-webapp.sh\n' >&2; return 1; }
     diff -r "$src" "$mirror" >/dev/null 2>&1 \
         || { printf '  webapp/ mirror out of sync - run tools/sync-webapp.sh and commit\n' >&2; return 1; }
-    for f in overview migration progress history audit setup; do
+    for f in overview migration progress history audit setup proofs record; do
         [[ -f "$src/js/screens/$f.js" ]] || { printf '  screen %s.js missing\n' "$f" >&2; return 1; }
         grep -q "js/screens/$f.js" "$src/index.html" \
             || { printf '  index.html does not load screen %s\n' "$f" >&2; return 1; }
@@ -2870,6 +2870,13 @@ test_webapp_mirror_sync() {
     vq="$(grep -m1 '^window.BR_VERSION = ' "$src/js/version.js" | sed 's/window.BR_VERSION = "//; s/";$//')"
     grep -q "js/app.js?v=$vq" "$src/index.html" \
         || { printf '  index.html asset refs not cache-busted to v%s\n' "$vq" >&2; return 1; }
+    # v3.1.0 §7.5: EVERY ?v= asset ref in index.html must carry the single
+    # app version (a stale ref ships a cached asset forever - Splunk serves
+    # app statics with ~1-year cache-control).
+    local vrefs
+    vrefs="$(grep -o '?v=[0-9][0-9.]*' "$src/index.html" | sort -u | tr '\n' ' ')"
+    [[ "$vrefs" == "?v=$vq " ]] \
+        || { printf '  index.html ?v= refs not single-valued v%s (got: %s)\n' "$vq" "${vrefs% }" >&2; return 1; }
     for v in "$APP_DIR"/default/data/ui/views/*.xml; do
         grep -q "webapp/index.html?v=$vq" "$v" && n2=$((n2 + 1))
     done
@@ -2883,7 +2890,7 @@ test_webapp_mirror_sync() {
     return 0
 }
 
-run_test "50. webapp mirror in sync (webapp/ == static/webapp/) + six screens + view anchors" test_webapp_mirror_sync
+run_test "50. webapp mirror in sync (webapp/ == static/webapp/) + eight screens (v3.1.0 §7.5) + view anchors + single-valued ?v= refs" test_webapp_mirror_sync
 
 # ----------------------------------------------------------------------------
 # Test 51: webapp data layer (v2.9.1) - the PURE parser (br_logparse.py) is
@@ -5022,6 +5029,180 @@ JSEOF
 }
 
 run_test "73. v3.1.0 §6/§6A seams: lifecycle NDJSON (CLI+enqueue+dry silence+anchors) + br_api verify/lifecycle parsing (fabricated rows) + webapp screens under node vm (routing/stamp/Proofs one-CTA/Record 8 sections)" test_v310_ui_lifecycle
+
+# ----------------------------------------------------------------------------
+# Test 74: v3.1.0 §7.3 verification-logic tests (spec §3). Two legs:
+#   A. PURE verdict/placement/registry math - br_verify.py imported as a
+#      module, no Splunk: verdict match/mismatch/pending branches (incl. the
+#      settle-grace window and the NEVER-fabricate baseline), master-REST
+#      placement parse on spike-log-shaped rows ("index~gen~guid" titles,
+#      per-peer server_name/status), post-count max()-never-sum(), registry
+#      loading from audit-envelope NDJSON (only action=verify_target, latest
+#      registration wins).
+#   B. STANZA text gates on savedsearches.conf: G-scope (dbinspect ONLY inside
+#      the registry-join subsearch; the placement stanza has none - it reads
+#      the master buckets REST), explicit _time before every collect, and the
+#      registered-target scope (isnotnull(vbucket) - never a guessed window).
+# ----------------------------------------------------------------------------
+test_v310_verify_logic() {
+    local py="$APP_DIR/bin/br_verify.py" conf="$APP_DIR/default/savedsearches.conf"
+    [[ -f "$py" ]] || { printf '  br_verify.py missing\n' >&2; return 1; }
+    python3 - "$py" "$conf" <<'PYEOF' || return 1
+import importlib.util, json, re, sys, time
+
+spec = importlib.util.spec_from_file_location("br_verify", sys.argv[1])
+bv = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bv)
+
+GUID = "550E8400-E29B-41D4-A716-446655440000"
+BNEW = "db_1796922611_1600000200_2_" + GUID
+NOW = 1796926300
+
+def fail(msg):
+    print("VERIFY-FAIL: " + msg)
+    sys.exit(1)
+
+# ---- A1. verdict math (§3.4) ------------------------------------------------
+tgt = {"bucket_new": BNEW, "index": "os", "pre_count": 10,
+       "registered_at": NOW - 3600}          # 60 min old: past the 30-min grace
+v, d, n = bv.verdict_for_target(tgt, {}, 10, now=NOW)
+if (v, d, n) != ("match", 0, None):
+    fail("match branch: got %r" % ((v, d, n),))
+v, d, _ = bv.verdict_for_target(tgt, {}, 5, now=NOW)
+if v != "mismatch" or d != -5:
+    fail("post<pre past grace: got %r %r" % (v, d))
+young = dict(tgt, registered_at=NOW - 60)    # 1 min: inside the grace window
+v, d, _ = bv.verdict_for_target(young, {}, 5, now=NOW)
+if v != "pending" or d != -5:
+    fail("post<pre inside grace must be pending: got %r %r" % (v, d))
+nopre = dict(tgt, pre_count=None)
+v, d, n = bv.verdict_for_target(nopre, {}, 10, now=NOW)
+if v != "pending" or "NEVER fabricated" not in (n or ""):
+    fail("missing pre_count must stay pending w/ NEVER-fabricated note: %r %r" % (v, n))
+inflight = {"note": "replication in flight on: idx-2 (status Streaming/Replicating)"}
+v, d, _ = bv.verdict_for_target(tgt, inflight, 10, now=NOW)
+if v != "pending":
+    fail("replication-in-flight must be pending even when counts match: %r" % v)
+v, d, n = bv.verdict_for_target(tgt, {}, 13, now=NOW)
+if v != "mismatch" or d != 3 or "impossible direction" not in (n or ""):
+    fail("post>pre: got %r %r %r" % (v, d, n))
+v, _, n = bv.verdict_for_target(tgt, {}, None, now=NOW)
+if v != "pending" or "not measurable" not in (n or ""):
+    fail("unmeasurable post_count must be pending: %r %r" % (v, n))
+
+# ---- A2. master-REST placement parse (spike-log shape, §3.2a) --------------
+rows = [{"title": "os~2~" + GUID,
+         "peers": {"peer-1": {"server_name": "idx-1", "status": "StreamingSource"},
+                   "peer-2": {"server_name": "idx-2", "status": "StreamingTarget"},
+                   "peer-3": {"server_name": "", "status": ""}}}]
+t = {"bucket_new": BNEW, "index": "os", "guid": GUID}
+p = bv.placement_for_target(t, rows)
+if sorted(p["peers_found"]) != ["idx-1", "idx-2"] or p["indexers_count"] != 2:
+    fail("peers_found must count every server_name REGARDLESS of status (no-name not counted): %r" % p)
+if p["ok"] is not True:
+    fail("2 peers >= threshold 2 must be ok: %r" % p)
+if "replication in flight" not in (p["note"] or "") or "idx-1" not in p["note"] or "idx-2" not in p["note"]:
+    fail("streaming peers must be named in the note: %r" % p)
+one = [{"title": "os~2~" + GUID, "peers": {"p": {"server_name": "idx-1", "status": "StreamingTarget"}}}]
+if bv.placement_for_target(t, one)["ok"] is not False:
+    fail("1 peer < threshold 2 must be ok=False")
+wrong = [{"title": "other~2~" + GUID, "peers": {"p": {"server_name": "idx-1"}}}]
+p = bv.placement_for_target(t, wrong)
+if p["peers_found"] or p["indexers_count"] is not None or p["ok"] is not None or "UNKNOWN" not in p["note"]:
+    fail("unmatched target must be honest UNKNOWN, never fabricated: %r" % p)
+exact = [{"title": BNEW, "peers": {"p": {"server_name": "idx-1"}, "q": {"server_name": "idx-2"}}}]
+if bv.placement_for_target(t, exact)["indexers_count"] != 2:
+    fail("no-'~' title must fall back to exact bucket_new match")
+
+# ---- A3. post-count: max(), never sum(); path+index matched (§3.2b) --------
+dbi = [{"path": BNEW, "index": "os", "eventCount": "12"},
+       {"path": BNEW, "index": "os", "eventCount": "10"},
+       {"path": BNEW, "index": "other", "eventCount": "99"}]
+c, note = bv.post_count_for_target(t, dbi)
+if c != 12 or note is not None:
+    fail("post_count must be max() over matching rows, never sum(): got %r" % c)
+c, note = bv.post_count_for_target({"bucket_new": "db_1796922611_1600000200_2_" + GUID,
+                                    "index": "nope"}, dbi)
+if c is not None or not note:
+    fail("invisible bucket must be honest None + note: %r %r" % (c, note))
+
+# ---- A4. registry: audit-envelope NDJSON, verify_target only, latest wins --
+reg = NOW - 120
+lines = [
+    json.dumps({"time": reg, "event": {"action": "verify_target", "bucket_new": BNEW,
+                "index": "os", "guid": GUID.lower(), "pre_count": "7",
+                "earliest": 1600000200, "latest": 1796922611}}),
+    json.dumps({"time": reg + 1, "event": {"action": "guid_append", "bucket_new": BNEW,
+                "index": "os", "pre_count": "999"}}),          # NOT a registration
+    json.dumps({"time": reg + 2, "event": {"action": "verify_target", "bucket_new": BNEW,
+                "index": "os", "guid": GUID, "pre_count": "10"}}),   # latest wins
+    "{not json at all}",                                        # honest skip
+]
+import tempfile, os
+fd, path = tempfile.mkstemp(suffix=".ndjson")
+with os.fdopen(fd, "w") as fh:
+    fh.write("\n".join(lines) + "\n")
+targets = bv.load_registry(path)
+os.unlink(path)
+if len(targets) != 1:
+    fail("registry must keep exactly the verify_target rows: %r" % targets)
+t = targets[0]
+if t["pre_count"] != 10 or t["guid"] != GUID or t["index"] != "os":
+    fail("latest registration must win + guid upper + pre_count coerced: %r" % t)
+if t["registered_at"] != reg + 2:
+    fail("registered_at must ride the envelope time: %r" % t)
+
+# ---- B. stanza text gates (savedsearches.conf, §3.2c + G-scope) ------------
+text = open(sys.argv[2], encoding="utf-8").read()
+stanzas = {}
+for m in re.finditer(r"^\[(bucket_roller_verification_\w+)\]\n((?:[^\n]+\n?)*)", text, re.M):
+    stanzas[m.group(1)] = m.group(2)
+for name in ("bucket_roller_verification_counts", "bucket_roller_verification_placement"):
+    if name not in stanzas:
+        fail("stanza [%s] missing from savedsearches.conf" % name)
+counts, placement = (stanzas["bucket_roller_verification_counts"],
+                     stanzas["bucket_roller_verification_placement"])
+# explicit _time before EVERY collect (records carry an explicit event time)
+if "eval _time=now() | collect index=bucket_roller_snapshot" not in counts:
+    fail("counts stanza: collect(s) not preceded by explicit eval _time=now()")
+if "eval _time=now() | collect index=bucket_roller_snapshot sourcetype=bucket_roller:verify_placement" not in placement:
+    fail("placement stanza: collect not preceded by explicit eval _time=now()")
+# G-scope: dbinspect ONLY inside the registry-join subsearch of the counts
+# stanza; the placement stanza reads the master buckets REST and has none.
+# (Check the COMMAND form "| dbinspect" - quoted note strings may mention the
+# word; only a pipe-prefixed dbinspect is a search command.)
+if "dbinspect" in placement:
+    fail("placement stanza must not contain dbinspect (master-REST leg only)")
+stripped = re.sub(r"\[[^\]]*\]", "", counts)
+if "| dbinspect" in stripped:
+    fail("counts stanza: dbinspect OUTSIDE the join subsearch (G-scope violation)")
+if "join type=left vindex vbucket [ | dbinspect" not in counts:
+    fail("counts stanza: dbinspect must sit inside the registry-join subsearch")
+# registered-target scope: both stanzas check REGISTERED verify_target records
+# (isnotnull(vbucket) after the spath extraction) - never a guessed window.
+for name, st in (("counts", counts), ("placement", placement)):
+    if "search isnotnull(vbucket)" not in st:
+        fail("%s stanza lacks the registered-target scope (isnotnull(vbucket))" % name)
+if "threshold=2" not in placement:
+    fail("placement stanza must carry the >= 2 indexers threshold")
+print("ok")
+PYEOF
+}
+
+run_test "74. v3.1.0 §7.3 verification logic: verdict math (match/mismatch/pending/grace/in-flight) + master-REST placement parse (spike shape) + post-count max-never-sum + registry envelope NDJSON + stanza G-scope/explicit-_time/registered-target gates" test_v310_verify_logic
+
+# ----------------------------------------------------------------------------
+# Test 75: v3.1.0 §7.1/§7.2 delivery sub-suite (tests/test-delivery-v310.sh,
+# hermetic standalone like test-eventcount): warm-up-window rc=0-but-unread
+# delivery SURVIVES the durable spool + per-record granularity (N records ->
+# N single-line deliveries, confirmed-before-truncate). Both scenarios assert
+# v3.1.0 semantics and FAIL against pre-v3.1.0 code by design (§7 evidence).
+# ----------------------------------------------------------------------------
+test_delivery_v310() {
+    bash "$REPO_ROOT/tests/test-delivery-v310.sh" both "$REPO_ROOT"
+}
+
+run_test "75. v3.1.0 §7.1/§7.2 delivery: warm-up-window rc=0-but-unread SURVIVES spool (fails on v3.0.9 by design) + per-record granularity (N records -> N single-line deliveries, confirmed-before-truncate)" test_delivery_v310
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
