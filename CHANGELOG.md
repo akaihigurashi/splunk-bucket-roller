@@ -54,6 +54,8 @@ Management Record per run, and restart-lifecycle visibility.
   loading / stanza G-scope + explicit-_time gates), delivery sub-suite;
   version lockstep extended for the v3.1.0 surfaces (eight screens,
   single-valued ?v= asset refs).
+* **Deferred (§6.3)**: Overview redesign deferred pending D5 - Overview ships
+  with the v3.0.9 layout + the v3.1.0 data plumbing.
 
 ## v3.0.9
 
