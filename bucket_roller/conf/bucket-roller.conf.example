@@ -15,6 +15,7 @@
 # lock_file=$SPLUNK_HOME/etc/apps/bucket_roller/state/bucket-roller.lock # --lock-file / BUCKET_ROLLER_LOCK_FILE
 # dry_run=0                        # --dry-run / BUCKET_ROLLER_DRY_RUN (1/true/yes)
 # test_mode=0                      # --test-mode / BUCKET_ROLLER_TEST_MODE (seed synthetic legacy buckets)
+# cleanup_fixtures=0               # --cleanup-fixtures / BUCKET_ROLLER_CLEANUP_FIXTURES (delete recorded fixture dirs; verified stop window)
 # test_buckets=3                   # --test-buckets N / BUCKET_ROLLER_TEST_BUCKETS
 # test_events=200                  # --test-events M / BUCKET_ROLLER_TEST_EVENTS
 # yes=0                            # --yes / BUCKET_ROLLER_YES (skip confirmation)

@@ -103,6 +103,12 @@ TEST_EVENTS=200       # synthetic events per cycle (sourcetype bucket_roller:tes
 TEST_COLD_BUCKETS=0   # v2.8.0 colddb parity (stage-d): synthetic legacy colddb fixtures
                       # staged per index in test mode (TEST-ONLY; 0 = off). Rehearsal
                       # parity for the promote_cold path; empty dirs, throwaway indexes.
+# v3.1.0 §3A TM4: --cleanup-fixtures deletes the test-mode fixture dirs recorded
+# in the local fixture manifest ($APP_ROOT/state/fixtures/manifest.ndjson) via a
+# verified stop window. Never creates indexes; standalone semantics unchanged.
+CLEANUP_FIXTURES=0
+TESTMODE_SEQ_TOTAL=0  # seed-cycle event counter (global: shared by run_test_mode
+                      # and the extracted test_mode_seed_cycles helper, §3A)
 HEC_URL=""
 HEC_TOKEN=""
 HEC_INDEX="bucket_roller"
@@ -2000,6 +2006,7 @@ load_config() {
             lock_file)          CFG_LOCK_FILE="$value" ;;
             dry_run)            CFG_DRY_RUN="$value" ;;
             test_mode)          CFG_TEST_MODE="$value" ;;
+            cleanup_fixtures)   CFG_CLEANUP_FIXTURES="$value" ;;
             test_buckets)       CFG_TEST_BUCKETS="$value" ;;
             test_events)        CFG_TEST_EVENTS="$value" ;;
             yes)                CFG_YES="$value" ;;
@@ -2328,6 +2335,16 @@ resolve_options() {
         exit 2
     fi
 
+    # v3.1.0 §3A TM4: cleanup-fixtures knob (same flag > env > config pattern).
+    if [[ -n "${FLAG_CLEANUP_FIXTURES:-}" ]]; then CLEANUP_FIXTURES=1
+    elif truthy "${BUCKET_ROLLER_CLEANUP_FIXTURES:-}"; then CLEANUP_FIXTURES=1
+    elif truthy "${CFG_CLEANUP_FIXTURES:-}"; then CLEANUP_FIXTURES=1
+    fi
+    if [[ $CLEANUP_FIXTURES -eq 1 && $TEST_MODE -eq 1 ]]; then
+        echo "ERROR: --cleanup-fixtures and --test-mode are mutually exclusive (cleanup deletes recorded fixture dirs; test mode creates them)." >&2
+        exit 2
+    fi
+
     if [[ -n "${FLAG_YES:-}" ]]; then ASSUME_YES=1
     elif truthy "${BUCKET_ROLLER_YES:-}"; then ASSUME_YES=1
     elif truthy "${CFG_YES:-}"; then ASSUME_YES=1
@@ -2522,14 +2539,30 @@ Options:
                            Dry runs and test mode are unaffected either way.
       --splunk-service UNIT  systemd unit for --as-root (default: Splunk).
       --test-mode          SEED synthetic legacy buckets into an explicitly
-                            selected, EXISTING index (ingest via on-instance
-                            'splunk add oneshot' by default, or HEC when
-                            configured - plus roll-hot-buckets; online, no
-                            splunk stop/start). NEVER creates indexes;
-                            migration stays a separate explicit run. Needs
-                            an index selection (-i / interactive); mutually
-                            exclusive with --as-root. Combine with --dry-run
-                            to print the seed plan only.
+                            selected, EXISTING index. NON-clustered: ingest
+                            via on-instance 'splunk add oneshot' by default,
+                            or HEC when configured - plus roll-hot-buckets;
+                            online, no splunk stop/start. CLUSTER MEMBER
+                            (v3.1.0 §3A): splunkd natively writes GUID-
+                            suffixed buckets there, so fixtures come from
+                            the M3 copy-during-verified-stop path instead
+                            (brief splunkd stop; --as-root then allowed).
+                            NEVER creates indexes; migration stays a
+                            separate explicit run. Needs an index selection
+                            (-i / interactive). Combine with --dry-run to
+                            print the fixture plan only.
+      --cleanup-fixtures   v3.1.0 §3A TM4: delete the test-mode fixture dirs
+                            recorded in the local manifest
+                            ($APP_ROOT/state/fixtures/manifest.ndjson) via a
+                            verified stop window (brief splunkd stop; loud
+                            banner + type-yes). Optional -i scoping (no
+                            selection = every recorded fixture). Safety: only
+                            legacy-named db_* dirs under an existing index's
+                            db/ are ever deleted; dirs a rehearsal already
+                            renamed are reported and kept. Mutually
+                            exclusive with --test-mode. Combine with --dry-run
+                            to print the deletion plan only. NEVER creates
+                            indexes.
       --test-buckets N     Warm-bucket cycles to produce in test mode
                             (default: 3).
       --test-events M      Synthetic events per cycle in test mode
@@ -2558,7 +2591,8 @@ Env vars: BUCKET_ROLLER_HOME, BUCKET_ROLLER_SPLUNK_HOME, _SPLUNK_USER, _SPLUNK_G
   _LOCK_FILE, _DRY_RUN, _YES, _MULTI, _INDEX (comma/space separated),
   _EXCLUDE (comma/space separated), _ROLL_WAIT, _HEC_URL, _HEC_TOKEN,
   _HEC_INDEX, _AS_ROOT, _SPLUNK_SERVICE, _REQUESTED_VIA, _JOB_ID,
-  _HEC_SPOOL_DIR, _TEST_MODE, _TEST_BUCKETS, _TEST_EVENTS.
+  _HEC_SPOOL_DIR, _TEST_MODE, _TEST_BUCKETS, _TEST_EVENTS, _TEST_COLD_BUCKETS,
+  _CLEANUP_FIXTURES.
 
 Always-excluded indexes: _internaldb audit _metrics _introspection
   _configtracker _telemetry
@@ -2590,6 +2624,7 @@ parse_args() {
     FLAG_REQUESTED_VIA="" FLAG_JOB_ID="" FLAG_HEC_SPOOL_DIR=""
     FLAG_HEC_SPOOL_DIR_GIVEN=""
     FLAG_TEST_MODE="" FLAG_TEST_BUCKETS="" FLAG_TEST_EVENTS="" FLAG_TEST_COLD_BUCKETS=""
+    FLAG_CLEANUP_FIXTURES=""
     FLAG_I_KNOW_STANDALONE=""
     FLAG_VERIFY="" FLAG_VERIFY_INDEX=""
     CONFIG_FILE_GIVEN=""
@@ -2639,6 +2674,7 @@ parse_args() {
             --i-know-standalone) FLAG_I_KNOW_STANDALONE=1 ;;
             --force)           FLAG_FORCE=1 ;;
             --test-mode)      FLAG_TEST_MODE=1 ;;
+            --cleanup-fixtures) FLAG_CLEANUP_FIXTURES=1 ;;
             --test-buckets)   [[ $# -ge 2 ]] || { echo "ERROR: --test-buckets requires a value" >&2; exit 2; }; FLAG_TEST_BUCKETS="$2"; shift ;;
             --test-buckets=*) FLAG_TEST_BUCKETS="${1#*=}" ;;
             --test-events)    [[ $# -ge 2 ]] || { echo "ERROR: --test-events requires a value" >&2; exit 2; }; FLAG_TEST_EVENTS="$2"; shift ;;
@@ -3196,16 +3232,489 @@ hec_post_testdata() {
     return 1
 }
 
+# ----------------------------------------------------------------------------
+# v3.1.0 §3A - TEST-MODE FIXTURES ON CLUSTER MEMBERS (TM1-TM5)
+#
+# Spike verdict (evidence: /tmp/opencode/audit-20261211/spike-tm/00-REPORT.md):
+# on a cluster member splunkd NATIVELY writes GUID-suffixed warm buckets for
+# clustered indexes (db_<latest>_<earliest>_<localid>_<instance-GUID>), so
+# online ingest+roll (M1) can NEVER produce a legacy-format fixture there -
+# the fixtures are born in the already-migrated format and replicate to peers
+# immediately. Legacy dirs on a member exist only as repFactor=0 leftovers or
+# out-of-band creation. The productized path is therefore M3: copy-during-
+# verified-stop. Precedent PROVES the flow (audit cli-cluster/02-real-run-
+# no-force.log header: "copy of rolled GUID dir to UNKNOWN bids during
+# verified stop" -> CM accepts unknown-bid dirs at re-registration, PHASE2
+# P3.1 -> app renames -> replicas Complete on p2).
+#
+#   TM1: member fixture phase = choose/seed source bucket(s) with known
+#        counts -> expected_count in an authenticated window BEFORE stop ->
+#        verified stop (the SAME machinery REAL runs use) -> cp -a to fresh
+#        no-GUID legacy names with unique out-of-band localids -> start ->
+#        verify the dirs exist. LOUD banner: brief splunkd stop required,
+#        fixtures WILL replicate after rename (that is the rehearsal).
+#   TM2: fixture manifest = fixture_bucket index records {index, source_dir,
+#        dir_new, expected_count} + a LOCAL mirror (state/fixtures/manifest.
+#        ndjson) cleanup reads without REST. expected_count comes from
+#        dbinspect in an authenticated window; NO session = FAIL LOUD - a
+#        fixture is never created with a fabricated or missing count
+#        (spike found count-probe blindness on auth-enforcing peers).
+#   TM4: --cleanup-fixtures deletes the recorded dirs via a verified stop
+#        window (loud banner + type-yes). Retention aging deliberately NOT
+#        implemented: deterministic operator-triggered deletion only, no
+#        surprise deletions. Safety filter: only legacy-named db_* dirs under
+#        an existing index db/ are ever deleted; dirs a rehearsal already
+#        renamed are reported and kept (they are migrated buckets now).
+#   TM5: guard semantics unchanged - test mode is not REAL, the cluster guard
+#        never sees it; standalone online semantics UNCHANGED (S4-proven).
+# ----------------------------------------------------------------------------
+
+# m3_source_candidates INDEX -> TAB-separated "latest\tearliest\tdirname"
+# lines, newest range first, DISTINCT ranges only, previous fixture copies
+# excluded (the local manifest mirror). Source shape per the C2 precedent:
+# warm db_* bucket dirs (GUID-suffixed on members; rb_/tb_/hot_v1_* are not
+# migration-shaped sources). Distinct ranges are a HARD requirement: the §3.1
+# PRE capture and the dbinspect count leg are RANGE-matched and shared ranges
+# would SUM counts across buckets - fixtures must each own their range.
+m3_source_candidates() {
+    local idx="$1"
+    local db_dir="$SPLUNK_DB/$idx/db"
+    local d name latest earliest
+    local manifest="$APP_ROOT/state/fixtures/manifest.ndjson"
+    local prev_names="" seen_ranges=" "
+    [[ -d "$db_dir" ]] || return 0
+    if [[ -f "$manifest" ]]; then
+        # basenames of fixtures recorded for THIS index (throwaway copies are
+        # never re-copied as sources). Fixed-shape mirror -> quote-field awk
+        # parse (dependency-free; hermetic-harness safe).
+        prev_names="$(awk -F'"' -v want="$idx" '
+            {
+                idxv = ""; dnv = ""
+                for (i = 1; i <= NF; i++) {
+                    # quote-split shape: ..."index":"VALUE"... -> key at $i,
+                    # ":" at $(i+1), VALUE at $(i+2)
+                    if ($i == "index")        idxv = $(i + 2)
+                    else if ($i == "dir_new") dnv  = $(i + 2)
+                }
+                if (idxv == want && dnv != "") print dnv
+            }' "$manifest" 2>/dev/null)" || prev_names=""
+    fi
+    for d in "$db_dir"/db_*; do
+        [[ -d "$d" ]] || continue
+        name="$(basename "$d")"
+        [[ "$name" =~ ^db_([0-9]+)_([0-9]+)_ ]] || continue
+        latest="${BASH_REMATCH[1]}"; earliest="${BASH_REMATCH[2]}"
+        if [[ -n "$prev_names" ]] && printf '%s\n' "$prev_names" | grep -qxF "$name"; then
+            continue
+        fi
+        case "$seen_ranges" in
+            *" ${latest}_${earliest} "*) continue ;;
+        esac
+        seen_ranges="${seen_ranges}${latest}_${earliest} "
+        printf '%s\t%s\t%s\n' "$latest" "$earliest" "$name"
+    done | sort -t "$(printf '\t')" -k1,1nr -k2,2n
+}
+
+# m3_free_localid LATEST EARLIEST -> a unique out-of-band localid for the new
+# fixture dir db_<latest>_<earliest>_<localid> (no GUID suffix = legacy name).
+# C2 precedent used clearly out-of-band bids (87/88 next to a source bid 10);
+# this picks a random 4-digit id and walks it until no db_* dir with that
+# localid exists in this index (exact or GUID-suffixed).
+m3_free_localid() {
+    local db_dir="$SPLUNK_DB/$1/db" latest="$2" earliest="$3" cand used
+    # Collect the localids already in use for this exact prefix (exact dir or
+    # GUID-suffixed variant) in ONE ls pass - no glob-inside-[[ ]] games.
+    used="$(find "$db_dir" -maxdepth 1 -name "db_${latest}_${earliest}_*" -printf '%f\n' 2>/dev/null | sed -n 's/^db_'"$latest"'_'"$earliest"'_\([0-9]+\)\(_.*\)\?$/\1/p' | sort -un || true)"
+    cand=$(( (RANDOM % 8000) + 1000 ))
+    while printf '%s\n' "$used" | grep -qx "$cand"; do
+        cand=$(( cand + 1 ))
+    done
+    printf '%s\n' "$cand"
+}
+
+# test_mode_seed_cycles INDEX INGEST_MODE - the v2.4.0 online seeding cycles
+# (ingest + roll-hot-buckets per cycle), extracted VERBATIM from run_test_mode
+# for §3A reuse: on a member M3 seeds ONLY when no source bucket exists yet
+# (seeded buckets are GUID-suffixed - spike-tm TM3 - and become M3 copy
+# sources). Event counter rides the global TESTMODE_SEQ_TOTAL. Delivery
+# failures spool + WARN (v2.6.0 semantics unchanged).
+test_mode_seed_cycles() {
+    local idx="$1" ingest_mode="$2"
+    local cycle e aborted=0 batch_file="" bl payload
+    for (( cycle=1; cycle<=TEST_BUCKETS; cycle++ )); do
+        if [[ "$ingest_mode" == "oneshot" ]]; then
+            # v2.6.0 DEFAULT: batch the whole cycle into ONE temp file and
+            # deliver with a single `splunk add oneshot` call (one event
+            # per line; index/sourcetype ride as call flags). On failure
+            # the lines are spooled (drained on a later run) - same
+            # spool-on-failure semantics as the HEC path.
+            local batch_dir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}"
+            mkdir -p "$batch_dir" 2>/dev/null || batch_dir="$(dirname "${LOG_FILE:-/tmp/br_seed}")"
+            batch_file="$(mktemp "$batch_dir/br_seed.XXXXXX" 2>/dev/null)" || batch_file=""
+            if [[ -z "$batch_file" ]]; then
+                log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} skipped (could not create a temp file); moving on to the next index" "$idx"
+                break
+            fi
+            : > "$batch_file"
+            for (( e=1; e<=TEST_EVENTS; e++ )); do
+                printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}\n' \
+                    "$(date +%s)" "$TESTMODE_SEQ_TOTAL" "$cycle" >> "$batch_file"
+                TESTMODE_SEQ_TOTAL=$((TESTMODE_SEQ_TOTAL + 1))
+            done
+            if ! oneshot_ingest "$batch_file" "$idx" "bucket_roller:testdata"; then
+                while IFS= read -r bl; do oneshot_spool_append "$bl" || true; done < "$batch_file"
+                rm -f "$batch_file" 2>/dev/null || true
+                log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} could not be delivered via oneshot; lines spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; moving on to the next index" "$idx"
+                break
+            fi
+            rm -f "$batch_file" 2>/dev/null || true
+        else
+            for (( e=1; e<=TEST_EVENTS; e++ )); do
+                payload="$(printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}' \
+                    "$(date +%s)" "$TESTMODE_SEQ_TOTAL" "$cycle")"
+                TESTMODE_SEQ_TOTAL=$((TESTMODE_SEQ_TOTAL + 1))
+                if ! hec_post_testdata "$payload" "$idx"; then
+                    aborted=1
+                    break
+                fi
+            done
+            if [[ $aborted -eq 1 ]]; then
+                log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} aborted safely (see WARN above); moving on to the next index" "$idx"
+                break
+            fi
+        fi
+        # v2.6.0 reliability: a failing roll POST must NOT abort the seed
+        # loop (the ensure step retries with diagnostics); per-cycle roll is
+        # best-effort here.
+        if ! test_mode_roll_post "$idx"; then
+            log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS}: roll-hot-buckets POST failed for ${idx}; ensure step will retry" "$idx"
+        fi
+        wait_for_roll "$idx" || true
+        sleep 2                   # brief settle between cycles
+        log INFO test_seed "cycle ${cycle}/${TEST_BUCKETS} done for index ${idx}" "$idx"
+    done
+}
+
+# test_mode_member_fixtures INDEX - §3A TM1/TM2 M3 fixture generation on a
+# cluster member (see the block comment above). Echoes nothing; returns the
+# fixture count on stdout; rc 1 = honest failure for this index (the caller
+# marks verify_failed). Steps: choose sources (seed online ONLY when none
+# exist) -> expected_count in an authenticated window BEFORE any stop (TM2:
+# fail loud, never fabricate) -> verified stop -> cp -a to fresh no-GUID
+# names -> start -> verify dirs exist -> fixture_bucket manifest records
+# (index records + local mirror).
+test_mode_member_fixtures() {
+    local idx="$1"
+    local db_dir="$SPLUNK_DB/$idx/db"
+    local fx_dir="$APP_ROOT/state/fixtures" manifest node_guid=""
+    fx_dir="$APP_ROOT/state/fixtures"; manifest="$fx_dir/manifest.ndjson"
+    node_guid="$(get_guid 2>/dev/null)" || node_guid=""
+
+    # (1) source selection - seed online ONLY when the index has no source
+    # bucket yet (TM1 "seed/choose"; on a member seeded buckets are GUID-
+    # suffixed and become M3 copy sources). Candidates come newest-range-
+    # first with DISTINCT ranges (m3_source_candidates); parse them once into
+    # aligned arrays so every later step shares one source order.
+    local cand
+    cand="$(m3_source_candidates "$idx")"
+    if [[ -z "$cand" ]]; then
+        log INFO test_fixture "index ${idx}: no source bucket dir found - seeding online first (${TEST_BUCKETS} cycle(s) x ${TEST_EVENTS} event(s)); on a member the seeded buckets are GUID-suffixed and become M3 copy sources" "$idx"
+        test_mode_seed_cycles "$idx" "oneshot"
+        cand="$(m3_source_candidates "$idx")"
+        if [[ -z "$cand" ]]; then
+            log ERROR test_fixture "index ${idx}: STILL no source bucket dir after online seeding - M3 fixture generation cannot proceed (nothing to copy; fixtures are NEVER fabricated)" "$idx"
+            return 1
+        fi
+    fi
+    local latest earliest src_name i
+    local -a src_latest=() src_earliest=() src_names=()
+    while IFS="$(printf '\t')" read -r latest earliest src_name; do
+        [[ -n "$src_name" ]] || continue
+        src_latest+=("$latest"); src_earliest+=("$earliest"); src_names+=("$src_name")
+    done <<< "$cand"
+
+    # (2) TM2: expected_count per source in an authenticated window BEFORE
+    # any stop. dbinspect is range-matched; the ranges file carries exactly
+    # the source ranges (in candidate order - per_bucket answers align 1:1).
+    # No session on an auth-walled peer = LOUD failure - a fixture is never
+    # created with a fabricated or missing count.
+    local ec_out="" ec_ranges="" ec_tmp="" cnt_line
+    local -a src_counts=()
+    ec_out="$(mktemp 2>/dev/null)" || ec_out=""
+    ec_ranges="$(mktemp 2>/dev/null)" || ec_ranges=""
+    if [[ -z "$ec_out" || -z "$ec_ranges" ]]; then
+        log ERROR test_fixture "index ${idx}: could not create temp files for the expected_count window; M3 fixture generation aborts (counts are NEVER fabricated)" "$idx"
+        [[ -n "$ec_out" ]] && rm -f "$ec_out" 2>/dev/null
+        [[ -n "$ec_ranges" ]] && rm -f "$ec_ranges" 2>/dev/null
+        return 1
+    fi
+    {
+        printf '['
+        for (( i=0; i<${#src_names[@]}; i++ )); do
+            (( i > 0 )) && printf ','
+            printf '{"earliest": %s, "latest": %s}' "${src_earliest[$i]}" "${src_latest[$i]}"
+        done
+        printf ']\n'
+    } > "$ec_ranges"
+    eventcount_run dbinspect "$idx" "--ranges-file $ec_ranges" "$ec_out"
+    ec_tmp="$(mktemp 2>/dev/null)" || ec_tmp=""
+    if [[ -n "$ec_tmp" ]]; then
+        # NB: ec_bundled_py redirects the script's stdout to its FIRST arg -
+        # capture via a temp file, never /dev/null. One output line per range,
+        # in ranges-file order (or an ERR:/PARSE_FAIL marker).
+        ec_bundled_py "$ec_tmp" -c 'import json,sys
+try:
+    r = json.load(open(sys.argv[1]))
+except Exception:
+    print("PARSE_FAIL"); raise SystemExit(0)
+if not r.get("ok"):
+    print("ERR:" + str(r.get("error") or "unknown")); raise SystemExit(0)
+pb = r.get("per_bucket") or []
+for b in pb:
+    c = b.get("count")
+    print("" if c is None else str(c))' "$ec_out" 2>/dev/null || true
+        while IFS= read -r cnt_line; do
+            src_counts+=("$cnt_line")
+        done < "$ec_tmp"
+        rm -f "$ec_tmp" 2>/dev/null || true
+    fi
+    rm -f "$ec_out" "$ec_ranges" 2>/dev/null || true
+    if [[ ${#src_counts[@]} -ne ${#src_names[@]} ]]; then
+        log ERROR test_fixture "index ${idx}: expected_count window returned ${#src_counts[@]} result(s) for ${#src_names[@]} source range(s) - dbinspect unusable here; M3 aborts (counts are NEVER fabricated). Remedy: thread the operator session key (--auth KEY / BUCKET_ROLLER_AUTH=KEY) or refresh the service user's cached login (su - ${SPLUNK_USER:-splunk} -c '${SPLUNK_HOME:-<splunk-home>}/bin/splunk login'), then re-run." "$idx"
+        return 1
+    fi
+    for (( i=0; i<${#src_counts[@]}; i++ )); do
+        if [[ ! "${src_counts[$i]}" =~ ^[0-9]+$ ]]; then
+            log ERROR test_fixture "index ${idx}: expected_count for source ${src_names[$i]} could NOT be captured in an authenticated window (dbinspect: ${src_counts[$i]:-no result}). Fixtures are NEVER created with a fabricated or missing count (TM2 honesty). Remedy: thread the operator session key (--auth KEY / BUCKET_ROLLER_AUTH=KEY) or refresh the service user's cached login (su - ${SPLUNK_USER:-splunk} -c '${SPLUNK_HOME:-<splunk-home>}/bin/splunk login'), then re-run." "$idx" "${src_names[$i]}" "$node_guid"
+            return 1
+        fi
+    done
+
+    # (3) the VERIFIED STOP window (TM1: same machinery REAL runs use; the
+    # on_exit safety net restarts splunk on ANY failure path after a stop).
+    # Each fixture gets ONE m3_free_localid call; the captured dst name is
+    # what verification and the manifest use (no re-derivation anywhere).
+    local created=0 failed_copies=0 dst_name cand_local
+    local -a dst_names=()
+    stop_splunk
+    for (( i=0; i<${#src_names[@]}; i++ )); do
+        cand_local="$(m3_free_localid "${src_latest[$i]}" "${src_earliest[$i]}")"
+        dst_name="db_${src_latest[$i]}_${src_earliest[$i]}_${cand_local}"
+        if cp -a "$db_dir/${src_names[$i]}" "$db_dir/$dst_name"; then
+            root_chown "$db_dir/$dst_name"
+            created=$((created + 1))
+            dst_names+=("$dst_name")
+            log INFO test_fixture "fixture copied inside the verified-stop window: ${src_names[$i]} -> ${dst_name} (index=${idx})" "$idx" "$dst_name" "$node_guid"
+        else
+            failed_copies=$((failed_copies + 1))
+            dst_names+=("")
+            log ERROR test_fixture "cp -a ${src_names[$i]} -> ${dst_name} FAILED (index=${idx}); this fixture was NOT created - no fabricated state" "$idx" "${src_names[$i]}" "$node_guid"
+        fi
+    done
+    start_splunk
+
+    # (4) verify the dirs exist AFTER start (never claim an unverified state).
+    local missing=0
+    for (( i=0; i<${#dst_names[@]}; i++ )); do
+        if [[ -z "${dst_names[$i]}" || ! -d "$db_dir/${dst_names[$i]}" ]]; then
+            log ERROR test_fixture "index ${idx}: fixture for source ${src_names[$i]} is NOT visible after start (expected ${dst_names[$i]:-<copy failed>}) - honest failure, nothing claimed" "$idx" "${src_names[$i]}" "$node_guid"
+            missing=$((missing + 1))
+        fi
+    done
+
+    # (5) TM2 manifest: fixture_bucket index records + local mirror.
+    mkdir -p "$fx_dir" 2>/dev/null || true
+    local now ts
+    now="$(date +%s)"
+    for (( i=0; i<${#dst_names[@]}; i++ )); do
+        [[ -n "${dst_names[$i]}" ]] || continue
+        ts="$now"
+        HEC_EVENT_EXTRA=""
+        hec_extra source_dir "${src_names[$i]}"
+        hec_extra dir_new "${dst_names[$i]}"
+        hec_extra expected_count "${src_counts[$i]}"
+        hec_extra earliest "${src_earliest[$i]}"
+        hec_extra latest "${src_latest[$i]}"
+        log INFO fixture_bucket "fixture created (M3 verified-stop): ${src_names[$i]} -> ${dst_names[$i]} (index=${idx} expected_count=${src_counts[$i]})" "$idx" "${dst_names[$i]}" "$node_guid"
+        HEC_EVENT_EXTRA=""
+        if printf '{"ts":%s,"run_id":"%s","index":"%s","source_dir":"%s","dir_new":"%s","expected_count":%s,"earliest":%s,"latest":%s,"node_guid":"%s"}\n' \
+            "$ts" "${RUN_ID:-unknown}" "$idx" "${src_names[$i]}" "${dst_names[$i]}" "${src_counts[$i]}" "${src_earliest[$i]}" "${src_latest[$i]}" "$node_guid" >> "$manifest" 2>/dev/null; then
+            :
+        else
+            log WARN test_fixture "could not append to the fixture manifest mirror ${manifest}; the fixture_bucket index record above is the audit truth" "$idx"
+        fi
+    done
+
+    if [[ $missing -gt 0 || $failed_copies -gt 0 ]]; then
+        return 1
+    fi
+    log INFO test_fixture "index ${idx}: M3 fixture generation complete (${created} fixture(s); expected_count captured in an authenticated window)" "$idx"
+    return 0
+}
+# run_cleanup_fixtures - §3A TM4: delete the recorded test-mode fixture dirs
+# via a verified stop window. Reads the LOCAL manifest mirror (no REST, no
+# auth needed); optional -i scoping. Loud banner + type-yes (--yes skips).
+# Safety: only legacy-named db_* dirs directly under an existing index's db/
+# are ever deleted; anything else (GUID-suffixed = already renamed by a
+# rehearsal, path escapes, missing dirs) is reported and kept. Dry-run plans
+# only. NEVER creates indexes.
+run_cleanup_fixtures() {
+    local manifest="$APP_ROOT/state/fixtures/manifest.ndjson"
+    echo -e "${YELLOW}${BOLD}CLEANUP FIXTURES${NC} - this will briefly STOP Splunk and DELETE the recorded test-mode fixture bucket directories."
+    if [[ ${#SELECTED_INDEXES[@]} -gt 0 ]]; then
+        echo -e "${YELLOW}Scope: index(es) ${BOLD}${SELECTED_INDEXES[*]}${NC} (from -i/env/config).${NC}"
+    else
+        echo -e "${YELLOW}Scope: EVERY recorded fixture (no index selection given).${NC}"
+    fi
+    echo -e "${YELLOW}Only legacy-named fixture dirs are deleted; dirs a rehearsal already renamed are kept and reported. No index is created or removed.${NC}"
+    if [[ ! -f "$manifest" ]]; then
+        echo -e "${GREEN}No fixture manifest found at ${manifest} - nothing to clean.${NC}"
+        log INFO fixture_cleanup "no fixture manifest at ${manifest}; nothing to clean"
+        log INFO run_end "fixture cleanup: no manifest at ${manifest}; deleted=0; outcome=success"
+        RUN_END_LOGGED=1
+        return 0
+    fi
+    # Loud banner + type-yes (TM4). Dry-run is plan-only: no prompt needed.
+    if [[ $ASSUME_YES -eq 0 && $DRY_RUN -eq 0 ]]; then
+        read -r -p "$(echo -e "${YELLOW}Type '${BOLD}yes${NC}${YELLOW}' to continue: ${NC}")" confirm || confirm=""
+        if [[ "$confirm" != "yes" ]]; then
+            echo -e "${RED}Aborted.${NC}"
+            log INFO fixture_cleanup "user declined cleanup confirmation; aborting"
+            log INFO run_end "fixture cleanup: user declined confirmation; nothing deleted; outcome=declined"
+            RUN_END_LOGGED=1
+            exit 1
+        fi
+    elif [[ $DRY_RUN -eq 1 ]]; then
+        log INFO fixture_cleanup "dry-run: plan only, no confirmation prompt"
+    else
+        log INFO fixture_cleanup "--yes given (or configured); skipping interactive confirmation"
+    fi
+
+    # Parse the manifest into TAB-separated "index<TAB>dir_new" pairs (scope
+    # filter applied). The mirror is THIS tool's own fixed-shape NDJSON, so a
+    # quote-field awk parse is dependency-free (works under the hermetic test
+    # harness too - no splunk cmd python3 needed to read our own file).
+    local pairs idx name n_scope=${#SELECTED_INDEXES[@]}
+    pairs="$(awk -F'"' -v nscope="$n_scope" -v scope="${SELECTED_INDEXES[*]-}" '
+        BEGIN { split(scope, sc, " "); for (i = 1; i <= nscope; i++) if (sc[i] != "") want[sc[i]] = 1 }
+        {
+            idxv = ""; dnv = ""
+            for (i = 1; i <= NF; i++) {
+                # quote-split shape: ..."index":"VALUE"... -> key at $i, ":" at
+                # $(i+1), VALUE at $(i+2)
+                if ($i == "index")        idxv = $(i + 2)
+                else if ($i == "dir_new") dnv  = $(i + 2)
+            }
+            if (idxv != "" && dnv != "" && (nscope == 0 || (idxv in want))) print idxv "\t" dnv
+        }' "$manifest" 2>/dev/null)" || pairs=""
+
+    local -a c_idx=() c_name=() c_keep=()
+    local n=0 i
+    while IFS="$(printf '\t')" read -r idx name; do
+        [[ -n "$idx" && -n "$name" ]] || continue
+        # SAFETY FILTER: only a legacy-named db_* dir that actually exists
+        # under an existing index's db/ is ever deleted. Everything else is
+        # reported with its reason and kept.
+        if [[ "$name" =~ ^db_[0-9]+_[0-9]+_[0-9]+_(${UUID_RE})$ ]]; then
+            c_keep+=("${idx}:${name} (already renamed - migrated bucket, kept)")
+            continue
+        fi
+        if [[ ! "$name" =~ ^db_[0-9]+_[0-9]+_[0-9]+$ ]] || ! is_legacy_bucket "$name"; then
+            c_keep+=("${idx}:${name} (not a legacy fixture name, kept)")
+            continue
+        fi
+        if [[ ! -d "$SPLUNK_DB/$idx" ]]; then
+            c_keep+=("${idx}:${name} (index dir absent, kept)")
+            continue
+        fi
+        if [[ ! -d "$SPLUNK_DB/$idx/db/$name" ]]; then
+            c_keep+=("${idx}:${name} (already absent - nothing to delete)")
+            continue
+        fi
+        c_idx+=("$idx"); c_name+=("$name"); n=$((n + 1))
+    done <<< "$pairs"
+
+    if [[ $DRY_RUN -eq 1 ]]; then
+        echo -e "${GREEN}${BOLD}Dry run - plan only, nothing deleted.${NC}"
+        log INFO fixture_cleanup "[dry-run] would delete ${n} fixture dir(s) in a verified stop window: $(printf '%s ' "${c_name[@]:-}")"
+        for i in "${c_keep[@]:-}"; do
+            if [[ -n "$i" ]]; then
+                log INFO fixture_cleanup "[dry-run] kept: ${i}"
+            fi
+        done
+        return 0   # on_exit emits the dry-run run_end preview
+    fi
+    if [[ $n -eq 0 ]]; then
+        echo -e "${GREEN}Nothing to delete: no recorded fixture dir qualifies (all already migrated or absent).${NC}"
+        for i in "${c_keep[@]:-}"; do
+            if [[ -n "$i" ]]; then
+                log INFO fixture_cleanup "kept: ${i}"
+            fi
+        done
+        log INFO run_end "fixture cleanup: nothing to delete; deleted=0; kept=${#c_keep[@]}; outcome=success"
+        RUN_END_LOGGED=1
+        return 0
+    fi
+
+    # VERIFIED STOP window (same machinery REAL runs use; on_exit restarts
+    # splunk on any failure path).
+    local deleted=0 failed=0 p
+    stop_splunk
+    for (( i=0; i<n; i++ )); do
+        p="$SPLUNK_DB/${c_idx[$i]}/db/${c_name[$i]}"
+        if [[ -L "$p" || ! -d "$p" ]]; then
+            log ERROR fixture_cleanup "refusing to delete ${p} (not a real dir / symlink - safety filter)" "${c_idx[$i]}" "${c_name[$i]}"
+            failed=$((failed + 1))
+            continue
+        fi
+        if rm -rf "$p"; then
+            deleted=$((deleted + 1))
+            log INFO fixture_cleanup "deleted fixture dir ${p} (verified-stop window)" "${c_idx[$i]}" "${c_name[$i]}"
+        else
+            log ERROR fixture_cleanup "could NOT delete ${p}; it stays on disk - honest failure" "${c_idx[$i]}" "${c_name[$i]}"
+            failed=$((failed + 1))
+        fi
+    done
+    start_splunk
+
+    # verify gone + audit records (one fixture_cleanup per deletion attempt).
+    for (( i=0; i<n; i++ )); do
+        p="$SPLUNK_DB/${c_idx[$i]}/db/${c_name[$i]}"
+        HEC_EVENT_EXTRA=""
+        hec_extra dir_new "${c_name[$i]}"
+        hec_extra deleted "$( [[ -e "$p" ]] && echo false || echo true )"
+        log INFO fixture_cleanup "cleanup ${c_name[$i]} (index=${c_idx[$i]}): $([[ -e "$p" ]] && echo 'STILL PRESENT after start - investigate' || echo 'gone after start')" "${c_idx[$i]}" "${c_name[$i]}"
+        HEC_EVENT_EXTRA=""
+    done
+    if [[ $failed -gt 0 ]]; then
+        echo -e "${RED}${BOLD}Fixture cleanup FAILED for ${failed} dir(s).${NC} See the ERROR lines above." >&2
+        log INFO run_end "fixture cleanup: FAILED for ${failed} dir(s); deleted=${deleted}; outcome=failure"
+        EXIT_STATUS=1
+        RUN_END_LOGGED=1
+        exit 1
+    fi
+    echo -e "${GREEN}${BOLD}Fixture cleanup complete.${NC} Deleted: ${deleted}; kept (already migrated / absent): ${#c_keep[@]}."
+    log INFO fixture_cleanup "cleanup complete; deleted=${deleted}; kept=${#c_keep[@]}; indexes=${SELECTED_INDEXES[*]:-all}"
+    log INFO run_end "fixture cleanup complete; deleted=${deleted}; kept=${#c_keep[@]}; outcome=success"
+    RUN_END_LOGGED=1
+}
+
 # run_test_mode - v2.4.0 --test-mode: SEED synthetic legacy-format buckets
-# into the user-selected, EXISTING index(es). Mechanism: on a standalone
-# instance, buckets Splunk writes have NO GUID suffix - that IS the legacy
-# format. So: ingest synthetic events via HEC (sourcetype=bucket_roller:
-# testdata) + roll-hot-buckets after each cycle => genuine warm legacy dirs,
-# visible to dbinspect, the app views and the migrator. NO fake directories,
-# NO suffix stripping, NO Splunk stop/start anywhere (ingest + roll are
-# online). NEVER creates indexes. Dry-run prints the plan only.
+# into the user-selected, EXISTING index(es). Mechanism (NON-clustered,
+# UNCHANGED per §3A TM5): on a standalone instance, buckets Splunk writes
+# have NO GUID suffix - that IS the legacy format. So: ingest synthetic
+# events via HEC (sourcetype=bucket_roller:testdata) + roll-hot-buckets
+# after each cycle => genuine warm legacy dirs, visible to dbinspect, the
+# app views and the migrator. NO fake directories, NO suffix stripping.
+# CLUSTER MEMBER (v3.1.0 §3A TM1): splunkd natively writes GUID-suffixed
+# buckets there, so fixtures come from the M3 copy-during-verified-stop
+# path (test_mode_member_fixtures) instead - brief splunkd stop, same
+# machinery REAL runs use. NEVER creates indexes. Dry-run prints the plan
+# only. Fixture dirs are recorded (fixture_bucket manifest) and removed by
+# --cleanup-fixtures (§3A TM4).
 run_test_mode() {
-    local idx cycle e seq_total=0 verify_failed=0
+    local idx verify_failed=0
+    TESTMODE_SEQ_TOTAL=0
     # v2.6.0: ingestion is mode-aware - HEC (configured/discovered) keeps
     # priority as the OPTIONAL remote path; the DEFAULT is on-instance
     # `splunk add oneshot` (zero config, splunk user, no auth needed).
@@ -3220,15 +3729,32 @@ run_test_mode() {
         fi
     fi
 
+    # v3.1.0 §3A (TM1/TM5): fixture strategy is MEMBER-AWARE. On a cluster
+    # member splunkd natively writes GUID-SUFFIXED warm buckets for clustered
+    # indexes (spike-tm TM3 disproved online fixture creation there - M1), so
+    # fixtures come from the M3 copy-during-verified-stop path below. Non-
+    # clustered (or unknown): the v2.4.0 online ingest+roll semantics are
+    # UNCHANGED (S4-proven). Detection is read-only; test mode is not REAL -
+    # the cluster guard never sees it (TM5).
+    local member_mode
+    member_mode="$(br_detect_cluster_mode)"
+
     # Loud banner BEFORE any write, then type-yes confirmation (--yes skips
     # the prompt; the banner always prints).
-    echo -e "${YELLOW}${BOLD}TEST MODE${NC} - writing synthetic data to index(es): ${BOLD}${SELECTED_INDEXES[*]}${NC} on THIS instance."
-    if [[ "$ingest_mode" == "hec" ]]; then
-        echo -e "${YELLOW}Confirm these are throwaway/test indexes. Your HEC token must allow the selected index(es).${NC}"
+    if [[ "$member_mode" == "clustered" ]]; then
+        echo -e "${YELLOW}${BOLD}TEST MODE (cluster member - M3 fixture path)${NC} - index(es): ${BOLD}${SELECTED_INDEXES[*]}${NC}."
+        echo -e "${YELLOW}A BRIEF SPLUNKD STOP IS REQUIRED: on a cluster member splunkd natively writes GUID-suffixed buckets, so legacy-format fixtures can only be created out-of-band (spike-tm TM3). The fixture window stops splunk briefly - the SAME verified-stop machinery REAL runs use - copies source bucket(s) to fresh no-GUID names, then starts splunk again.${NC}"
+        echo -e "${YELLOW}After the REAL migration renames them, fixtures WILL replicate to peers - that is the rehearsal (>=2 indexers + count match, proven in the indexes).${NC}"
+        echo -e "${YELLOW}Confirm these are throwaway/test indexes. No index will be created; test data is tagged sourcetype=bucket_roller:testdata.${NC}"
     else
-        echo -e "${YELLOW}Confirm these are throwaway/test indexes. Events are ingested on-instance via 'splunk add oneshot' (no configuration needed).${NC}"
+        echo -e "${YELLOW}${BOLD}TEST MODE${NC} - writing synthetic data to index(es): ${BOLD}${SELECTED_INDEXES[*]}${NC} on THIS instance."
+        if [[ "$ingest_mode" == "hec" ]]; then
+            echo -e "${YELLOW}Confirm these are throwaway/test indexes. Your HEC token must allow the selected index(es).${NC}"
+        else
+            echo -e "${YELLOW}Confirm these are throwaway/test indexes. Events are ingested on-instance via 'splunk add oneshot' (no configuration needed).${NC}"
+        fi
+        echo -e "${YELLOW}No index will be created; Splunk is NOT stopped or started. Test data is tagged sourcetype=bucket_roller:testdata.${NC}"
     fi
-    echo -e "${YELLOW}No index will be created; Splunk is NOT stopped or started. Test data is tagged sourcetype=bucket_roller:testdata.${NC}"
     if [[ $ASSUME_YES -eq 0 ]]; then
         read -r -p "$(echo -e "${YELLOW}Type '${BOLD}yes${NC}${YELLOW}' to continue: ${NC}")" confirm || confirm=""
         if [[ "$confirm" != "yes" ]]; then
@@ -3250,69 +3776,37 @@ run_test_mode() {
             exit 1
         fi
         if [[ $DRY_RUN -eq 1 ]]; then
-            log INFO test_seed "[dry-run] seed plan for index ${idx}: ${TEST_BUCKETS} cycle(s) x ${TEST_EVENTS} synthetic event(s) (sourcetype=bucket_roller:testdata), roll-hot-buckets after each cycle; nothing will be written" "$idx"
+            if [[ "$member_mode" == "clustered" ]]; then
+                # §3A TM1: member fixture plan (read-only enumeration).
+                local cand_plan cand_n
+                cand_plan="$(m3_source_candidates "$idx")"
+                if [[ -n "$cand_plan" ]]; then
+                    cand_n="$(printf '%s\n' "$cand_plan" | grep -c . || true)"
+                    log INFO test_seed "[dry-run] M3 fixture plan for index ${idx}: up to ${TEST_BUCKETS} fixture dir(s) (distinct ranges available: ${cand_n}) copied from the newest source bucket(s) [$(printf '%s' "$cand_plan" | cut -f3 | tr '\n' ' ')]; a brief splunkd stop window is required (verified stop, same machinery as REAL runs); expected_count would be captured in an authenticated window first; nothing will be written" "$idx"
+                else
+                    log INFO test_seed "[dry-run] M3 fixture plan for index ${idx}: no source bucket dir found yet - online seeding (${TEST_BUCKETS} cycle(s) x ${TEST_EVENTS} event(s)) would run first, then the stop-window copy; nothing will be written" "$idx"
+                fi
+            else
+                log INFO test_seed "[dry-run] seed plan for index ${idx}: ${TEST_BUCKETS} cycle(s) x ${TEST_EVENTS} synthetic event(s) (sourcetype=bucket_roller:testdata), roll-hot-buckets after each cycle; nothing will be written" "$idx"
+            fi
             continue
         fi
-        log INFO test_seed "seeding index ${idx}: ${TEST_BUCKETS} cycle(s) x ${TEST_EVENTS} event(s), sourcetype=bucket_roller:testdata" "$idx"
-        local aborted=0 batch_file="" bl
-        for (( cycle=1; cycle<=TEST_BUCKETS; cycle++ )); do
-            if [[ "$ingest_mode" == "oneshot" ]]; then
-                # v2.6.0 DEFAULT: batch the whole cycle into ONE temp file and
-                # deliver with a single `splunk add oneshot` call (one event
-                # per line; index/sourcetype ride as call flags). On failure
-                # the lines are spooled (drained on a later run) - same
-                # spool-on-failure semantics as the HEC path.
-                local batch_dir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}"
-                mkdir -p "$batch_dir" 2>/dev/null || batch_dir="$(dirname "${LOG_FILE:-/tmp/br_seed}")"
-                batch_file="$(mktemp "$batch_dir/br_seed.XXXXXX" 2>/dev/null)" || batch_file=""
-                if [[ -z "$batch_file" ]]; then
-                    log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} skipped (could not create a temp file); moving on to the next index" "$idx"
-                    break
-                fi
-                : > "$batch_file"
-                for (( e=1; e<=TEST_EVENTS; e++ )); do
-                    printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}\n' \
-                        "$(date +%s)" "$seq_total" "$cycle" >> "$batch_file"
-                    seq_total=$((seq_total + 1))
-                done
-                if ! oneshot_ingest "$batch_file" "$idx" "bucket_roller:testdata"; then
-                    while IFS= read -r bl; do oneshot_spool_append "$bl" || true; done < "$batch_file"
-                    rm -f "$batch_file" 2>/dev/null || true
-                    log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} could not be delivered via oneshot; lines spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; moving on to the next index" "$idx"
-                    break
-                fi
-                rm -f "$batch_file" 2>/dev/null || true
-            else
-                for (( e=1; e<=TEST_EVENTS; e++ )); do
-                    local payload
-                    payload="$(printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}' \
-                        "$(date +%s)" "$seq_total" "$cycle")"
-                    seq_total=$((seq_total + 1))
-                    if ! hec_post_testdata "$payload" "$idx"; then
-                        aborted=1
-                        break
-                    fi
-                done
-                if [[ $aborted -eq 1 ]]; then
-                    log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} aborted safely (see WARN above); moving on to the next index" "$idx"
-                    break
-                fi
+        if [[ "$member_mode" == "clustered" ]]; then
+            # v3.1.0 §3A TM1/TM2: M3 copy-during-verified-stop fixture
+            # generation (see test_mode_member_fixtures + the §3A block).
+            if ! test_mode_member_fixtures "$idx"; then
+                verify_failed=1
             fi
-            # v2.6.0 reliability: a failing roll POST must NOT abort the seed
-            # loop (the ensure step below retries with diagnostics); keep the
-            # per-cycle roll best-effort here.
-            if ! test_mode_roll_post "$idx"; then
-                log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS}: roll-hot-buckets POST failed for ${idx}; ensure step will retry" "$idx"
+        else
+            log INFO test_seed "seeding index ${idx}: ${TEST_BUCKETS} cycle(s) x ${TEST_EVENTS} event(s), sourcetype=bucket_roller:testdata" "$idx"
+            test_mode_seed_cycles "$idx" "$ingest_mode"
+            # v2.6.0 reliability: verify ingestion + roll retries + clear
+            # ERROR on final zero (never silent-zero); failures collected,
+            # not aborting here so every selected index gets the same
+            # treatment.
+            if ! test_mode_ensure_legacy_buckets "$idx"; then
+                verify_failed=1
             fi
-            wait_for_roll "$idx" || true
-            sleep 2                   # brief settle between cycles
-            log INFO test_seed "cycle ${cycle}/${TEST_BUCKETS} done for index ${idx}" "$idx"
-        done
-        # v2.6.0 reliability: verify ingestion + roll retries + clear ERROR on
-        # final zero (never silent-zero); failures collected, not aborting here
-        # so every selected index gets the same treatment.
-        if ! test_mode_ensure_legacy_buckets "$idx"; then
-            verify_failed=1
         fi
         # v2.8.0 colddb parity (stage-d, TEST-ONLY): stage synthetic legacy-format
         # EMPTY dirs in colddb/ so rehearsal exercises promote_cold as well as the
@@ -3355,8 +3849,8 @@ run_test_mode() {
         echo -e "${GREEN}${BOLD}Test seeding complete.${NC} Legacy-format buckets per index: ${summary% }"
         echo "Next step: start the migration from the app (Bucket Roller -> Start Migration) or run the CLI."
     fi
-    echo "(Test data is identifiable via sourcetype=bucket_roller:testdata; cleanup is an operator action - see README.)"
-    log INFO test_seed "test seeding complete; indexes=${SELECTED_INDEXES[*]}; legacy_buckets=${summary% }; events_posted=${seq_total}; dry_run=${DRY_RUN}"
+    echo "(Test data is identifiable via sourcetype=bucket_roller:testdata; remove fixtures later with --cleanup-fixtures - it deletes only the dirs recorded in the fixture manifest.)"
+    log INFO test_seed "test seeding complete; indexes=${SELECTED_INDEXES[*]}; legacy_buckets=${summary% }; events_posted=${TESTMODE_SEQ_TOTAL}; dry_run=${DRY_RUN}; member_mode=${member_mode}"
     # v2.6.0 tile fix: emit a run_end WITH the seeded legacy total, so the
     # overview "Legacy buckets remaining" tile (latest run_end) reflects test
     # runs too - not just real migrations. summary is "idx=N idx2=M " pairs.
@@ -3386,13 +3880,6 @@ main() {
     load_config "$CONFIG_FILE"
     resolve_options
 
-    # v2.4.0 mutual exclusion: test mode SEEDS ONLY and never stops Splunk -
-    # combining it with the root path makes no sense. Fail before any prompt.
-    if [[ $TEST_MODE -eq 1 && $AS_ROOT -eq 1 ]]; then
-        echo "ERROR: --test-mode is mutually exclusive with --as-root (seeding never stops Splunk; no root needed)." >&2
-        exit 2
-    fi
-
     # The Splunk base dir must actually exist - a typo in --splunk-home would
     # otherwise fail obscurely deep in the run. Fail fast with guidance.
     if [[ ! -d "$SPLUNK_HOME" || ! -d "$SPLUNK_DB" ]]; then
@@ -3401,6 +3888,23 @@ main() {
         echo "or splunk_home= in the config file. Without one, the shared chain" >&2
         echo "auto-detects (env > app-relative > running splunkd > common defaults)." >&2
         exit 1
+    fi
+
+    # v2.4.0 mutual exclusion, v3.1.0 §3A-amended: test mode never stops
+    # Splunk on NON-clustered instances (online seeding needs no root) - so
+    # --as-root there stays refused. On a CLUSTER MEMBER the M3 fixture
+    # window DOES stop splunk briefly (same privileges as REAL runs), so
+    # --as-root is allowed there. Detection is read-only and needs a valid
+    # SPLUNK_HOME (checked above); an inconclusive verdict keeps the refusal
+    # (test mode is never REAL - TM5 guard semantics unchanged).
+    if [[ $TEST_MODE -eq 1 && $AS_ROOT -eq 1 ]]; then
+        local tm_cluster_mode
+        tm_cluster_mode="$(br_detect_cluster_mode)"
+        if [[ "$tm_cluster_mode" != "clustered" ]]; then
+            echo "ERROR: --test-mode is mutually exclusive with --as-root on a non-clustered instance (online seeding never stops Splunk; no root needed). On a cluster member the M3 fixture window uses the same privileges as REAL runs - re-run --as-root there." >&2
+            exit 2
+        fi
+        log INFO test_mode "cluster member + --as-root: M3 fixture stop-window allowed (same privileges as REAL runs)"
     fi
 
     # Privilege model: no blanket root check. After index selection we verify
@@ -3450,8 +3954,9 @@ main() {
 
     # Confirmation (v1 UX), unless --yes / config / env says so. Test mode
     # shows its OWN banner + confirmation after index selection (the warning
-    # below - "shut down Splunk" - does not apply to seeding).
-    if [[ $ASSUME_YES -eq 0 && $TEST_MODE -eq 0 ]]; then
+    # below - "shut down Splunk" - does not apply to seeding). Cleanup shows
+    # its OWN loud banner + type-yes (v3.1.0 §3A TM4).
+    if [[ $ASSUME_YES -eq 0 && $TEST_MODE -eq 0 && $CLEANUP_FIXTURES -eq 0 ]]; then
         echo -e "${YELLOW}${BOLD}WARNING:${NC} This tool will ${RED}roll hot buckets to warm${NC} for selected indexes and ${RED}shut down Splunk${NC}."
         read -r -p "$(echo -e "${YELLOW}Type '${BOLD}yes${NC}${YELLOW}' to continue: ${NC}")" confirm || confirm=""
         if [[ "$confirm" != "yes" ]]; then
@@ -3462,6 +3967,22 @@ main() {
         fi
     else
         log INFO confirm "--yes given (or configured); skipping interactive confirmation"
+    fi
+
+    # v3.1.0 §3A TM4: cleanup-fixtures branch - runs BEFORE index selection on
+    # purpose: an explicit -i scopes the cleanup, NO selection means "every
+    # recorded fixture" (the interactive index list would be meaningless here).
+    if [[ $CLEANUP_FIXTURES -eq 1 ]]; then
+        local cidx
+        for cidx in "${SELECTED_INDEXES[@]}"; do
+            if ! validate_index "$cidx"; then
+                echo "ERROR: index name rejected by the allowlist policy (see above)" >&2
+                EXIT_STATUS=2
+                exit 2
+            fi
+        done
+        run_cleanup_fixtures
+        exit 0
     fi
 
     # Index selection: --index flags bypass the interactive loop entirely.

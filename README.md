@@ -257,11 +257,35 @@ bucket-roller --test-mode -i mytestindex --test-buckets 5 --test-events 500
 - Loud banner + `type yes` confirmation before any write (`--yes` skips the
   prompt, the banner stays).
 - Test data is identifiable via `sourcetype=bucket_roller:testdata`.
-  **Cleanup is an operator action** — the tool never deletes anything: remove
-  the test index's data via Splunk's normal index management, or drop/recreate
-  the throwaway index manually.
+- **Cluster members (v3.1.0):** splunkd natively writes GUID-suffixed warm
+  buckets for clustered indexes, so online seeding can never produce a
+  legacy-format fixture there. On a member, `--test-mode` switches to the
+  **M3 copy-during-verified-stop** path instead: it chooses (or seeds) source
+  bucket(s) with a known event count captured in an authenticated window
+  FIRST (no session = loud failure, never a fabricated count), stops splunk
+  briefly — the same verified-stop machinery REAL runs use — copies the
+  source(s) to fresh no-GUID legacy names with out-of-band localids, starts
+  splunk again, and verifies the dirs exist. Every fixture is recorded as a
+  `fixture_bucket` audit event plus a local manifest
+  (`<app>/state/fixtures/manifest.ndjson`). Fixtures WILL replicate to peers
+  after the REAL migration renames them — that is the rehearsal (≥2 indexers
+  + count match, proven in the indexes). `--as-root` is allowed on members
+  (the stop window needs the same privileges as REAL runs); on non-clustered
+  instances the test-mode/`--as-root` mutex is unchanged.
 - Nice demo of the app-first flow: seed via CLI, then start the migration
   **from the app** (Bucket Roller → Start Migration).
+
+### Cleanup (`--cleanup-fixtures`) — remove recorded test fixtures
+
+`--cleanup-fixtures` deletes the fixture dirs recorded in the local fixture
+manifest via a verified stop window (brief splunkd stop; loud banner +
+`type yes`; `--yes` skips the prompt). Optional `-i` scoping — no selection
+means every recorded fixture. Safety filter: only legacy-named `db_*` dirs
+that actually exist under an existing index's `db/` are ever deleted; dirs a
+rehearsal already renamed are reported and kept (they are migrated buckets
+now); `--dry-run` prints the deletion plan only. The tool NEVER creates or
+removes indexes. Fixture *events* (testdata) age out with the index like any
+other data — cleanup deletes bucket dirs, not indexed events.
 
 ### Flags
 
@@ -303,9 +327,10 @@ Management base override: `BUCKET_ROLLER_MGMT_REST_BASE` (default
 | `--hec-spool-dir DIR` | `BUCKET_ROLLER_HEC_SPOOL_DIR` | — | `<log-file dir>/bucket_roller.hec-spool` | Spool dir for undeliverable HEC events; an explicitly empty value disables spooling |
 | `--as-root` | `BUCKET_ROLLER_AS_ROOT` | `as_root` | off | OPTIONAL root edge-case path (systemctl stop/start, Restart= masking, chown safety net). Requires sudo. |
 | `--splunk-service UNIT` | `BUCKET_ROLLER_SPLUNK_SERVICE` | `splunk_service` | `Splunk` | systemd unit used by `--as-root` |
-| `--test-mode` | `BUCKET_ROLLER_TEST_MODE` | `test_mode` | off | Seed synthetic legacy buckets into an explicitly selected, EXISTING index (online; never creates indexes; oneshot default / HEC optional; mutually exclusive with `--as-root`) |
+| `--test-mode` | `BUCKET_ROLLER_TEST_MODE` | `test_mode` | off | Seed synthetic legacy buckets into an explicitly selected, EXISTING index (online; never creates indexes; oneshot default / HEC optional). Cluster members use the M3 copy-during-verified-stop path instead (brief splunkd stop; `--as-root` allowed there, mutex unchanged elsewhere) |
 | `--test-buckets N` | `BUCKET_ROLLER_TEST_BUCKETS` | `test_buckets` | `3` | Warm-bucket cycles to produce in test mode |
 | `--test-events M` | `BUCKET_ROLLER_TEST_EVENTS` | `test_events` | `200` | Synthetic events per cycle (`sourcetype=bucket_roller:testdata`) |
+| `--cleanup-fixtures` | `BUCKET_ROLLER_CLEANUP_FIXTURES` | `cleanup_fixtures` | off | Delete the recorded test-mode fixture dirs (local manifest) via a verified stop window; optional `-i` scoping; loud banner + `type yes`; never creates/removes indexes; mutually exclusive with `--test-mode` |
 | `-m, --multi` | `BUCKET_ROLLER_MULTI` | `multi` | off | Multi-select mode |
 | `--no-color` | — (`NO_COLOR` honored) | — | off | Disable colored console output |
 | `--print-app-dir` | — | — | — | Print the resolved app dir (APP_ROOT) and exit (`--print-tool-dir` alias kept; support/debug) |

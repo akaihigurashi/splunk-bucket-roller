@@ -1472,14 +1472,19 @@ test_testmode_arg_validation() {
     local fx out rc common
     fx="$(build_fixture)"
     common=(--splunk-home "$fx" --log-file "$TMPDIR_TEST/tm-val.log" --lock-file "$TMPDIR_TEST/tm-val.lock")
+    # v3.1.0 §3A: test mode consults cluster detection now (member -> M3 path).
+    # These assertions encode the v2.4.0 STANDALONE semantics (TM5) - point
+    # the guard probe hook at an EMPTY stub (inconclusive -> unknown) instead
+    # of the harness-wide "clustered" default.
+    local probe_stub="$TMPDIR_TEST/tm28-probe.json"; : > "$probe_stub"
 
     # No index selection -> usage error, exit 2 (stdin closed: interactive
     # list gets EOF -> accept with an empty selection).
-    out="$("$CLI" --test-mode --yes "${common[@]}" </dev/null 2>&1)"; rc=$?
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$probe_stub" "$CLI" --test-mode --yes "${common[@]}" </dev/null 2>&1)"; rc=$?
     [[ $rc -eq 2 ]] || { printf '  no-index test-mode exit %d (want 2)\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
 
     # Mutual exclusion with --as-root -> exit 2.
-    out="$("$CLI" --test-mode --as-root -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$probe_stub" "$CLI" --test-mode --as-root -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
     [[ $rc -eq 2 ]] || { printf '  test-mode+as-root exit %d (want 2)\n' "$rc" >&2; return 1; }
     printf '%s' "$out" | grep -qi 'mutually exclusive' || { printf '  mutex error message missing\n' >&2; return 1; }
 
@@ -1489,12 +1494,12 @@ test_testmode_arg_validation() {
     # spooled (WARN path), but the run must NOT hard-error like the old
     # HEC requirement did. (The oneshot argv/file-lifecycle itself is covered
     # by the stubbed-splunk tests below.)
-    out="$(BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$TMPDIR_TEST/tm-spool" "$CLI" --test-mode --yes -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
+    out="$(BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$TMPDIR_TEST/tm-spool" BUCKET_ROLLER_CLUSTER_PROBE_FILE="$probe_stub" "$CLI" --test-mode --yes -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
     [[ $rc -ne 2 ]] || { printf '  test-mode-without-HEC must not exit 2 anymore\noutput:\n%s\n' "$out" >&2; return 1; }
     printf '%s' "$out" | grep -q "splunk add oneshot" || { printf '  oneshot-default banner line missing\n' >&2; return 1; }
 
     # Bad --test-buckets value -> exit 2.
-    out="$("$CLI" --test-mode --test-buckets 0 -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$probe_stub" "$CLI" --test-mode --test-buckets 0 -i main "${common[@]}" </dev/null 2>&1)"; rc=$?
     [[ $rc -eq 2 ]] || { printf '  test-buckets=0 exit %d (want 2)\n' "$rc" >&2; return 1; }
 
     # (finding 8) a stray test_buckets=abc in the config must NOT kill a
@@ -1527,7 +1532,9 @@ test_testmode_dry_run_plan() {
     curl_log="$TMPDIR_TEST/tm-dry-curl.log"; : > "$curl_log"
 
     before="$(find "$fx/var/lib/splunk" | sort)"
-    out="$(PATH="$fakebin:$PATH" FAKE_CURL_LOG="$curl_log" \
+    # §3A TM5: standalone semantics - empty probe stub -> unknown verdict.
+    local probe_stub="$TMPDIR_TEST/tm29-probe.json"; : > "$probe_stub"
+    out="$(PATH="$fakebin:$PATH" FAKE_CURL_LOG="$curl_log" BUCKET_ROLLER_CLUSTER_PROBE_FILE="$probe_stub" \
         "$CLI" --test-mode --dry-run --yes -i testidx \
         --splunk-home "$fx" --hec-url https://splunk.example.com:8088 --hec-token t \
         --log-file "$TMPDIR_TEST/tm-dry.log" --lock-file "$TMPDIR_TEST/tm-dry.lock" 2>&1)"
@@ -1558,6 +1565,9 @@ test_testmode_seeding_e2e() {
     local fx fakebin curl_log splunk_log su_log out rc n
     fx="$(build_fixture)"
     mkdir -p "$fx/var/lib/splunk/testidx/db"
+    # §3A TM5: standalone semantics (online seeding, NEVER stop/start) - the
+    # empty probe stub keeps the guard verdict inconclusive (unknown).
+    local probe_stub="$TMPDIR_TEST/tm30-probe.json"; : > "$probe_stub"
     fakebin="$TMPDIR_TEST/tm-seed-bin"
     mkdir -p "$fakebin"
 
@@ -1628,6 +1638,7 @@ SPLUNK_EOF
         FAKE_CURL_LOG="$curl_log" FAKE_HTTP_CODE=200 \
         FAKE_SPLUNK_LOG_FILE="$splunk_log" FAKE_SU_LOG="$su_log" \
         FAKE_ROLL_HOME="$fx" FAKE_ROLL_LOG="$roll_log" \
+        BUCKET_ROLLER_CLUSTER_PROBE_FILE="$probe_stub" \
         "$CLI" --test-mode --yes -i testidx --test-buckets 2 --test-events 5 --roll-wait 1 \
         --splunk-home "$fx" --hec-url https://splunk.example.com:8088 --hec-token t \
         --log-file "$TMPDIR_TEST/tm-seed.log" --lock-file "$TMPDIR_TEST/tm-seed.lock" 2>&1)"
@@ -1658,6 +1669,7 @@ SPLUNK_EOF
     : > "$curl_log"
     out="$(printf 'no\n' | PATH="$fakebin:$PATH" FAKE_CURL_LOG="$curl_log" FAKE_HTTP_CODE=200 \
         FAKE_SPLUNK_LOG_FILE="$splunk_log" FAKE_SU_LOG="$su_log" \
+        BUCKET_ROLLER_CLUSTER_PROBE_FILE="$probe_stub" \
         "$CLI" --test-mode -i testidx --splunk-home "$fx" \
         --hec-url https://splunk.example.com:8088 --hec-token t \
         --log-file "$TMPDIR_TEST/tm-seed2.log" --lock-file "$TMPDIR_TEST/tm-seed2.lock" 2>&1)"
@@ -4585,6 +4597,116 @@ PYEOF
 }
 
 run_test "71. v3.0.9 browser-E2E data layer: _parse_evt_time boundaries (list/UTC/epoch/ISO-offset/None) + group_runs None-start reverse-input ordering" test_browser_e2e_v309
+
+# ----------------------------------------------------------------------------
+# Test 72: v3.1.0 §3A test-mode fixtures on cluster members (M3 dry-run plan
+# + TM1 loud banner) and --cleanup-fixtures filter logic (TM4), hermetic.
+# Clustered verdict via the guard's BUCKET_ROLLER_CLUSTER_PROBE_FILE hook;
+# standalone verdict = no hook (unknown) -> v2.4.0 semantics unchanged (TM5).
+# ----------------------------------------------------------------------------
+test_v310_fixtures_hermetic() {
+    local fx app out rc before after
+    fx="$(build_fixture)"
+    app="$TMPDIR_TEST/m3-app"; mkdir -p "$app/state/fixtures"
+
+    # --- A: clustered verdict -> M3 dry-run plan, zero writes -------------
+    printf '{"cluster_name":"hermetic","master_guid":"%s"}\n' "$FIXTURE_GUID" > "$TMPDIR_TEST/m3-probe.json"
+    before="$(find "$fx/var/lib/splunk" | sort)"
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$TMPDIR_TEST/m3-probe.json" \
+        BUCKET_ROLLER_HOME="$app" BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$TMPDIR_TEST/m3-spool-a" \
+        "$CLI" --test-mode --dry-run --yes -i main \
+        --splunk-home "$fx" --log-file "$TMPDIR_TEST/m3-a.log" --lock-file "$TMPDIR_TEST/m3-a.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  clustered test-mode dry-run exit %d\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
+    after="$(find "$fx/var/lib/splunk" | sort)"
+    assert_eq "$after" "$before" "M3 dry-run changed the tree" || return 1
+    printf '%s' "$out" | grep -q 'M3 fixture plan' || { printf '  no M3 plan line\n' >&2; return 1; }
+    printf '%s' "$out" | grep -q 'BRIEF SPLUNKD STOP IS REQUIRED' || { printf '  TM1 loud banner missing\n' >&2; return 1; }
+    # both distinct-range sources named, newest range first
+    printf '%s' "$out" | grep -q "db_1600000600_1600000200_2_.*db_1600000000_1599999600_1" \
+        || { printf '  plan did not list sources newest-first\n' >&2; return 1; }
+
+    # --- B: standalone/unknown verdict keeps the v2.4.0 seed plan (TM5) ---
+    # The harness exports a "clustered" probe stub globally; an EMPTY stub is
+    # inconclusive -> unknown -> the v2.4.0 online path.
+    : > "$TMPDIR_TEST/m3-probe-empty.json"
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$TMPDIR_TEST/m3-probe-empty.json" \
+        BUCKET_ROLLER_HOME="$app" BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$TMPDIR_TEST/m3-spool-b" \
+        "$CLI" --test-mode --dry-run --yes -i main \
+        --splunk-home "$fx" --log-file "$TMPDIR_TEST/m3-b.log" --lock-file "$TMPDIR_TEST/m3-b.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  standalone dry-run exit %d\n' "$rc" >&2; return 1; }
+    printf '%s' "$out" | grep -q '\[dry-run\] seed plan' || { printf '  standalone seed-plan wording changed (TM5)\n' >&2; return 1; }
+    if printf '%s' "$out" | grep -q 'M3 fixture plan'; then
+        printf '  M3 plan leaked onto a standalone verdict\n' >&2; return 1
+    fi
+
+    # --- C: --cleanup-fixtures dry-run filter logic (fabricated manifest) -
+    cat > "$app/state/fixtures/manifest.ndjson" <<EOF
+{"ts":1,"run_id":"r1","index":"main","source_dir":"db_1600000600_1600000200_2_${FIXTURE_GUID}","dir_new":"db_1700000000_1699999600_1234","expected_count":5,"earliest":1699999600,"latest":1700000000,"node_guid":"${FIXTURE_GUID}"}
+{"ts":2,"run_id":"r1","index":"main","source_dir":"db_x","dir_new":"db_1700000100_1699999700_5678_${FIXTURE_GUID}","expected_count":3,"earliest":1699999700,"latest":1700000100,"node_guid":"${FIXTURE_GUID}"}
+{"ts":3,"run_id":"r1","index":"nosuchidx","source_dir":"db_x","dir_new":"db_1700000200_1699999800_9999","expected_count":1,"earliest":1699999800,"latest":1700000200,"node_guid":"${FIXTURE_GUID}"}
+EOF
+    mkdir -p "$fx/var/lib/splunk/main/db/db_1700000000_1699999600_1234"  # the deletable one exists
+    : > "$TMPDIR_TEST/m3-c.log"
+    out="$(BUCKET_ROLLER_HOME="$app" BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$TMPDIR_TEST/m3-spool-c" \
+        "$CLI" --cleanup-fixtures --dry-run --yes \
+        --splunk-home "$fx" --log-file "$TMPDIR_TEST/m3-c.log" --lock-file "$TMPDIR_TEST/m3-c.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  cleanup dry-run exit %d\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
+    grep -q 'would delete 1 fixture dir' "$TMPDIR_TEST/m3-c.log" \
+        || { printf '  want exactly 1 deletable fixture\n' >&2; return 1; }
+    grep -q "main:db_1700000100_1699999700_5678_${FIXTURE_GUID} (already renamed - migrated bucket, kept)" "$TMPDIR_TEST/m3-c.log" \
+        || { printf '  GUID-suffixed (renamed) dir not kept\n' >&2; return 1; }
+    grep -q 'nosuchidx:db_1700000200_1699999800_9999 (index dir absent, kept)' "$TMPDIR_TEST/m3-c.log" \
+        || { printf '  absent-index entry not kept\n' >&2; return 1; }
+    [[ -d "$fx/var/lib/splunk/main/db/db_1700000000_1699999600_1234" ]] \
+        || { printf '  dry-run deleted a fixture dir\n' >&2; return 1; }
+
+    # --- D: scope -i filtering (out-of-scope entries never surface) -------
+    : > "$TMPDIR_TEST/m3-d.log"
+    out="$(BUCKET_ROLLER_HOME="$app" BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$TMPDIR_TEST/m3-spool-d" \
+        "$CLI" --cleanup-fixtures --dry-run --yes -i main \
+        --splunk-home "$fx" --log-file "$TMPDIR_TEST/m3-d.log" --lock-file "$TMPDIR_TEST/m3-d.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  scoped cleanup dry-run exit %d\n' "$rc" >&2; return 1; }
+    if grep -q 'nosuchidx' "$TMPDIR_TEST/m3-d.log"; then
+        printf '  out-of-scope entry leaked\n' >&2; return 1
+    fi
+
+    # --- E: mutex --cleanup-fixtures + --test-mode = usage error ----------
+    out="$("$CLI" --cleanup-fixtures --test-mode -i main --splunk-home "$fx" \
+        --log-file "$TMPDIR_TEST/m3-e.log" --lock-file "$TMPDIR_TEST/m3-e.lock" </dev/null 2>&1)"
+    rc=$?
+    [[ $rc -eq 2 ]] || { printf '  mutex exit %d (want 2)\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
+
+    # --- F: no manifest = honest nothing-to-clean --------------------------
+    rm -f "$app/state/fixtures/manifest.ndjson"
+    out="$(BUCKET_ROLLER_HOME="$app" BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$TMPDIR_TEST/m3-spool-f" \
+        "$CLI" --cleanup-fixtures --dry-run --yes \
+        --splunk-home "$fx" --log-file "$TMPDIR_TEST/m3-f.log" --lock-file "$TMPDIR_TEST/m3-f.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  no-manifest cleanup exit %d\n' "$rc" >&2; return 1; }
+    printf '%s' "$out" | grep -q 'No fixture manifest' || { printf '  no-manifest message missing\n' >&2; return 1; }
+
+    # --- G: amended mutex - clustered member + --as-root is NOT refused ----
+    # (the M3 stop window needs the same privileges as REAL runs). The run
+    # proceeds past the mutex and dies LATER, honestly: no session key ->
+    # expected_count cannot be captured -> TM2 loud failure (rc 1, never 2).
+    out="$(BUCKET_ROLLER_CLUSTER_PROBE_FILE="$TMPDIR_TEST/m3-probe.json" \
+        BUCKET_ROLLER_HOME="$app" BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$TMPDIR_TEST/m3-spool-g" \
+        "$CLI" --test-mode --as-root --yes -i main \
+        --splunk-home "$fx" --log-file "$TMPDIR_TEST/m3-g.log" --lock-file "$TMPDIR_TEST/m3-g.lock" </dev/null 2>&1)"
+    rc=$?
+    if [[ $rc -eq 2 ]] || printf '%s' "$out" | grep -qi 'mutually exclusive'; then
+        printf '  clustered+as-root hit the OLD mutex (exit %d)\noutput:\n%s\n' "$rc" "$out" >&2
+        return 1
+    fi
+    printf '%s' "$out" | grep -q 'expected_count' || { printf '  no TM2 expected_count failure line\noutput:\n%s\n' "$out" >&2; return 1; }
+    return 0
+}
+
+run_test "72. v3.1.0 §3A fixtures hermetic: M3 dry-run plan (clustered verdict via probe hook) + standalone unchanged + --cleanup-fixtures filter/scope/mutex/no-manifest" test_v310_fixtures_hermetic
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

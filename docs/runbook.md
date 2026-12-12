@@ -231,6 +231,37 @@ webapp — or query the indexes directly
 
 ---
 
+## 6a. Fixture rehearsal cycle (cluster members, v3.1.0 §3A)
+
+On a cluster member splunkd natively writes GUID-suffixed warm buckets, so
+test fixtures cannot be seeded online there. The rehearsal cycle:
+
+1. **Create a throwaway clustered index** (manager-side + `splunk apply
+   cluster-bundle`; verify presence on EVERY peer — a bare CM
+   `POST /services/data/indexes` yields a CM-local repFactor=0 index the
+   peers never see).
+2. **Generate fixtures:** `bucket-roller --test-mode --dry-run -i <idx>`
+   (plan), then `bucket-roller --test-mode -i <idx>`. On the member this
+   runs the M3 path: source bucket(s) chosen (or seeded), `expected_count`
+   captured via dbinspect in an authenticated window FIRST (no session =
+   loud failure — counts are never fabricated), brief verified splunkd stop,
+   copy to fresh no-GUID names, start, verify. Each fixture is audited as a
+   `fixture_bucket` event + recorded in `<app>/state/fixtures/manifest.ndjson`.
+3. **Dry run:** `bucket-roller --dry-run -i <idx>` — the fixtures must be
+   listed as migration candidates (0 candidates = something is off; stop).
+4. **REAL scoped migration:** `bucket-roller -i <idx> --auth KEY` (or the
+   service user's cached login). The rename registers `verify_target` audit
+   records; the scheduled verification stanzas (≤5 min cron, or the CLI
+   `bucket-roller --verify`, or the app's "Run verification now") land
+   `verify_placement` / `verify_count` / `verify_verdict` records in
+   `bucket_roller_snapshot`: ≥2 indexers per fixture + post-replication
+   count == manifest `expected_count`.
+5. **Cleanup:** `bucket-roller --cleanup-fixtures -i <idx>` (verified stop
+   window; deletes only recorded legacy-named fixture dirs; renamed dirs are
+   kept and reported). Test events age out with the throwaway index.
+
+---
+
 ## 7. Recovery quick reference
 
 | Symptom | Action |
