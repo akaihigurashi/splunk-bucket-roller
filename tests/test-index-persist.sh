@@ -340,6 +340,8 @@ function loadScreen(path, extra) {
         s.migrated += Number(r.migrated) || 0; s.pendingBytes += Number(r.pending_bytes) || 0; s.migratedBytes += Number(r.migrated_bytes) || 0; }); return s; } };
   ctx.window.BR = { esc: (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])) };
   ctx.window.CalScene = { countUps() {}, audit() {} };
+  // v3.1.0 §6.9: screens register their live poll with the shell controller
+  ctx.window.BRShell = { poll() {}, stopPoll() {} };
   vm.runInNewContext(src, ctx);
   return ctx.window.BRScreens;
 }
@@ -351,8 +353,9 @@ function loadScreen(path, extra) {
   const hhtml = h.render(hs);
   if (!hhtml.includes("INDEX")) throw new Error("history missing INDEX source badge");
   // run rows are built by init() into #tbody - capture them
+  // (v3.1.0 §6.9: init() also applies the level filter via querySelectorAll)
   const rows = [];
-  const tbody = { appendChild: (tr) => rows.push(tr) };
+  const tbody = { appendChild: (tr) => rows.push(tr), querySelectorAll: () => [] };
   const hroot = { querySelector: (sel) => (sel === "#tbody" ? tbody : null), querySelectorAll: () => [] };
   h.init(hroot, hs);
   const rowHtml = rows.map((r) => r._html || "").join("\n");

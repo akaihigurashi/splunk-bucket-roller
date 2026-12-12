@@ -116,3 +116,157 @@ ul.tech code{font-family:var(--mono);font-size:14px;color:var(--brand-text)}
   background:rgba(216,35,42,.06)}
 .force-row input{margin-top:3px;accent-color:#d8232a}
 .force-row b{color:#d8232a;letter-spacing:.04em}
+
+/* ============================================================================
+   v3.1.0 §6/§6A - Proofs, Management Record, restart lifecycle states.
+   Adapted from the APPROVED mockups (/tmp/opencode/mockups/{management,
+   restart}-v310.html) into the existing webapp architecture: mockup .okbit/
+   .warnbit/.badbit land as .okv/.warnv/.badv in the app's warn language
+   (ember warn / #7fc97f ok / #e0666b err - the same family app.css chips
+   already use); one red CTA per view stays intact (.btn.ember only).
+   ========================================================================== */
+
+/* ---------- shared: verdict bits + CTA row + filter selects ---------- */
+.okv{color:#7fc97f} .warnv{color:var(--ember)} .badv{color:#e0666b}
+.ctarow{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:20px}
+.ctarow .hint{margin-top:0;max-width:64ch}
+.frow select{font-family:var(--mono);font-size:13px;color:var(--ink);letter-spacing:.04em;
+  background:rgba(8,3,7,.55);border:1px solid rgba(194,179,191,.22);border-radius:9px;
+  padding:6px 10px;cursor:pointer}
+.frow select:focus-visible{outline:2px solid var(--brand-text);outline-offset:2px}
+
+/* ---------- proofs (§6.1 KPI row + per-bucket table) ---------- */
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin:2px 0 6px}
+.kpis .kpi{padding:18px 20px}
+.kpis .kpi .n{font-size:40px;font-weight:700;letter-spacing:-.03em;line-height:1;
+  font-variant-numeric:tabular-nums}
+.kpis .kpi .n .of{font-size:20px;color:var(--dim);font-weight:400}
+.kpis .kpi .l{font-size:13px;color:var(--dim);letter-spacing:.13em;margin-top:8px;
+  text-transform:uppercase}
+.kpis .kpi .sub{font-size:13px;color:var(--dim);margin-top:8px;line-height:18px}
+.kpis .kpi .sub b{color:var(--ink)}
+table.runs.proofs td{vertical-align:top;white-space:normal}
+table.runs.proofs td:first-child{max-width:260px;word-break:break-all;white-space:normal}
+.peer{display:inline-block;border:1px solid #2c4a6b;color:#9ecbff;border-radius:6px;
+  padding:1px 7px;font-size:13px;margin:0 4px 3px 0}
+.twoof{font-size:13px;color:var(--dim);margin-top:2px}
+
+/* ---------- management record (§6.2 document) ---------- */
+.crumb{font-size:13px;color:var(--dim);letter-spacing:.03em}
+.crumb b{color:var(--ink);font-weight:600}
+.doc{background:linear-gradient(180deg,rgba(58,16,48,.78),rgba(20,8,18,.84));
+  border:1px solid rgba(194,179,191,.14);border-radius:20px;padding:26px 30px;
+  box-shadow:0 24px 60px rgba(6,2,6,.5),inset 0 1px 0 rgba(255,255,255,.06)}
+.doc h3{font-size:18px;font-weight:700;letter-spacing:-.01em}
+.doc .rid{font-size:13px;color:var(--dim);margin-top:5px}
+.doc .meta{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 22px;margin:18px 0 6px;
+  font-size:13px;color:var(--muted)}
+.doc .meta>div>span{display:block;font-size:13px;letter-spacing:.13em;color:var(--dim);
+  text-transform:uppercase;margin-bottom:3px}
+.numsec{border-top:1px solid rgba(194,179,191,.12);margin-top:16px;padding-top:12px}
+.numsec .t{font-size:13px;letter-spacing:.15em;color:var(--dim);text-transform:uppercase}
+.numsec .v{font-size:14px;margin-top:7px;line-height:1.6;color:var(--muted)}
+.numsec .v b{color:var(--ink)}
+.numsec table.runs{margin-top:8px;font-size:13px}
+.numsec table.runs th{position:static;background:transparent}
+.spline{margin-top:18px;background:rgba(8,3,7,.65);border:1px solid rgba(194,179,191,.14);
+  border-radius:10px;padding:10px 14px;font-size:13px;color:var(--brand-text);
+  overflow-x:auto;white-space:nowrap}
+
+/* ---------- restart state 1: impact dialog (§6A.6) ---------- */
+.scrim{position:fixed;inset:0;z-index:60;background:rgba(20,6,16,.72);
+  backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);
+  display:flex;align-items:center;justify-content:center;padding:34px}
+.dialog{background:linear-gradient(180deg,#4a1640,#3a1030);border:1px solid #7a2c63;
+  border-radius:16px;padding:26px 30px;max-width:580px;
+  box-shadow:0 18px 50px rgba(0,0,0,.45)}
+.dialog h3{font-size:18px;font-weight:700}
+.dialog .rid{font-size:13px;color:var(--dim);margin:5px 0 14px}
+.impact{list-style:none;font-size:14px;line-height:1.9;color:var(--muted)}
+.impact li{padding-left:16px;position:relative}
+.impact li::before{content:"▪";position:absolute;left:0;color:var(--accent)}
+.impact b{color:var(--ink)}
+.impact li.forcewarn b{color:#e0666b}
+
+/* ---------- restart state 2: banner + dimmed last-known state (§6A.5) ---------- */
+#brbanner{position:fixed;left:0;right:0;top:64px;z-index:19;
+  border-bottom:1px solid #6b5320;background:linear-gradient(180deg,#4a3a1c,#3d2f16);
+  padding:14px 24px;display:flex;gap:16px;align-items:center}
+#brbanner .dot{width:12px;height:12px;border-radius:50%;background:#e0a53c;flex:none;
+  animation:brpulse 1.2s infinite}
+@keyframes brpulse{50%{opacity:.35}}
+#brbanner .t{font-size:14.5px;font-weight:700;color:var(--ink)}
+#brbanner .t .mono{font-weight:400;color:#e6d3b8}
+#brbanner .s{font-size:13px;color:#e6d3b8;margin-top:4px;line-height:1.55}
+#brbanner .s b{color:var(--ink)}
+.dimmed{opacity:.45}
+@media (prefers-reduced-motion: reduce){#brbanner .dot{animation:none}}
+
+/* ---------- nav poll stamp (§6.9) ---------- */
+.livestamp{font-family:var(--mono);font-size:13px;color:var(--dim);letter-spacing:.06em;
+  white-space:nowrap}
+.livestamp.ok{color:var(--muted)}
+.livestamp.warn{color:var(--ember)}
+
+/* ---------- restart state 3: overview catch-up card (§6A.6) ---------- */
+/* fixed card over the void art (the mockup's state-3 surface is "top of
+   Overview"); z above the .st art cards, own opaque scrim so it reads as the
+   hero of the recovery moment. Ghost actions only - zero primary CTA. */
+#catchup{position:fixed;left:50%;top:76px;transform:translateX(-50%);z-index:9;
+  width:min(780px,calc(100vw - 112px));
+  background:linear-gradient(180deg,rgba(69,21,56,.96),rgba(43,13,36,.97));
+  border:1px solid rgba(194,179,191,.2);border-radius:16px;padding:18px 22px;
+  box-shadow:0 24px 60px rgba(6,2,6,.55)}
+#catchup h1{font-size:16px;font-weight:700;letter-spacing:-.01em}
+#catchup h1 .chip{vertical-align:2px}
+.kvgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:14px}
+.kvgrid .c{background:rgba(30,12,27,.7);border:1px solid rgba(194,179,191,.14);
+  border-radius:10px;padding:10px 14px}
+.kvgrid .c b{font-size:21px;display:block;font-variant-numeric:tabular-nums}
+.kvgrid .c span{font-size:13px;letter-spacing:.12em;color:var(--dim);text-transform:uppercase}
+#catchup .downband{margin-top:12px}
+#catchup .ctarow{margin-top:14px}
+
+/* ---------- restart state 4: lifecycle stepper + downtime band (§6A.7) ---------- */
+.tl{display:flex;gap:0;margin:14px 0 6px;font-size:13px}
+.tl .step{flex:1;border-top:3px solid rgba(194,179,191,.18);padding-top:8px;min-width:0}
+.tl .step.done{border-color:#2c5a2c}
+.tl .step.active{border-color:var(--ember)}
+.tl .step.down{border-color:#7a2c30}
+.tl .step b{display:block;font-size:13px;color:var(--ink);font-weight:600}
+.tl .step span{color:var(--dim);display:block;margin-top:3px;line-height:1.45;
+  word-break:break-word}
+.downband{background:#3a1220;border:1px solid #7a2c30;border-radius:10px;
+  padding:10px 14px;font-size:13px;color:var(--muted);margin-top:10px;line-height:1.55}
+.downband b{color:var(--ink)}
+.bandbar{height:6px;border-radius:4px;background:rgba(194,179,191,.12);overflow:hidden;
+  margin-top:8px}
+.bandbar i{display:block;height:100%;border-radius:4px;
+  background:linear-gradient(90deg,#7a2c30,var(--ember))}
+
+/* ---------- history: run-id -> management record link (§6.2) ---------- */
+a.rec-link{color:var(--ink);text-decoration:none;border-bottom:1px dotted rgba(205,184,200,.4)}
+a.rec-link:hover{color:var(--brand-text);border-bottom-style:solid}
+
+/* ---------- print: the Management Record as a paper document ----------
+   Brand paper mode (Brand Book tokens): snow ground, granite-950 text,
+   surface-2 table heads, line borders. Chrome (nav/banner/CTAs/scene) goes;
+   the record keeps every number - it is the audit document. */
+@media print{
+  body{background:#faf8f7;color:#1e0f1c;overflow:visible}
+  #nav,#brbanner,.no-print,.ctarow,.crumb,.foot,.livestamp,
+  #stage,#trails,.neb{display:none!important}
+  .wrap{padding:0;min-height:0}
+  .panel,.doc{background:#fff;border:1px solid #e3d8e0;box-shadow:none;
+    backdrop-filter:none;-webkit-backdrop-filter:none;animation:none}
+  .doc h3,.numsec .v b,.kvgrid .c b{color:#1e0f1c}
+  .doc .meta,.numsec .v,.hero p,.hint{color:#5f5360}
+  .numsec{border-top-color:#e3d8e0}
+  table.runs th{background:#f6f1f5;color:#5f5360;border-bottom-color:#e3d8e0}
+  table.runs td{color:#1e0f1c;border-bottom-color:#f0ebee}
+  .spline{background:#f6f1f5;border-color:#e3d8e0;color:#1e0f1c}
+  .chip,.peer,.pill{border-color:#e3d8e0}
+  .okv{color:#1d7348} .warnv{color:#94530a} .badv{color:#b31a20}
+  .dim{color:#5f5360} .mono{color:inherit}
+  a{color:#1e0f1c;text-decoration:none}
+}

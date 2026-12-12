@@ -151,6 +151,13 @@ LAST_EVENT_KEY=""       # v3.1.0: event key of the most recent record_dispatch
 LAST_REST_RC=1          # v3.1.0: keyed-REST attempt verdict of most recent dispatch
 ONESHOT_FORCE=0         # v3.1.0: channel hint - 1 = deliver via oneshot only
                          # (set by the oneshot_send_event compat wrapper)
+# v3.1.0 §6A (restart lifecycle visibility): the CLI persists ONE NDJSON line
+# per lifecycle transition to <app>/state/lifecycle.ndjson (env
+# BUCKET_ROLLER_LIFECYCLE_FILE overrides - harness hook). The transitions that
+# matter ALSO land as spool-first index records (§6A.8, riding the §1 delivery
+# machinery) under the anchor action names §6A.2 fixes: restart_begin /
+# recovery_observed / drain_complete / verify_cycle. The UI stepper is
+# rebuildable from either source after a crash - never from memory.
 # v3.1.0 §4 (NEW-2 fix): TLS options for the KEYED REST ingest channel.
 # Default: system CAs. rest_ca_bundle=<path> / rest_insecure=true are explicit
 # operator choices (conf key + BUCKET_ROLLER_REST_* env; no flag - the config
@@ -277,6 +284,10 @@ on_exit() {
         if splunk_start_now; then
             SPLUNK_STARTED=1
             log INFO splunk_start "Splunk restarted after incomplete run; service restored"
+            # v3.1.0 §6A.2 anchor: the trap-path restore CLOSES the downtime
+            # band too - otherwise a failed run's restart_begin never gets its
+            # recovery_observed pair and the UI band would stay open forever.
+            lifecycle_transition recovering "trap-path service restore; run ended before start" recovery_observed
         else
             if [[ "$AS_ROOT" -eq 1 ]]; then
                 log ERROR splunk_start "could NOT restart Splunk automatically - start it manually: systemctl start $(splunk_service_unit)"
@@ -474,6 +485,45 @@ dispatch_payload() {
     PENDING_GROUPS+=("${tidx}|${st}")
 }
 
+# ----------------------------------------------------------------------------
+# v3.1.0 §6A RESTART LIFECYCLE VISIBILITY (user requirement 2026-12-12: "we
+# need a handling for the reboots - right now it just happens and I don't see
+# anything on the UI").
+#
+# §6A.1 STATE FILE: one fixed-shape NDJSON line per transition -
+#   {"ts":<epoch>,"run_id":"<id>","state":"<state>","detail":"<text>"}
+# written by the CLI itself: the process that owns the stop/start window is NOT
+# a child of splunkd (detached worker spawn / operator shell), so it SURVIVES
+# the splunkd restart it performs. Lab validation of the OS-level survival
+# claim is §8 test 8.6 (orchestrator); if it ever fails, the index records
+# below still carry the whole stepper (§6A.2 rebuildability).
+# §6A.2 INDEX RECORDS: transitions that matter ALSO land as spool-first audit
+# records (§1 rules - log() -> ingest_log_event -> record_dispatch) under the
+# anchor action names restart_begin / recovery_observed / drain_complete /
+# verify_cycle, so the stepper is REBUILDABLE from the indexes after any crash.
+# §6A.3 DOWNTIME BAND: restart_begin -> recovery_observed timestamps persist in
+# BOTH sources; the UI renders the splunkd-down interval to scale.
+# Dry runs never announce a lifecycle (nothing restarts; previews stay quiet).
+# ----------------------------------------------------------------------------
+
+# lifecycle_transition STATE DETAIL [ACTION]
+# ACTION defaults to "lifecycle"; §6A.2 anchors pass their name. NEVER fails
+# the run over visibility plumbing (state file AND record are best effort).
+lifecycle_transition() {
+    local state="$1" detail="${2:-}" action="${3:-lifecycle}" f ts safe_detail
+    [[ "${DRY_RUN:-0}" -eq 1 ]] && return 0
+    f="${BUCKET_ROLLER_LIFECYCLE_FILE:-$APP_ROOT/state/lifecycle.ndjson}"
+    ts="$(date +%s)"
+    # detail is single-line and quote/backslash-free: the fixed NDJSON shape is
+    # a UI parser dependency (same discipline as the fixtures manifest).
+    safe_detail="${detail//\"/}"
+    safe_detail="${safe_detail//\\/}"
+    mkdir -p "$(dirname "$f")" 2>/dev/null || true
+    ( printf '{"ts":%s,"run_id":"%s","state":"%s","detail":"%s"}\n' \
+        "$ts" "${RUN_ID:-}" "$state" "$safe_detail" >> "$f" ) 2>/dev/null || true
+    log INFO "$action" "lifecycle state=${state}${detail:+; ${detail}}"
+}
+
 # v3.1.0 §3.6: ONE-SHOT VERIFICATION PASS (CLI `bucket-roller --verify [index=...]`).
 # Same logic as the scheduled stanzas, manual trigger, AUDITED LIKE EVERY ACTION:
 # br_verify.py computes the three record kinds from the registered verify_target
@@ -584,6 +634,9 @@ verify_dispatch_trigger() {
     else
         log INFO verify_dispatch "immediate verification kick: dispatched [${ok_names}] right after run_end (cron cycle is the backstop)."
     fi
+    # v3.1.0 §6A.2 anchor: the kick itself is audited (verify_cycle) so the UI
+    # stepper shows the verification hand-off - honest partial state included.
+    lifecycle_transition verifying "verification kick: dispatched [${ok_names:-none}] refused [${fail_names:-none}]; cron <=5 min is the backstop" verify_cycle
 }
 
 # rest_deliver_attempt PAYLOAD TIDX ST -> rc 0 when the keyed receivers/simple
@@ -3496,6 +3549,9 @@ for b in pb:
     # what verification and the manifest use (no re-derivation anywhere).
     local created=0 failed_copies=0 dst_name cand_local
     local -a dst_names=()
+    # v3.1.0 §6A.2 anchors: the fixture window IS a restart window - audited
+    # like every other splunkd-down interval (downtime band §6A.3).
+    lifecycle_transition restarting "M3 fixture stop window (index ${idx})" restart_begin
     stop_splunk
     for (( i=0; i<${#src_names[@]}; i++ )); do
         cand_local="$(m3_free_localid "${src_latest[$i]}" "${src_earliest[$i]}")"
@@ -3512,6 +3568,7 @@ for b in pb:
         fi
     done
     start_splunk
+    lifecycle_transition recovering "M3 fixture window closed; splunkd back up" recovery_observed
 
     # (4) verify the dirs exist AFTER start (never claim an unverified state).
     local missing=0
@@ -3659,6 +3716,9 @@ run_cleanup_fixtures() {
     # VERIFIED STOP window (same machinery REAL runs use; on_exit restarts
     # splunk on any failure path).
     local deleted=0 failed=0 p
+    # v3.1.0 §6A.2 anchors: the cleanup window IS a restart window - audited
+    # like every other splunkd-down interval (downtime band §6A.3).
+    lifecycle_transition restarting "fixture cleanup stop window" restart_begin
     stop_splunk
     for (( i=0; i<n; i++ )); do
         p="$SPLUNK_DB/${c_idx[$i]}/db/${c_name[$i]}"
@@ -3676,6 +3736,7 @@ run_cleanup_fixtures() {
         fi
     done
     start_splunk
+    lifecycle_transition recovering "fixture cleanup window closed; splunkd back up" recovery_observed
 
     # verify gone + audit records (one fixture_cleanup per deletion attempt).
     for (( i=0; i<n; i++ )); do
@@ -3948,6 +4009,9 @@ main() {
     if [[ $TEST_MODE -eq 1 ]]; then hec_extra test_mode true; fi
     log INFO run_start "${SCRIPT_NAME} v${SCRIPT_VERSION} starting; run id: ${RUN_ID}; dry_run=${DRY_RUN}; as_root=${AS_ROOT}; user=${OPERATOR}; requested_via=${REQUESTED_VIA}${JOB_ID:+; job_id=${JOB_ID}}"
     HEC_EVENT_EXTRA=""
+    # v3.1.0 §6A.1: lifecycle "running" (the DRY_RUN guard lives inside
+    # lifecycle_transition - previews never announce a lifecycle).
+    lifecycle_transition running "run accepted; index selection next"
 
     # Fail fast if another run is in progress.
     acquire_lock
@@ -4120,6 +4184,8 @@ main() {
     fi
 
     # Phase 2: stop Splunk, read GUID, rename, chown, start Splunk
+    # v3.1.0 §6A.2 anchor: restart_begin opens the downtime band (§6A.3).
+    lifecycle_transition restarting "pre-rename stop window; splunkd down from here" restart_begin
     stop_splunk
 
     local guid=""
@@ -4156,12 +4222,17 @@ main() {
 
     echo -e "${GREEN}${BOLD}Processing complete.${NC}"
     start_splunk
+    # v3.1.0 §6A.2 anchor: recovery_observed closes the downtime band (§6A.3).
+    lifecycle_transition recovering "splunkd back up; rename window closed" recovery_observed
 
     # v3.1.0 §1.2: FIRST confirmation pass after the restart - records whose
     # immediate attempt already landed (or that the warm-up window still holds)
     # are read back by event key; confirmed records leave the spool here, so
     # the drains below only re-POST what is genuinely unconfirmed.
     confirm_pending_records
+
+    # v3.1.0 §6A.1: lifecycle "draining" - the durable spool re-delivers.
+    lifecycle_transition draining "re-delivering unconfirmed records from the durable spool"
 
     # v2.2.0: drain the HEC spool on the NORMAL path only (never inside the
     # failure trap's fast path): events spooled during the stopped window are
@@ -4173,6 +4244,9 @@ main() {
     # target index/sourcetype).
     oneshot_spool_drain
     oneshot_spool_drain "${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot_snapshot.ndjson" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
+    # v3.1.0 §6A.2 anchor: drain_complete - the spool re-delivery phase is over;
+    # the run moves to "verifying" (the kick follows run_end).
+    lifecycle_transition verifying "spool drains complete; verification kick follows run_end" drain_complete
 
     # v3.0.4 event-count audit POST + reconciliation (read-only; Splunk is
     # back up). Same ranges as PRE; reconcile turns the two counts into the
@@ -4301,6 +4375,9 @@ print(f(r.get("events_before")), f(r.get("events_after")), f(r.get("delta")), r.
     fi
     HEC_EVENT_EXTRA=""
     RUN_END_LOGGED=1
+    # v3.1.0 §6A.1: lifecycle "complete" - the run's state machine is done;
+    # verification verdicts land later (scheduled stanza / CLI / UI button).
+    lifecycle_transition complete "run_end recorded; verification verdicts follow on schedule"
     # v3.1.0 §3.2: "immediately after run_end" - best-effort kick of the two
     # verification schedules (cron <=5 min is the backstop; honest partial
     # state is logged). BEFORE the final hygiene pass below, so the kick's own

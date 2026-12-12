@@ -38,6 +38,19 @@ DRY_PREVIEW_RE = re.compile(r"outcome=dry_run_preview|DRY RUN preview complete")
 # event_audit_tail (unavailable != 0 - never a fabricated zero).
 EVENT_COUNT_RE = re.compile(r"index=(\S+) events_before=(\S+) events_after=(\S+) delta=(\S+) verdict=(\w+)(?:; run_id=(\S+))?")
 EVENT_AUDIT_RE = re.compile(r"event_audit=(\w+)")
+# v3.1.0 §6.2/§6A: the Management Record reads per-run provenance + delivery
+# accounting straight from the run records (ADDITIVE keys - existing consumers
+# ignore them). delivery = the run_end §1.3 tokens (index_delivered= is the
+# CONFIRMED-landings-only count); provenance = the run_start v2.2.0 additive
+# event keys (user / requested_via / job_id). None = token absent (a pre-
+# v3.1.0 run) - NEVER a fabricated zero.
+DELIVERED_RE = re.compile(r"index_delivered=(\d+)")
+SPOOLED_RE = re.compile(r"index_spooled=(\d+)")
+DRAINED_RE = re.compile(r"index_drained=(\d+)")
+UNCONFIRMED_RE = re.compile(r"index_unconfirmed=(\d+)")
+USER_RE = re.compile(r"(?<![A-Za-z0-9_])user=([^;]+)")
+VIA_RE = re.compile(r"requested_via=([^;]+)")
+JOB_ID_TOK_RE = re.compile(r"job_id=(\S+)")
 LEGACY_PREFIX_RE = re.compile(r"^(db|rb|tb)_")
 GUID_DIR_RE = re.compile(r"_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 
@@ -123,12 +136,20 @@ def group_runs(lines, now=None, window_days=30):
             if open_run:
                 runs.append(_close(open_run))
             md = DRY_RUN_FLAG_RE.search(msg)   # v3.0.4: mode from run_start
+            # v3.1.0 §6.2: provenance tokens (additive; None when absent).
+            mu = USER_RE.search(msg)
+            mv = VIA_RE.search(msg)
+            mj = JOB_ID_TOK_RE.search(msg)
             open_run = {"run_id": m.group(1), "start": ts, "end": None,
                         "exit": None, "indexes": [], "buckets": 0,
                         "skipped": "none", "status": "ok", "warned": False,
                         "errored": False, "event_verdict": None,
                         "mode": "dry" if (md and md.group(1) == "1") else "real",
-                        "renamed": None}
+                        "renamed": None,
+                        "user": mu.group(1).strip() if mu else None,
+                        "via": mv.group(1).strip() if mv else None,
+                        "job_id": mj.group(1).strip() if mj else None,
+                        "delivery": None}
             continue
         if open_run:
             if ev["level"] == "WARN":
@@ -165,6 +186,20 @@ def group_runs(lines, now=None, window_days=30):
                 ma = EVENT_AUDIT_RE.search(msg)   # v3.0.4 trailing aggregate token
                 if ma:
                     open_run["event_verdict"] = ma.group(1)
+                # v3.1.0 §1.3/§6.2: delivery accounting (run_end tokens). The
+                # record exists as soon as index_delivered= appears; every other
+                # token stays None when absent (honest, never 0-invented).
+                mdv = DELIVERED_RE.search(msg)
+                if mdv:
+                    def _tok(rx):
+                        mt2 = rx.search(msg)
+                        return int(mt2.group(1)) if mt2 else None
+                    open_run["delivery"] = {
+                        "delivered": int(mdv.group(1)),
+                        "spooled": _tok(SPOOLED_RE),
+                        "drained": _tok(DRAINED_RE),
+                        "unconfirmed": _tok(UNCONFIRMED_RE),
+                    }
                 runs.append(_close(open_run))
                 open_run = None
     if open_run:
@@ -205,6 +240,16 @@ def _close(r, unfinished=False):
         # outcome (renamed=N; None for dry previews / unfinished runs).
         "mode": r.get("mode", "real"),
         "renamed": r.get("renamed"),
+        # v3.1.0 §6.2 additive: provenance + delivery accounting (None when the
+        # tokens are absent - a pre-v3.1.0 run never invented numbers).
+        "user": r.get("user"),
+        "via": r.get("via"),
+        "job_id": r.get("job_id"),
+        "delivery": r.get("delivery"),
+        # §8 anomalies: the per-run WARN/ERROR flags (tracked across the whole
+        # run window, not just the bounded audit tail).
+        "warned": bool(r.get("warned")),
+        "errored": bool(r.get("errored")),
     }
 
 

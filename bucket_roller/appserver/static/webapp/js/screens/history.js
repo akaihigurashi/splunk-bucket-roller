@@ -37,43 +37,77 @@
     },
     init: function (root, s) {
       var tb = root.querySelector("#tbody");
-      s.runs.forEach(function (r) {
-        var tr = document.createElement("tr"); tr.dataset.lv = r[5];
-        var sk = r[6] && r[6] !== "none" ? r[6] : null;
-        // v3.0.4 UX-honesty: DRY RUN vs REAL badge + the REAL run's actual
-        // outcome (renamed=N). A dry preview reads "nothing changed", never
-        // like a completed migration.
-        var modeBadge = r[8] === "dry"
-          ? '<span class="chip">DRY RUN</span> '
-          : '<span class="chip">REAL</span> ';
-        var outcomeTxt = r[8] === "dry"
-          ? ' <span class="dim">preview — nothing changed</span>'
-          : (r[9] != null ? " renamed " + r[9] : "");
-        // v3.0.4 event-count audit cell: chip + before → after (Δ). delta ==
-        // null renders "count unavailable" - NEVER a fabricated 0.
-        // v3.0.9 browser-E2E F4: an uncounted run (no audit record, e.g.
-        // pre-v2.7.1) renders "(not recorded)" to match the footnote legend;
-        // "—" stays reserved for genuinely N/A cells (e.g. skipped=none).
-        var ea = r[7];
-        var eaChip = !ea ? "" : ea.verdict === "pass" ? "ok" : ea.verdict === "mismatch" ? "err" : "warn";
-        var eaTxt = !ea ? '<span class="dim">(not recorded)</span>'
-          : ea.delta == null ? "count unavailable"
-          : window.BR.esc(ea.before + " → " + ea.after + " (Δ " + ea.delta + ")");
-        tr.innerHTML = '<td>' + window.BR.esc(r[0]) + '</td><td class="id">' + window.BR.esc(r[1]) + '</td><td>' + window.BR.esc(r[2]) + '</td><td>' + r[3] + '</td><td>' + window.BR.esc(r[4]) + '</td>' +
-          '<td class="' + (sk ? "" : "dim") + '">' + window.BR.esc(sk || "—") + '</td>' +
-          '<td>' + modeBadge + '<span class="chip ' + r[5] + '">' + window.BR.esc(r[5].toUpperCase()) + '</span>' + outcomeTxt + '</td>' +
-          '<td>' + (ea ? '<span class="chip ' + eaChip + '">' + window.BR.esc(ea.verdict.toUpperCase()) + '</span> ' : '') + eaTxt + '</td>';
-        tb.appendChild(tr);
-      });
+      // v3.1.0 §6.2: every run row links to its Management Record; §6.9: the
+      // table rebuilds on the 10 s poll when the evidence changes (the active
+      // filter survives via closure).
+      var activeFilter = "all";
+      function applyFilter() {
+        tb.querySelectorAll("tr").forEach(function (tr) {
+          tr.style.display = (activeFilter === "all" || tr.dataset.lv === activeFilter) ? "" : "none";
+        });
+      }
+      function fillRuns() {
+        tb.innerHTML = "";
+        s.runs.forEach(function (r) {
+          var tr = document.createElement("tr"); tr.dataset.lv = r[5];
+          var sk = r[6] && r[6] !== "none" ? r[6] : null;
+          // v3.0.4 UX-honesty: DRY RUN vs REAL badge + the REAL run's actual
+          // outcome (renamed=N). A dry preview reads "nothing changed", never
+          // like a completed migration.
+          var modeBadge = r[8] === "dry"
+            ? '<span class="chip">DRY RUN</span> '
+            : '<span class="chip">REAL</span> ';
+          var outcomeTxt = r[8] === "dry"
+            ? ' <span class="dim">preview — nothing changed</span>'
+            : (r[9] != null ? " renamed " + r[9] : "");
+          // v3.0.4 event-count audit cell: chip + before → after (Δ). delta ==
+          // null renders "count unavailable" - NEVER a fabricated 0.
+          // v3.0.9 browser-E2E F4: an uncounted run (no audit record, e.g.
+          // pre-v2.7.1) renders "(not recorded)" to match the footnote legend;
+          // "—" stays reserved for genuinely N/A cells (e.g. skipped=none).
+          var ea = r[7];
+          var eaChip = !ea ? "" : ea.verdict === "pass" ? "ok" : ea.verdict === "mismatch" ? "err" : "warn";
+          var eaTxt = !ea ? '<span class="dim">(not recorded)</span>'
+            : ea.delta == null ? "count unavailable"
+            : window.BR.esc(ea.before + " → " + ea.after + " (Δ " + ea.delta + ")");
+          // v3.1.0 §6.2: the run_id cell links to the Management Record.
+          var ridCell = r[1] && r[1] !== "-"
+            ? '<a class="id rec-link" href="#/record/' + encodeURIComponent(r[1]) + '" title="open the management record">' + window.BR.esc(r[1]) + ' ↗</a>'
+            : '<span class="id">' + window.BR.esc(r[1]) + '</span>';
+          tr.innerHTML = '<td>' + window.BR.esc(r[0]) + '</td><td>' + ridCell + '</td><td>' + window.BR.esc(r[2]) + '</td><td>' + r[3] + '</td><td>' + window.BR.esc(r[4]) + '</td>' +
+            '<td class="' + (sk ? "" : "dim") + '">' + window.BR.esc(sk || "—") + '</td>' +
+            '<td>' + modeBadge + '<span class="chip ' + r[5] + '">' + window.BR.esc(r[5].toUpperCase()) + '</span>' + outcomeTxt + '</td>' +
+            '<td>' + (ea ? '<span class="chip ' + eaChip + '">' + window.BR.esc(ea.verdict.toUpperCase()) + '</span> ' : '') + eaTxt + '</td>';
+          tb.appendChild(tr);
+        });
+        applyFilter();
+      }
+      fillRuns();
       root.querySelectorAll(".frow .pill").forEach(function (p) {
         p.addEventListener("click", function () {
           root.querySelectorAll(".frow .pill").forEach(function (x) { x.classList.remove("on"); });
           p.classList.add("on");
-          var f = p.dataset.f;
-          tb.querySelectorAll("tr").forEach(function (tr) { tr.style.display = (f === "all" || tr.dataset.lv === f) ? "" : "none"; });
+          activeFilter = p.dataset.f;
+          applyFilter();
         });
       });
-    }
+      var sig = "";
+      window.BRShell.poll(10000, function () {
+        return D.api(true).then(function (d2) {
+          var s2 = map(d2);
+          var next = JSON.stringify(s2.runs);
+          if (next !== sig) {
+            sig = next;
+            s.runs = s2.runs; s.source = s2.source; s.median = s2.median;
+            s.sparkLn = s2.sparkLn; s.sparkLn2 = s2.sparkLn2;
+            fillRuns();
+          }
+          return d2;
+        });
+      });
+      sig = JSON.stringify(s.runs);
+    },
+    teardown: function () { window.BRShell.stopPoll(); }
   };
 
   // v3.0.4: per-run aggregate of the event-count audit records (joined by

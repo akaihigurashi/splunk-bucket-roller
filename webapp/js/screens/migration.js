@@ -2,7 +2,14 @@
    Ported from /tmp/opencode/sbr-concepts/migration.html. v2.9.1: guard verdict
    + candidate list come from the REST endpoint (filesystem scan = the CLI's
    authority); NO mock fallback. Side effects stay CLI/queue-only: the queue
-   buttons print the exact SPL (the webapp never fires a migration itself). */
+   buttons print the exact SPL (the webapp never fires a migration itself).
+
+   v3.1.0 §6A.6 state 1: a REAL queue click opens the impact-confirmation
+   dialog FIRST (restart ~1-2 min UI down; spool-first zero-loss; catch-up
+   after; worker survives; tab can be closed) - ONE CTA "Start migration".
+   O1 (§6.9): with 0 indexes selected the dry/test buttons disable like the
+   queue button (the CM audit found them enabled at "(0)"). §6.9: 10 s poll
+   refreshes candidates/guard (selection preserved by index name). */
 (function () {
   "use strict";
   var D = window.BRData;
@@ -67,18 +74,25 @@
     },
     init: function (root, s) {
       var rows = root.querySelector("#idxrows");
-      if (!s.indexes.length) {
-        // v3.0.0 honest empty state: no legacy buckets = nothing to migrate.
-        rows.innerHTML = '<div class="hint" style="margin:6px 0">no legacy buckets — nothing to migrate</div>';
+      var cbs = [];
+      function buildRows() {
+        rows.innerHTML = "";
+        cbs = [];
+        if (!s.indexes.length) {
+          // v3.0.0 honest empty state: no legacy buckets = nothing to migrate.
+          rows.innerHTML = '<div class="hint" style="margin:6px 0">no legacy buckets — nothing to migrate</div>';
+          return;
+        }
+        s.indexes.forEach(function (ix, i) {
+          var r = document.createElement("div"); r.className = "row";
+          r.innerHTML = '<label><input type="checkbox" data-i="' + i + '" aria-label="' + window.BR.esc(ix[0]) + '"></label>' +
+            '<span class="nm">' + window.BR.esc(ix[0]) + '</span><span class="lg">' + ix[1] + ' legacy</span><span class="gb">' + D.gb(ix[2]) + ' GB</span>' +
+            '<span class="tag chip ' + ix[3] + '">' + window.BR.esc(ix[4]) + '</span>';
+          rows.appendChild(r);
+        });
+        cbs = Array.prototype.slice.call(rows.querySelectorAll("input[type=checkbox]"));
+        cbs.forEach(function (c) { c.addEventListener("change", sync); });
       }
-      s.indexes.forEach(function (ix, i) {
-        var r = document.createElement("div"); r.className = "row";
-        r.innerHTML = '<label><input type="checkbox" data-i="' + i + '" aria-label="' + window.BR.esc(ix[0]) + '"></label>' +
-          '<span class="nm">' + window.BR.esc(ix[0]) + '</span><span class="lg">' + ix[1] + ' legacy</span><span class="gb">' + D.gb(ix[2]) + ' GB</span>' +
-          '<span class="tag chip ' + ix[3] + '">' + window.BR.esc(ix[4]) + '</span>';
-        rows.appendChild(r);
-      });
-      var cbs = Array.prototype.slice.call(rows.querySelectorAll("input[type=checkbox]"));
       var all = root.querySelector("#selall");
       var qbtn = root.querySelector("#qbtn"), selsum = root.querySelector("#selsum");
       var dry = root.querySelector("#drybtn"), test = root.querySelector("#testbtn");
@@ -88,11 +102,13 @@
         var n = st.n;
         qbtn.textContent = n ? "Queue selected (" + n + ") — " + st.gbText + " GB" : "Queue selected (0)";
         qbtn.disabled = !n;
+        // O1 (§6.9): dry/test disable with 0 selection too - an enabled button
+        // that would queue "(0)" is an honest no-op waiting to confuse.
+        dry.disabled = !n; test.disabled = !n;
         selsum.innerHTML = n ? "<b>" + n + "</b> index" + (n > 1 ? "es" : "") + " · <b>" + st.buckets + "</b> buckets · <b>" + st.gbText + " GB</b> pending"
           : "no indexes selected — tick rows in the candidate table";
         all.checked = n === cbs.length; all.indeterminate = n > 0 && n < cbs.length;
       }
-      cbs.forEach(function (c) { c.addEventListener("change", sync); });
       all.addEventListener("change", function () { cbs.forEach(function (c) { c.checked = all.checked; }); sync(); });
       // v3.0.0: the buttons EXECUTE - POST /bucket_roller/api action "queue"
       // runs bin/bucket-roller-enqueue server-side with the same allowlist +
@@ -104,13 +120,73 @@
         return cbs.filter(function (c) { return c.checked; })
           .map(function (c) { return s.indexes[+c.dataset.i][0]; });
       }
+      function doQueue(btn, sel) {
+        var mode = btn === dry ? "dry run" : btn === test ? "test-mode run" : "REAL run";
+        [qbtn, dry, test].forEach(function (p) { p.disabled = true; });
+        meta.innerHTML = mode + " — queueing on the server…";
+        var payload = { indexes: sel, dry_run: btn === dry, test_mode: btn === test };
+        // v3.0.3: force rides the payload ONLY when selected (REAL button)
+        if (btn === qbtn && forcechk && forcechk.checked) payload.force = true;
+        D.post("queue", payload)
+          .then(function (j) {
+            meta.innerHTML = "<b>" + window.BR.esc(j.job_id || "job") + "</b> queued (" +
+              mode + ") — the worker drains it within seconds; watch run history / audit";
+            // §6A.5: a successful REAL queue marks the run "known in flight" -
+            // if splunkd then restarts mid-run, fetch failures route into the
+            // restart banner instead of a bare error state.
+            if (btn === qbtn) window.BRShell.markKnownRun(j.job_id || "", "real");
+          }).catch(function (e) {
+            if (e.message === "session_expired") return;
+            meta.innerHTML = "<b>refused/failed:</b> " + window.BR.esc(e.message || String(e));
+          }).then(function () {
+            [qbtn, dry, test].forEach(function (p) { p.disabled = false; });
+            sync();
+          });
+      }
+      // §6A.6 state 1 - the impact dialog (ONE CTA "Start migration").
+      var dialogEl = null;
+      function closeDialog() {
+        if (dialogEl) { dialogEl.remove(); dialogEl = null; }
+      }
+      function openDialog(sel, forceOn) {
+        closeDialog();
+        var st = selStats(s, sel.map(function (name) {
+          for (var i = 0; i < s.indexes.length; i++) { if (s.indexes[i][0] === name) return i; }
+          return -1;
+        }).filter(function (i) { return i >= 0; }));
+        dialogEl = document.createElement("div");
+        dialogEl.className = "scrim";
+        dialogEl.innerHTML = '<div class="dialog" role="dialog" aria-modal="true" aria-label="Start REAL migration?">' +
+          '<h3>Start REAL migration?</h3>' +
+          '<div class="rid mono">run plan · ' + st.buckets + ' legacy buckets · index ' + window.BR.esc(sel.join(", ")) +
+          ' · guard: ' + window.BR.esc(s.guard.verdict) + '</div>' +
+          '<ul class="impact">' +
+          '<li><b>splunkd on this node will restart</b> — the web UI is unavailable for ~1–2 minutes.</li>' +
+          '<li>Every record is spooled first and delivered with read-back confirmation — <b>nothing is lost, by design</b>.</li>' +
+          '<li>After recovery this UI shows exactly what happened (catch-up panel) and verification runs on schedule.</li>' +
+          '<li>You can close the tab — the run continues server-side; the worker survives the restart.</li>' +
+          (forceOn ? '<li class="forcewarn"><b>FORCE armed:</b> this REAL run bypasses the cluster guard verdict — audited loudly.</li>' : "") +
+          '</ul>' +
+          '<div class="ctarow"><button class="btn ember" id="dlggo">Start migration</button>' +
+          '<button class="btn ghost" id="dlgcancel">Cancel</button></div></div>';
+        root.appendChild(dialogEl);
+        dialogEl.querySelector("#dlggo").addEventListener("click", function () {
+          closeDialog();
+          doQueue(qbtn, sel);
+        });
+        dialogEl.querySelector("#dlgcancel").addEventListener("click", closeDialog);
+        dialogEl.addEventListener("click", function (e) { if (e.target === dialogEl) closeDialog(); });
+      }
       [qbtn, dry, test].forEach(function (b) {
         b.addEventListener("click", function () {
           var sel = selected();
           if (!sel.length) { meta.innerHTML = "tick at least one index first"; return; }
+          if (b !== qbtn) { doQueue(b, sel); return; }
+          // REAL: impact dialog FIRST (§6A.6 state 1). Force keeps its v3.0.3
+          // arm-then-confirm flow: the dialog shows the armed state, the CTA
+          // inside it IS the second (confirming) click.
           var forceOn = !!(forcechk && forcechk.checked);
-          if (b === qbtn && forceOn && !forceArmed) {
-            // confirm step: first click ONLY arms; second click queues.
+          if (forceOn && !forceArmed) {
             forceArmed = true;
             meta.innerHTML = "<b>FORCE armed</b> — REAL run past the cluster guard; " +
               "click Queue again to confirm (verdict + evidence in the Cluster guard panel)";
@@ -122,28 +198,39 @@
             }, 10000);
             return;
           }
-          if (b !== qbtn) forceArmed = false;
-          var mode = b === dry ? "dry run" : b === test ? "test-mode run" : "REAL run";
-          [qbtn, dry, test].forEach(function (p) { p.disabled = true; });
-          meta.innerHTML = mode + " — queueing on the server…";
-          var payload = { indexes: sel, dry_run: b === dry, test_mode: b === test };
-          // v3.0.3: force rides the payload ONLY when selected (REAL button)
-          if (b === qbtn && forceOn) payload.force = true;
-          D.post("queue", payload)
-            .then(function (j) {
-              meta.innerHTML = "<b>" + window.BR.esc(j.job_id || "job") + "</b> queued (" +
-                mode + ") — the worker drains it within seconds; watch run history / audit";
-            }).catch(function (e) {
-              if (e.message === "session_expired") return;
-              meta.innerHTML = "<b>refused/failed:</b> " + window.BR.esc(e.message || String(e));
-            }).then(function () {
-              [qbtn, dry, test].forEach(function (p) { p.disabled = false; });
-              sync();
-            });
+          openDialog(sel, forceOn);
         });
       });
+      buildRows();
       sync();
-    }
+
+      // §6.9: 10 s poll - candidates/guard refresh; the selection is preserved
+      // by index NAME across a rebuild (a vanished index simply deselects).
+      var sigLast = "";
+      window.BRShell.poll(10000, function () {
+        return D.api(true).then(function (d2) {
+          var s2 = map(d2);
+          var next = JSON.stringify([s2.indexes, s2.guard, s2.cleanCount]);
+          if (next !== sigLast) {
+            sigLast = next;
+            var keep = {};
+            cbs.forEach(function (c) { if (c.checked) keep[s.indexes[+c.dataset.i][0]] = true; });
+            s.indexes = s2.indexes; s.guard = s2.guard; s.guardLabel = s2.guardLabel;
+            s.cleanCount = s2.cleanCount;
+            buildRows();
+            cbs.forEach(function (c) {
+              var nm = s.indexes[+c.dataset.i][0];
+              if (keep[nm]) c.checked = true;
+            });
+            all.checked = false; all.indeterminate = false;
+            sync();
+          }
+          return d2;
+        });
+      });
+      sigLast = JSON.stringify([s.indexes, s.guard, s.cleanCount]);
+    },
+    teardown: function () { window.BRShell.stopPoll(); }
   };
 
   function map(d) {

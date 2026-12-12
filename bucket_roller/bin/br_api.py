@@ -150,6 +150,58 @@ SNAPSHOT_SPL = (
     "migrated, event_count, size_on_disk_mb, earliest, latest, old_name, new_name, message"
 ) % (SNAPSHOT_INDEX, SNAPSHOT_SOURCETYPE, LOG_MAX_LINES)
 
+# ---- v3.1.0 §6 verification proofs + §6A lifecycle (additive payload keys) --
+# §6 Proofs/Management Record data: the §3 verification records (br_verify.py
+# + the two savedsearches stanzas land them in bucket_roller_snapshot under
+# sourcetype bucket_roller:verify_placement|verify_count|verify_verdict) joined
+# with the §3.1 verify_target registry in the AUDIT index (the registry is the
+# ONLY source of bucket_old/pre_count/run_id for a proof row). INDEX-ONLY by
+# construction - the filesystem can never prove replication; an unreachable
+# index renders an honest empty list (source "unavailable"), never a fake.
+# §6A lifecycle: the CLI's state file (state/lifecycle.ndjson, fixed NDJSON
+# shape) is PRIMARY; the restart-anchor index records (§6A.2: restart_begin /
+# recovery_observed / drain_complete / verify_cycle) corroborate and rebuild
+# the stepper when the state file is gone (app-state wipe).
+_VERIFY_FIELDS = ("event_key", "bucket_new", "index", "run_id",
+                  "indexers_count", "threshold",
+                  "ok", "note", "post_count", "peers_found",
+                  "pre", "post", "delta", "verdict")
+_VERIFY_SPL = (
+    "search index=%s (sourcetype=\"bucket_roller:verify_placement\" OR sourcetype=\"bucket_roller:verify_count\" OR sourcetype=\"bucket_roller:verify_verdict\") earliest=-30d "
+    + _spath_flatten(_VERIFY_FIELDS) +
+    "| sort 0 -_time | head %d "
+    "| table _time, time, sourcetype, event_key, bucket_new, index, run_id, indexers_count, threshold, ok, note, post_count, peers_found, pre, post, delta, verdict"
+) % (SNAPSHOT_INDEX, LOG_MAX_LINES)
+# registry seam: br_verify's lab-proved read (per-field spath + coalesce);
+# same field list as br_verify.REG_FIELDS minus level/message noise.
+_VERIFY_REG_FIELDS = ("run_id", "action", "index", "bucket_old", "bucket_new",
+                      "earliest", "latest", "pre_count", "guid")
+_VERIFY_REGISTRY_SPL = (
+    "search index=%s sourcetype=%s earliest=-7d " + _spath_flatten(_VERIFY_REG_FIELDS) +
+    "| search action=\"verify_target\" | sort 0 -_time | head %d "
+    "| table _time, time, run_id, index, bucket_old, bucket_new, earliest, latest, pre_count, guid"
+) % (AUDIT_INDEX, AUDIT_SOURCETYPE, LOG_MAX_LINES)
+# §6A.2 anchor records (audit index, spool-first §1 rules).
+_LIFECYCLE_ANCHORS = ("restart_begin", "recovery_observed", "drain_complete",
+                      "verify_cycle")
+_LIFECYCLE_SPL = (
+    "search index=%s sourcetype=%s earliest=-7d " + _spath_flatten(_AUDIT_FIELDS) +
+    '| search action IN ("restart_begin", "recovery_observed", "drain_complete", "verify_cycle") '
+    "| sort 0 _time | head %d | table _time, time, run_id, action, message"
+) % (AUDIT_INDEX, AUDIT_SOURCETYPE, LOG_MAX_LINES)
+LIFECYCLE_FILE = os.path.join(APP_ROOT, "state", "lifecycle.ndjson")
+_VERIFY_IDX_CACHE = [0.0, None]     # (ts, (records|None, error|None))
+_LIFECYCLE_IDX_CACHE = [0.0, None]  # (ts, (anchors|None, error|None))
+# in-flight heuristic window (§6A.5): a non-terminal state whose last
+# transition is newer than this AND has no later "complete" for the same
+# run_id counts as in flight. A crashed run's stale state ages out instead of
+# pinning the restart banner forever (labelled heuristic - the state file and
+# the index records are the evidence, this window only frames them).
+LIFECYCLE_INFLIGHT_S = 2 * 3600
+_LIFECYCLE_TERMINAL = ("complete",)
+_LIFECYCLE_ORDER = ("queued", "running", "restarting", "recovering",
+                    "draining", "verifying", "complete")
+
 
 def _version():
     try:
@@ -287,9 +339,16 @@ def invalidate_scan_cache():
     the 30 s TTL cache would keep serving the pre-action list, so the setup
     screen could still show MISSING after create_indexes said "created". Every
     successful write action (admin actions + queue) resets the memo; READ
-    actions never do (they change nothing)."""
+    actions never do (they change nothing). v3.1.0: the verification/lifecycle
+    index caches join the reset - a verify_now dispatch or a queued run moves
+    what the Proofs screen / lifecycle stepper must show (§6.9 immediate
+    re-poll reads FRESH index truth, not a 30 s-old memo)."""
     _SCAN_CACHE[0] = 0.0
     _SCAN_CACHE[1] = None
+    _VERIFY_IDX_CACHE[0] = 0.0
+    _VERIFY_IDX_CACHE[1] = None
+    _LIFECYCLE_IDX_CACHE[0] = 0.0
+    _LIFECYCLE_IDX_CACHE[1] = None
 
 
 # ---- v3.0.0 action helpers (pure where possible; harness test 55) --------
@@ -659,6 +718,268 @@ def _bucket_state_with_source(session_key, home):
     return _fs_bucket_detail(home), "local-cache"
 
 
+def _mv(v):
+    """Multi-value field normalizer: the transport hands MV fields back as
+    lists (v3.0.9 F1 lesson); a FLAT _raw shape can hand a comma string.
+    Anything else -> None (never a fabricated list)."""
+    if isinstance(v, (list, tuple)):
+        return [str(x) for x in v if str(x).strip()]
+    if isinstance(v, str) and v.strip():
+        return [p.strip() for p in v.split(",") if p.strip()]
+    return None
+
+
+def _verify_records_with_source(session_key):
+    """(records, source, error) - §6 Proofs data.
+
+    Joins the §3.1 verify_target REGISTRY (audit index: bucket_old, index,
+    run_id, pre_count, range) with the LATEST verify_placement / verify_count
+    / verify_verdict records per bucket_new (snapshot index). One row per
+    registered bucket - the Proofs table and the Management Record sections
+    3-6 read exactly these.
+
+    HONESTY: index-only by construction (the filesystem can never prove
+    replication or post-replication counts). Unreachable index -> ([],
+    "unavailable", error): the UI renders an honest empty state, NEVER a
+    fabricated proof. `via` is evidence-based, never guessed: a record with
+    an event_key came from the CLI pass (br_verify --event-key-prefix=<run>);
+    stanza-collected records carry no key -> "scheduled". The UI's explicit
+    "Run verification now" dispatches the SAME stanzas, so its records also
+    read "scheduled" - the dispatch itself is audited separately (verify_now
+    response + the */5 cron backstop note). Labelled deviation from the
+    mockup's "scheduled/ui" wording: a stanza cannot self-report its trigger.
+    """
+    if not INDEX_READ_ENABLED or not (session_key or INDEX_MGMT_URI):
+        return [], "unavailable", "index read disabled"
+    if _VERIFY_IDX_CACHE[1] is None or time.time() - _VERIFY_IDX_CACHE[0] >= INDEX_READ_TTL:
+        try:
+            tr = _idx_transport(session_key)
+            reg_rows = tr.search(_VERIFY_REGISTRY_SPL)
+            ver_rows = tr.search(_VERIFY_SPL)
+            res = (_join_verify(reg_rows, ver_rows), None)
+        except Exception as e:   # noqa: BLE001 - any failure is an honest empty
+            res = (None, str(e))
+        _VERIFY_IDX_CACHE[0] = time.time()
+        _VERIFY_IDX_CACHE[1] = res
+    recs, err = _VERIFY_IDX_CACHE[1]
+    if recs is not None:
+        return recs, "index", None
+    return [], "unavailable", err
+
+
+def _join_verify(reg_rows, ver_rows):
+    """Registry + verify-record rows -> one proof record per bucket_new.
+    Rows arrive newest-first; first seen per key wins (latest record)."""
+    reg = {}
+    for r in reg_rows or []:
+        if not isinstance(r, dict):
+            continue
+        bn = _scalar(r.get("bucket_new"))
+        if not bn:
+            continue
+        reg[str(bn)] = {
+            "bucket_old": _scalar(r.get("bucket_old")),
+            "index": _scalar(r.get("index")),
+            "run_id": _scalar(r.get("run_id")),
+            "guid": (_scalar(r.get("guid")) or "").upper() or None,
+            "pre_count": _coerce_int(r.get("pre_count")),
+            "earliest": _coerce_int(r.get("earliest")),
+            "latest": _coerce_int(r.get("latest")),
+        }
+    latest = {}   # bucket_new -> {"placement": row, "count": row, "verdict": row}
+    for r in ver_rows or []:
+        if not isinstance(r, dict):
+            continue
+        bn = _scalar(r.get("bucket_new"))
+        st = str(_scalar(r.get("sourcetype")) or "")
+        if not bn or not st:
+            continue
+        slot_kind = st.rsplit(":", 1)[-1]
+        # sourcetype tail is verify_placement|verify_count|verify_verdict (§3.2c)
+        kind = slot_kind[len("verify_"):] if slot_kind.startswith("verify_") else slot_kind
+        if kind not in ("placement", "count", "verdict"):
+            continue
+        slot = latest.setdefault(str(bn), {})
+        if kind not in slot:      # newest-first: first seen wins
+            slot[kind] = r
+
+    out = []
+    for bn in sorted(set(reg) | set(latest)):
+        g = reg.get(bn, {})
+        slot = latest.get(bn, {})
+        pl, ct, vd = slot.get("placement"), slot.get("count"), slot.get("verdict")
+
+        def _pick(row, key):
+            return _scalar(row.get(key)) if row else None
+
+        pre = _coerce_int(_pick(vd, "pre"))
+        if pre is None:
+            pre = g.get("pre_count")          # registry PRE (measured pre-restart)
+        post = _coerce_int(_pick(vd, "post"))
+        if post is None:
+            post = _coerce_int(_pick(ct, "post_count"))
+        delta = _coerce_int(_pick(vd, "delta"))
+        if delta is None and pre is not None and post is not None:
+            delta = post - pre
+        verdict = _pick(vd, "verdict")
+        if verdict not in ("match", "mismatch", "pending"):
+            # no verdict record yet -> honestly pending (never fabricated)
+            verdict = "pending" if (pl or ct) else None
+        verified_at = None
+        for row in (vd, ct, pl):
+            if row:
+                verified_at = _parse_evt_time(row)
+                break
+        event_key = _pick(pl, "event_key") or _pick(ct, "event_key") or _pick(vd, "event_key")
+        out.append({
+            "bucket_old": g.get("bucket_old"),
+            "bucket_new": bn,
+            "index": g.get("index") or _pick(pl, "index") or _pick(ct, "index") or _pick(vd, "index"),
+            "run_id": g.get("run_id") or _pick(pl, "run_id") or _pick(ct, "run_id") or _pick(vd, "run_id"),
+            "guid": g.get("guid"),
+            "pre": pre,
+            "post": post,
+            "delta": delta,
+            "verdict": verdict,
+            "indexers_count": _coerce_int(_pick(pl, "indexers_count")),
+            "threshold": _coerce_int(_pick(pl, "threshold")) or 2,
+            "ok": (lambda v: None if v is None else str(v).lower() in ("true", "1", "yes"))(_pick(pl, "ok")),
+            # peers_found is MULTI-VALUE: _scalar() would unwrap it to the
+            # first peer (v3.0.9 F1 lesson runs the OTHER way here) - read the
+            # raw field and normalize list/str/None explicitly.
+            "peers_found": _mv(pl.get("peers_found")) if pl else None,
+            "note": _pick(pl, "note") or _pick(ct, "note") or _pick(vd, "note"),
+            "verified_at": verified_at.timestamp() if verified_at else None,
+            "via": "cli" if event_key else ("scheduled" if (pl or ct or vd) else None),
+        })
+    return out
+
+
+def _lifecycle(session_key=None):
+    """§6A restart lifecycle visibility. Returns:
+      {"transitions": [state-file lines, oldest-first],
+       "anchors":     [index restart-anchor records, oldest-first],
+       "current":     {state, ts, detail, run_id} | None,
+       "in_flight":   bool (labelled heuristic: non-terminal state, no later
+                      complete for the run_id, transition < 2 h old),
+       "downtime":    {begin_ts, end_ts|None, seconds|None} | None
+                      (restart_begin -> recovery_observed band, §6A.3),
+       "source":      "state-file" | "index-records" | "none"}
+    The state file is PRIMARY (CLI-written, fixed shape); the index anchors
+    corroborate and REBUILD the stepper when the file is gone (§6A.2)."""
+    transitions = []
+    try:
+        with open(LIFECYCLE_FILE, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    t = json.loads(line)
+                except ValueError:
+                    continue          # malformed line: skipped, never guessed
+                if not isinstance(t, dict) or t.get("state") not in _LIFECYCLE_ORDER:
+                    continue
+                try:
+                    ts = float(t.get("ts"))
+                except (TypeError, ValueError):
+                    continue
+                transitions.append({"ts": ts, "run_id": str(t.get("run_id") or ""),
+                                    "state": str(t["state"]),
+                                    "detail": str(t.get("detail") or "")})
+    except OSError:
+        pass                          # no state file yet: honest empty
+
+    anchors, a_err = _lifecycle_anchors(session_key)
+    if transitions:
+        source = "state-file"
+    elif anchors:
+        source = "index-records"      # §6A.2 rebuild-after-wipe path
+    else:
+        source = "none"
+
+    # current state: last non-empty source, newest first
+    seq = transitions if transitions else [
+        {"ts": a["ts"], "run_id": a["run_id"],
+         "state": _ANCHOR_STATE.get(a["action"], ""), "detail": a["message"]}
+        for a in anchors if a.get("action") in _ANCHOR_STATE]
+    current = None
+    if seq:
+        last = max(seq, key=lambda t: t["ts"])
+        current = {"state": last["state"], "ts": last["ts"],
+                   "detail": last.get("detail", ""), "run_id": last.get("run_id", "")}
+
+    in_flight = False
+    if current and current["state"] not in _LIFECYCLE_TERMINAL:
+        age = time.time() - current["ts"]
+        completed_after = any(
+            t["state"] in _LIFECYCLE_TERMINAL and t.get("run_id") == current.get("run_id")
+            and t["ts"] >= current["ts"] for t in transitions)
+        in_flight = age <= LIFECYCLE_INFLIGHT_S and not completed_after
+
+    # downtime band (§6A.3): restart_begin -> the NEXT recovery_observed.
+    downtime = None
+    band_src = [(t["ts"], t["state"]) for t in transitions] if transitions else \
+               [(a["ts"], _ANCHOR_STATE.get(a["action"], "")) for a in anchors]
+    band_src.sort(key=lambda x: x[0])
+    begin = None
+    for ts, st in band_src:
+        if st == "restarting" and begin is None:
+            begin = ts
+        elif st == "recovering" and begin is not None:
+            downtime = {"begin_ts": begin, "end_ts": ts, "seconds": max(0, ts - begin)}
+            begin = None
+    if begin is not None:
+        downtime = {"begin_ts": begin, "end_ts": None, "seconds": None}  # open band
+
+    return {"transitions": transitions, "anchors": anchors or [],
+            "current": current, "in_flight": in_flight,
+            "downtime": downtime, "source": source,
+            "anchors_error": a_err}
+
+
+# anchor action -> lifecycle state (the §6A.2 vocabulary, §6A.7 stepper)
+_ANCHOR_STATE = {"restart_begin": "restarting", "recovery_observed": "recovering",
+                 "drain_complete": "verifying", "verify_cycle": "verifying"}
+
+
+def _lifecycle_anchors(session_key=None):
+    """(anchors, error) - §6A.2 restart-anchor records from the audit index.
+    INDEX-ONLY (the local log fallback is the CLI's own log - it carries the
+    same lines via log(); reading them back through the index keeps ONE
+    source of truth). Unreachable -> ([], error): honest empty."""
+    if not INDEX_READ_ENABLED or not (session_key or INDEX_MGMT_URI):
+        return [], "index read disabled"
+    if _LIFECYCLE_IDX_CACHE[1] is None or time.time() - _LIFECYCLE_IDX_CACHE[0] >= INDEX_READ_TTL:
+        try:
+            rows = _idx_transport(session_key).search(_LIFECYCLE_SPL)
+            res = (_norm_anchors(rows), None)
+        except Exception as e:   # noqa: BLE001
+            res = (None, str(e))
+        _LIFECYCLE_IDX_CACHE[0] = time.time()
+        _LIFECYCLE_IDX_CACHE[1] = res
+    anchors, err = _LIFECYCLE_IDX_CACHE[1]
+    return (anchors if anchors is not None else []), err
+
+
+def _norm_anchors(rows):
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        action = _scalar(r.get("action"))
+        if action not in _LIFECYCLE_ANCHORS:
+            continue
+        ts = _parse_evt_time(r)
+        out.append({"ts": ts.timestamp() if ts else None,
+                    "run_id": str(_scalar(r.get("run_id")) or ""),
+                    "action": action,
+                    "message": str(_scalar(r.get("message")) or "")})
+    out = [a for a in out if a["ts"] is not None]
+    out.sort(key=lambda a: a["ts"])
+    return out
+
+
 def _fs_bucket_detail(home):
     """Per-bucket filesystem inventory (fallback + publish source): name/guid/
     state/size/earliest/latest/migrated/subdir for every db_/rb_/tb_/hot_v1_
@@ -811,6 +1132,11 @@ def build_payload(session_key=None):
     # stay the live FS scan - var/lib/splunk is index data, NOT app state, so it
     # survives an app-dir bundle overwrite too.)
     bucket_state, bs_src = _bucket_state_with_source(session_key, home)
+    # v3.1.0 §6/§6A additive keys (existing keys above are UNCHANGED):
+    # verification proofs (Proofs screen + Management Record sections 3-6) and
+    # the restart lifecycle (stepper / catch-up / downtime band).
+    verify_recs, verify_src, verify_err = _verify_records_with_source(session_key)
+    lifecycle = _lifecycle(session_key)
     return {
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "version": _version(),
@@ -830,6 +1156,10 @@ def build_payload(session_key=None):
         "read_source": audit_src,
         "sources": {"audit_stream": audit_src, "runs": audit_src,
                     "event_audit": audit_src, "bucket_state": bs_src},
+        # ---- v3.1.0 §6/§6A additive keys ----
+        "verify": {"records": verify_recs, "source": verify_src,
+                   "error": verify_err},
+        "lifecycle": lifecycle,
     }
 
 
@@ -960,6 +1290,8 @@ class BrApiHandler(BaseRestHandler):
                                       "operator session unavailable - cannot dispatch the verification schedules"})
                     return
                 res = verify_dispatch(key)
+                if res.get("ok"):
+                    invalidate_scan_cache()  # §6.9: the next poll reads FRESH verify records
                 self._reply(200 if res.get("ok") else 500, res)
             elif action == "queue":
                 idxs = validate_queue_indexes(body.get("indexes"))

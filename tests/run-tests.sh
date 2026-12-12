@@ -4047,14 +4047,19 @@ CLI_EOF
     "$node_bin" - "$REPO_ROOT/webapp/js/screens/migration.js" <<'JSEOF' || return 1
 const fs = require("fs"), vm = require("vm");
 const src = fs.readFileSync(process.argv[2], "utf8");
+// v3.1.0 §6A.6: the REAL queue click opens the impact DIALOG first - the stub
+// tracks created elements + per-element child handlers so the test can click
+// through the dialog CTA exactly like an operator.
 function el(extra) {
   return Object.assign({ innerHTML: "", textContent: "", disabled: false, checked: false,
     className: "", dataset: {}, classList: { add() {}, remove() {} },
-    appendChild() {},
-    addEventListener(ev, fn) { this._h = fn; }, querySelector() { return el(); },
+    appendChild() {}, remove() {},
+    addEventListener(ev, fn) { this._h = fn; },
+    querySelector(sel) { this._kids = this._kids || {}; return (this._kids[sel] = this._kids[sel] || el()); },
     querySelectorAll() { return []; } }, extra || {});
 }
-const document = { createElement() { return el(); } };
+const created = [];
+const document = { createElement() { const e = el(); created.push(e); return e; } };
 const handlers = {};
 function btn(id) { const e = el(); e.addEventListener = (ev, fn) => { handlers[id] = fn; }; return e; }
 const qbtn = btn("q"), drybtn = btn("d"), testbtn = btn("t");
@@ -4063,6 +4068,7 @@ const rows = el(); const cb = el(); cb.dataset.i = "0"; cb.checked = true;
 rows.querySelectorAll = () => [cb];
 const meta = el();
 const root = {
+  appendChild() {},
   querySelector(s) {
     if (s === "#qbtn") return qbtn; if (s === "#drybtn") return drybtn;
     if (s === "#testbtn") return testbtn; if (s === "#forcechk") return forcechk;
@@ -4077,22 +4083,36 @@ const win = {
             gb(n) { return String(n); },
             post(a, p) { posts.push(p); return Promise.resolve({ ok: true, job_id: "j" }); } },
   BR: { esc: (s) => String(s) }, BRScreens: {},
+  BRShell: { poll() {}, stopPoll() {}, markKnownRun() {} },  // v3.1.0 §6A.5 shell hooks
 };
 vm.runInNewContext(src, { window: win, document, console, setTimeout });
-const s = { indexes: [["os", 5, 5, "ok", "tag"]], runs: [], audit: [], cleanCount: 0 };
+// v3.1.0 §6A.6: init state now carries the guard verdict (the dialog quotes it)
+const s = { indexes: [["os", 5, 5, "ok", "tag"]], runs: [], audit: [], cleanCount: 0,
+            guard: { verdict: "CLUSTERED", cls: "ok", body: "", kvs: [], fn: "" } };
 win.BRScreens.migration.init(root, s);
 if (!handlers.q) { console.error("ui FAIL: qbtn handler missing"); process.exit(1); }
-// unselected: single click queues WITHOUT a force key
+function confirmDialog() {
+  const dlgs = created.filter((e) => e.className === "scrim");
+  if (!dlgs.length) { console.error("ui FAIL: no impact dialog opened"); process.exit(1); }
+  const go = dlgs[dlgs.length - 1].querySelector("#dlggo");
+  if (!go || !go._h) { console.error("ui FAIL: dialog CTA handler missing"); process.exit(1); }
+  go._h();
+}
+// REAL queue click opens the dialog and queues NOTHING until its CTA confirms
 handlers.q();
+if (posts.length !== 0) { console.error("ui FAIL: queued without dialog confirm"); process.exit(1); }
+confirmDialog();
 setTimeout(() => {
   if (posts.length !== 1) { console.error("ui FAIL: posts=" + posts.length); process.exit(1); }
   if ("force" in posts[0]) { console.error("ui FAIL: force sent unselected"); process.exit(1); }
-  // selected + armed: first click arms (NO post), second click sends force:true
+  // selected + armed: first click arms (NO dialog, NO post); the second click
+  // opens the dialog in armed state - its CTA sends force:true
   forcechk.checked = true; posts.length = 0;
   handlers.q();
   setTimeout(() => {
     if (posts.length !== 0) { console.error("ui FAIL: armed click queued immediately"); process.exit(1); }
-    handlers.q();
+    if (!created.some((e) => e.className === "scrim")) { console.error("ui FAIL: armed click opened no dialog"); process.exit(1); }
+    confirmDialog();
     setTimeout(() => {
       if (posts.length !== 1 || posts[0].force !== true) {
         console.error("ui FAIL: confirmed force payload wrong: " + JSON.stringify(posts)); process.exit(1);
@@ -4707,6 +4727,301 @@ EOF
 }
 
 run_test "72. v3.1.0 §3A fixtures hermetic: M3 dry-run plan (clustered verdict via probe hook) + standalone unchanged + --cleanup-fixtures filter/scope/mutex/no-manifest" test_v310_fixtures_hermetic
+
+# ----------------------------------------------------------------------------
+# Test 73: v3.1.0 §6/§6A seams - lifecycle state file (CLI transition + enqueue
+# "queued" line + dry-run silence + anchor action tokens), br_api lifecycle/
+# verify parsing on FABRICATED rows (no index needed), and the new webapp
+# screens under node vm (test-59 pattern): shell routing/poll stamp, Proofs
+# one-CTA + honest unavailable state, Management Record 8 sections.
+# ----------------------------------------------------------------------------
+test_v310_ui_lifecycle() {
+    command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary for UI fixtures\n' >&2; return 1; }
+
+    # --- A: lifecycle_transition - dry-run silence + fixed NDJSON shape ----
+    local lf="$TMPDIR_TEST/t73-lifecycle.ndjson" tlog="$TMPDIR_TEST/t73.log"
+    local spdir="$TMPDIR_TEST/t73-spool"
+    rm -f "$lf" "$tlog"; rm -rf "$spdir"; mkdir -p "$spdir"
+    # A1: previews never announce a lifecycle (DRY_RUN gate).
+    (
+        export DRY_RUN=1 RUN_ID="t73-dry" LOG_FILE="$tlog"
+        export BUCKET_ROLLER_LIFECYCLE_FILE="$lf" ONESHOT_SPOOL_DIR="$spdir"
+        lifecycle_transition running "must never land"
+    ) || return 1
+    [[ ! -e "$lf" ]] || { printf '  dry-run wrote a lifecycle line\n' >&2; return 1; }
+    # A2: real transitions land - fixed keys, state order, sanitized detail.
+    # The harness has the CLI sourced (functions live in THIS subshell).
+    # Anchor records (§6A.2) ride the spool-first dispatch: the action token
+    # lands in the spooled payload's event.action (LOG_FILE carries the msg).
+    (
+        export DRY_RUN=0 RUN_ID="t73-run" LOG_FILE="$tlog"
+        export BUCKET_ROLLER_LIFECYCLE_FILE="$lf" ONESHOT_SPOOL_DIR="$spdir"
+        lifecycle_transition restarting "stop window; say \"hi\" back\\slash" restart_begin
+        lifecycle_transition recovering "splunkd back up" recovery_observed
+        lifecycle_transition draining "re-delivering spool" drain_complete
+        lifecycle_transition verifying "kick follows run_end" verify_cycle
+        lifecycle_transition complete "run_end recorded"
+    ) || return 1
+    [[ -s "$lf" ]] || { printf '  no lifecycle file written\n' >&2; return 1; }
+    python3 - "$lf" "$tlog" "$spdir" <<'PYEOF' || return 1
+import glob, json, sys
+lines = [l for l in open(sys.argv[1]) if l.strip()]
+assert len(lines) == 5, "want 5 transitions, got %d" % len(lines)
+states = []
+for l in lines:
+    o = json.loads(l)   # malformed would raise
+    assert set(o.keys()) == {"ts", "run_id", "state", "detail"}, o
+    assert isinstance(o["ts"], int) and o["run_id"] == "t73-run", o
+    states.append(o["state"])
+assert states == ["restarting", "recovering", "draining", "verifying", "complete"], states
+d0 = json.loads(lines[0])["detail"]
+assert d0 == 'stop window; say hi backslash', repr(d0)   # quotes+backslash stripped
+# §6A.2: every anchor action spooled as an audit record (event.action token)
+spool = ""
+for f in glob.glob(sys.argv[3] + "/*"):
+    spool += open(f).read()
+for tok in ("restart_begin", "recovery_observed", "drain_complete", "verify_cycle"):
+    assert '"action":"%s"' % tok in spool, "anchor %s not spooled" % tok
+    for line in spool.splitlines():
+        if '"action":"%s"' % tok in line:
+            o = json.loads(line)
+            assert o["event"]["run_id"] == "t73-run", o
+            break
+# the log file carries the human-readable transition msg (no action tokens)
+logtxt = open(sys.argv[2]).read()
+assert "lifecycle state=restarting" in logtxt, "transition msg missing from log"
+PYEOF
+
+    # --- B: enqueue writes the "queued" transition (the only pre-run line) --
+    local qstate="$TMPDIR_TEST/t73-queue" qlf="$TMPDIR_TEST/t73-queued.ndjson" job_id
+    rm -rf "$qstate"; mkdir -p "$qstate/queue" "$qstate/inprogress" "$qstate/done" "$qstate/failed"
+    rm -f "$qlf"
+    job_id="$(BUCKET_ROLLER_LIFECYCLE_FILE="$qlf" \
+        "$APP_DIR/bin/bucket-roller-enqueue" \
+        --index main --dry-run --requested-via app \
+        --state-dir "$qstate" --log-file "$TMPDIR_TEST/t73-enq.log")" || return 1
+    [[ -n "$job_id" ]] || { printf '  enqueue produced no job id\n' >&2; return 1; }
+    python3 - "$qlf" "$job_id" <<'PYEOF' || return 1
+import json, sys
+lines = [l for l in open(sys.argv[1]) if l.strip()]
+assert len(lines) == 1, "want exactly 1 queued line, got %d" % len(lines)
+o = json.loads(lines[0])
+assert o["state"] == "queued" and o["run_id"] == "", o
+assert o["detail"] == "job %s (dry) queued" % sys.argv[2], o
+assert isinstance(o["ts"], int)
+PYEOF
+
+    # --- C: br_api lifecycle/verify parsing on fabricated rows (no index) --
+    python3 - "$APP_DIR/bin/br_api.py" "$TMPDIR_TEST" <<'PYEOF' || return 1
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+ba.INDEX_READ_ENABLED = False          # honest-empty legs stay offline
+tmp = sys.argv[2]
+
+# C1: no state file -> source "none" (never fabricated)
+ba.LIFECYCLE_FILE = os.path.join(tmp, "t73-none.ndjson")
+lc = ba._lifecycle("x")
+assert lc["source"] == "none" and lc["transitions"] == [], lc
+
+# C2: state file -> transitions/current/in_flight/downtime; malformed skipped
+now = time.time()
+ba.LIFECYCLE_FILE = os.path.join(tmp, "t73-lc.ndjson")
+with open(ba.LIFECYCLE_FILE, "w") as f:
+    f.write(json.dumps({"ts": now - 300, "run_id": "r1", "state": "queued", "detail": "job 1 (real)"}) + "\n")
+    f.write("MALFORMED\n")
+    f.write(json.dumps({"ts": now - 240, "run_id": "r1", "state": "running"}) + "\n")
+    f.write(json.dumps({"ts": now - 200, "run_id": "r1", "state": "restarting", "detail": "x"}) + "\n")
+    f.write(json.dumps({"ts": now - 150, "run_id": "r1", "state": "recovering"}) + "\n")
+lc = ba._lifecycle("x")
+assert lc["source"] == "state-file" and len(lc["transitions"]) == 4, lc
+assert lc["current"]["state"] == "recovering", lc
+assert lc["in_flight"] is True, lc                       # fresh + non-terminal
+assert lc["downtime"] == {"begin_ts": now - 200, "end_ts": now - 150, "seconds": 50}, lc["downtime"]
+with open(ba.LIFECYCLE_FILE, "a") as f:
+    f.write(json.dumps({"ts": now - 100, "run_id": "r1", "state": "complete"}) + "\n")
+lc = ba._lifecycle("x")
+assert lc["current"]["state"] == "complete" and lc["in_flight"] is False, lc
+with open(ba.LIFECYCLE_FILE, "a") as f:
+    f.write(json.dumps({"ts": now - 10, "run_id": "r2", "state": "restarting"}) + "\n")
+lc = ba._lifecycle("x")
+assert lc["downtime"]["end_ts"] is None and lc["downtime"]["seconds"] is None, lc["downtime"]
+assert lc["in_flight"] is True, lc
+
+# C3: _join_verify - registry + the three verify record kinds (stanza shape)
+reg = [{"run_id": "r1", "index": "main", "bucket_old": "db_100_50_1",
+        "bucket_new": "db_100_50_1_GUID1", "earliest": "50", "latest": "100",
+        "pre_count": "30", "guid": "guid1", "_time": "1"}]
+ver = [
+    {"sourcetype": "bucket_roller:verify_verdict", "bucket_new": "db_100_50_1_GUID1",
+     "pre": "30", "post": "28", "delta": "-2", "verdict": "mismatch", "time": str(now)},
+    {"sourcetype": "bucket_roller:verify_placement", "bucket_new": "db_100_50_1_GUID1",
+     "indexers_count": "2", "threshold": "2", "ok": "true", "note": None,
+     "index": "main", "run_id": "r1", "peers_found": ["p1", "p2"], "time": str(now)},
+    {"sourcetype": "bucket_roller:verify_count", "bucket_new": "db_100_50_1_GUID1",
+     "post_count": "28", "time": str(now)},
+]
+recs = ba._join_verify(reg, ver)
+assert len(recs) == 1, recs
+r = recs[0]
+assert r["bucket_old"] == "db_100_50_1" and r["verdict"] == "mismatch" and r["delta"] == -2, r
+assert r["pre"] == 30 and r["post"] == 28, r
+assert r["indexers_count"] == 2 and r["ok"] is True and r["via"] == "scheduled", r
+assert r["peers_found"] == ["p1", "p2"] and r["verified_at"] is not None, r
+# registry-only target -> honest pending (None), never a fabricated verdict
+recs2 = ba._join_verify([reg[0]], [])
+assert recs2[0]["verdict"] is None and recs2[0]["post"] is None and recs2[0]["via"] is None, recs2
+# CLI-shaped record (event_key present) -> via "cli"; flat-string peers parsed
+r3 = ba._join_verify(reg, [dict(ver[0], event_key="r1:1:verify_verdict")])[0]
+assert r3["via"] == "cli", r3
+r4 = ba._join_verify(reg, [dict(ver[1], peers_found="p1, p2")])[0]
+assert r4["peers_found"] == ["p1", "p2"], r4
+PYEOF
+
+    # --- D: webapp seams under node vm (test-59 pattern) -------------------
+    "$node_bin" - "$REPO_ROOT/webapp/js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const jsDir = process.argv[2];
+function fail(m) { console.error("  " + m); process.exit(1); }
+function count(h, sub) { let n = 0, i = 0; while ((i = h.indexOf(sub, i)) >= 0) { n++; i += sub.length; } return n; }
+
+// ---- D1: app.js shell - routing + poll stamp + known-run logic ----
+const els = {};
+function fakeEl(id) {
+  if (!els[id]) els[id] = { id, className: "", innerHTML: "", textContent: "", dataset: {}, style: {},
+    classList: { toggle() {}, add() {}, remove() {} }, setAttribute() {}, removeAttribute() {},
+    addEventListener() {}, appendChild() {}, insertBefore() {}, remove() {},
+    querySelectorAll: () => [], querySelector: () => null };
+  return els[id];
+}
+const sb = { console, scrollTo() {}, addEventListener() {},
+             brVersion() { return "v3.0.9"; } };   // version.js stand-in (app.js env line)
+sb.window = sb;
+sb.document = { readyState: "complete", hidden: false, title: "",
+  getElementById: fakeEl, querySelector: () => fakeEl("q"), querySelectorAll: () => [],
+  addEventListener() {}, removeEventListener() {}, createElement: () => fakeEl("dyn"), body: fakeEl("body") };
+sb.location = { hash: "#/overview", href: "http://x/#/overview" };
+sb.CalScene = { mount() {}, unmount() {} };
+sb.BRScreens = { overview: { title: "t", mount: {}, load: () => ({}), render: () => "x", init() {} } };
+vm.runInNewContext(fs.readFileSync(jsDir + "/app.js", "utf8"), sb);
+
+sb.location.hash = "#/record/abc-123";
+if (sb.BR.current() !== "record") fail("parameterized record route broken");
+sb.location.hash = "#/proofs";
+if (sb.BR.current() !== "proofs") fail("proofs route broken");
+sb.location.hash = "#/bogus";
+if (sb.BR.current() !== "overview") fail("unknown-route fallback broken");
+
+sb.BRShell.lastGood = { t: Date.now(), data: {} };
+sb.BRShell._failed = false; sb.BRShell.stamp();
+let st = els["livestamp"].textContent;
+if (!st.startsWith("live · updated")) fail("live stamp: " + st);
+sb.BRShell._failed = true; sb.BRShell.stamp();
+st = els["livestamp"].textContent;
+if (!st.startsWith("stale")) fail("stale stamp: " + st);
+sb.BRShell.knownRun = { job_id: "j1", ts: Date.now(), mode: "real" };
+if (!sb.BRShell.realRunKnown()) fail("known REAL run not detected");
+sb.BRShell.knownRun = null;
+sb.BRShell.lastGood = { t: Date.now(), data: { lifecycle: { in_flight: true } } };
+if (!sb.BRShell.realRunKnown()) fail("lifecycle in-flight not detected");
+sb.BRShell.lastGood = { t: Date.now(), data: {} };
+if (sb.BRShell.realRunKnown()) fail("phantom run detected");
+
+// ---- synchronous thenable: screen .load() resolves inline ----
+function syn(res) {
+  const p = { v: undefined, then(f) { p.v = f(res); return p; }, catch() { return p; } };
+  return p;
+}
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// ---- D2: proofs screen - one CTA, KPIs, honest unavailable ----
+function proofsSandbox(payload) {
+  const s2 = { console, location: { hash: "#/proofs" } };
+  s2.window = s2;
+  s2.document = { querySelectorAll: () => [], getElementById: () => null };
+  s2.BR = { esc };
+  s2.BRShell = { poll() {}, stopPoll() {} };
+  s2.BRData = { api: () => syn(payload), post: () => syn({}), gb: (b) => (Number(b) / 1e9).toFixed(1),
+    sums: () => ({}), endpoint: "/x" };
+  s2.BRScreens = {};
+  vm.runInNewContext(fs.readFileSync(jsDir + "/screens/proofs.js", "utf8"), s2);
+  return s2;
+}
+const payA = { runs: [], verify: { source: "index", records: [
+  { bucket_old: "db_1", bucket_new: "db_1_G", index: "main", run_id: "r73", pre: 10, post: 10,
+    delta: 0, verdict: "match", indexers_count: 2, threshold: 2, ok: true, peers_found: ["p1", "p2"],
+    verified_at: 1797000000, via: "scheduled", note: null },
+  { bucket_old: "db_2", bucket_new: "db_2_G", index: "main", run_id: "r73", pre: 30, post: 28,
+    delta: -2, verdict: "mismatch", indexers_count: 2, threshold: 2, ok: true, peers_found: ["p1"],
+    verified_at: 1797000000, via: "cli", note: null },
+  { bucket_old: "db_3", bucket_new: "db_3_G", index: "sec", run_id: null, pre: 5, post: null,
+    delta: null, verdict: null, indexers_count: null, threshold: null, ok: null, peers_found: null,
+    verified_at: null, via: null, note: null } ] }, lifecycle: {}, guard: {} };
+let s2 = proofsSandbox(payA);
+let html = s2.BRScreens.proofs.render(s2.BRScreens.proofs.load().v);
+if (count(html, "btn ember") !== 1) fail("proofs CTA count: " + count(html, "btn ember"));
+if (!html.includes("Run verification now")) fail("proofs primary CTA missing");
+if (!html.includes("MISMATCH")) fail("proofs mismatch row missing");
+if (!html.includes('<div class="n badv">1</div>')) fail("proofs mismatch KPI wrong");
+if (!html.includes("record ↗")) fail("proofs record link missing");
+// honest unavailable: index-only by construction, nothing fabricated
+s2 = proofsSandbox({ runs: [], verify: { source: "unavailable", records: [] }, lifecycle: {}, guard: {} });
+html = s2.BRScreens.proofs.render(s2.BRScreens.proofs.load().v);
+if (!html.includes("INDEX UNREACHABLE")) fail("proofs unavailable badge missing");
+if (!html.includes("unreachable right now")) fail("proofs unavailable panel missing");
+if (count(html, "btn ember") !== 1) fail("proofs CTA count (unavailable)");
+
+// ---- D3: management record - 8 sections, print CTA, reproduce SPL ----
+function recSandbox(hash, payload) {
+  const s3 = { console, location: { hash }, Blob: class {}, URL: { createObjectURL: () => "", revokeObjectURL() {} },
+    setTimeout: () => {} };
+  s3.window = s3;
+  s3.document = { querySelectorAll: () => [], getElementById: () => null,
+    createElement: () => ({ style: {}, click() {}, remove() {} }), body: { appendChild() {} } };
+  s3.BR = { esc };
+  s3.BRShell = { poll() {}, stopPoll() {} };
+  s3.BRData = { api: () => syn(payload), post: () => syn({}), gb: (b) => (Number(b) / 1e9).toFixed(1),
+    sums: () => ({}), endpoint: "/x" };
+  s3.BRScreens = {};
+  vm.runInNewContext(fs.readFileSync(jsDir + "/screens/record.js", "utf8"), s3);
+  return s3;
+}
+const payR = {
+  runs: [{ run_id: "r73", date: "2026-12-12", time: "10:00", duration_s: 65, duration_str: "1 m 05 s",
+    indexes: ["main"], buckets: 2, skipped: "none", status: "ok", event_verdict: "pass", mode: "real",
+    renamed: 2, user: "akai", via: "app_ui", job_id: "9-9-x", warned: false, errored: false,
+    delivery: { delivered: 42, spooled: 43, drained: 1, unconfirmed: 0 } }],
+  verify: { source: "index", records: [
+    { bucket_old: "db_1", bucket_new: "db_1_G", index: "main", run_id: "r73", pre: 10, post: 10,
+      delta: 0, verdict: "match", indexers_count: 2, threshold: 2, ok: true, peers_found: ["p1"],
+      verified_at: 1797000000, via: "scheduled", note: null },
+    { bucket_old: "db_2", bucket_new: "db_2_G", index: "main", run_id: "r73", pre: 30, post: 28,
+      delta: -2, verdict: "mismatch", indexers_count: 2, threshold: 2, ok: true, peers_found: ["p1"],
+      verified_at: 1797000000, via: "scheduled", note: null } ] },
+  bucket_state: [], event_audit: [], audit: [], guard: { mode: "clustered", detail: "server.conf scan" },
+  host: { splunk_home: "/opt/splunk" }, sources: { audit_stream: "index" }, lifecycle: {},
+};
+let s3 = recSandbox("#/record/r73", payR);
+html = s3.BRScreens.record.render(s3.BRScreens.record.load().v);
+if (count(html, '<div class="numsec">') !== 8) fail("record sections: " + count(html, '<div class="numsec">'));
+if (count(html, "btn ember") !== 1) fail("record CTA count (Print record must be the only one)");
+if (!html.includes("Print record")) fail("print CTA missing");
+// the reproduce-SPL rides through esc(): quotes render as &quot;
+if (!html.includes("index=bucket_roller &quot;r73&quot;")) fail("reproduce-SPL line missing");
+if (!html.includes("42")) fail("delivery confirmation numbers missing");
+if (!html.includes("MISMATCH") && !html.includes("mismatch")) fail("mismatch verdict missing");
+JSEOF
+
+    return 0
+}
+
+run_test "73. v3.1.0 §6/§6A seams: lifecycle NDJSON (CLI+enqueue+dry silence+anchors) + br_api verify/lifecycle parsing (fabricated rows) + webapp screens under node vm (routing/stamp/Proofs one-CTA/Record 8 sections)" test_v310_ui_lifecycle
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
