@@ -648,7 +648,7 @@ test_conf_wellformed() {
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
     assert_eq "$confs" "app.conf commands.conf restmap.conf savedsearches.conf searchbnf.conf web.conf " "shipped conf files (v2.9.1: + restmap.conf webapp data endpoint, + web.conf [expose] for the Web-port proxy)" || return 1
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_eventcount.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py and its pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; v3.0.4: + event-count audit module br_eventcount.py)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_eventcount.py br_logparse.py br_verify.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py and its pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; v3.0.4: + event-count audit module br_eventcount.py; v3.1.0: + verification engine br_verify.py)" || return 1
     python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
               "$APP_DIR/default/savedsearches.conf" <<'PYEOF'
 import sys
@@ -688,6 +688,29 @@ for key in ('enableSched', 'cron_schedule', 'dispatch.earliest_time', 'dispatch.
         raise SystemExit('savedsearch stanza missing ' + key)
 if '| collect' not in snap['search'] or 'index=bucket_roller_snapshot' not in snap['search']:
     raise SystemExit('snapshot search must collect into index=bucket_roller_snapshot')
+
+# v3.1.0 §3: the two verification stanzas must exist, carry the documented
+# keys, collect into bucket_roller_snapshot with EXPLICIT sourcetypes, and
+# stamp _time explicitly (the §3.3 G-fix: collect would otherwise stamp the
+# dispatch-window edge - spike V1).
+for stanza, kinds in (('bucket_roller_verification_counts',
+                       ('verify_count', 'verify_verdict')),
+                      ('bucket_roller_verification_placement',
+                       ('verify_placement',))):
+    stz = ss.get(stanza)
+    if stz is None:
+        raise SystemExit('missing [%s] in savedsearches.conf' % stanza)
+    for key in ('enableSched', 'cron_schedule', 'dispatch.earliest_time',
+                'dispatch.latest_time', 'search'):
+        if key not in stz:
+            raise SystemExit('verify stanza missing ' + key)
+    if '| collect' not in stz['search'] or 'index=bucket_roller_snapshot' not in stz['search']:
+        raise SystemExit(stanza + ' must collect into index=bucket_roller_snapshot')
+    for kind in kinds:
+        if 'bucket_roller:' + kind not in stz['search']:
+            raise SystemExit(stanza + ' missing sourcetype bucket_roller:' + kind)
+    if '_time=now()' not in stz['search']:
+        raise SystemExit(stanza + ' must eval _time=now() before collect (§3.3)')
 print('ok')
 PYEOF
     # nav must list the new Audit Trail view (v2.2.0)
@@ -1657,7 +1680,7 @@ SPLUNK_EOF
 test_selfcontained_structure() {
     local bins f hits paktok
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_eventcount.py br_logparse.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py + pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; v3.0.4: + event-count audit module br_eventcount.py; nothing else)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_eventcount.py br_logparse.py br_verify.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py + pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; v3.0.4: + event-count audit module br_eventcount.py; v3.1.0: + verification engine br_verify.py; nothing else)" || return 1
     for f in bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue brqueue.py brsetup.py; do
         [[ -x "$APP_DIR/bin/$f" ]] || { printf '  not executable: %s\n' "$f" >&2; return 1; }
     done

@@ -31,7 +31,10 @@ Read-only actions (status, detect, count) and rehearsal queueing
 (dry_run/test_mode) need any authenticated session. v3.0.6 publish_snapshot
 (delivers the per-bucket inventory into bucket_roller_snapshot via the operator
 session) also needs any authenticated session - it writes app audit data only,
-never user indexes/buckets. The standalone guard
+never user indexes/buckets. v3.1.0 verify_now (§3.5 "Run verification now")
+dispatches the two verification stanzas immediately via the operator session -
+read-only scans + app-audit writes only, any authenticated session; a refused
+stanza defers to the */5 cron backstop, never loses the pass. The standalone guard
 refusal is enforced HERE, not merely displayed: a REAL queue on a
 non-clustered instance is refused unless the operator sets force=true (v3.0.3
 audited bypass; the CLI's --force equivalent). Index names are re-validated
@@ -407,6 +410,44 @@ def _idx_transport(session_key):
     auth = {"session_key": session_key} if session_key else None
     uri = INDEX_MGMT_URI or ec._mgmt_uri_from_home(home)
     return ec.RestTransport(splunk_home=home, auth=auth, mgmt_uri=uri, deadline_s=30)
+
+
+# v3.1.0 §3 verification stanzas (savedsearches.conf): the UI "Run verification
+# now" button dispatches BOTH immediately instead of waiting for the */5 cron.
+VERIFY_STANZAS = ("bucket_roller_verification_counts",
+                  "bucket_roller_verification_placement")
+
+
+def verify_dispatch(session_key):
+    """POST /servicesNS/nobody/bucket_roller/saved/searches/<stanza>/dispatch
+    for each verification stanza via the operator session. HONEST state: a
+    stanza that refuses (auth wall, endpoint not served on this node) is
+    reported per-stanza - the */5 cron cycle still runs the full pass, so a
+    refusal defers, never loses, the verification. Returns
+    {ok, dispatched[], refused[{name, error}], note}."""
+    import br_eventcount as ec
+    try:
+        tr = _idx_transport(session_key)
+    except ec.CountError as e:
+        return {"ok": False, "dispatched": [], "refused": [],
+                "error": "transport unavailable: %s" % e,
+                "note": "the */5 cron cycle still runs the verification pass"}
+    dispatched, refused = [], []
+    for name in VERIFY_STANZAS:
+        url = "%s/servicesNS/nobody/bucket_roller/saved/searches/%s/dispatch" % (tr.mgmt, name)
+        try:
+            # dispatch answers 200/201 with an empty-ish body; _request parses
+            # JSON or raises - treat any exception as a refusal (honest).
+            tr._request("POST", url, params={})
+            dispatched.append(name)
+        except Exception as e:   # noqa: BLE001 - any refusal is reported per-stanza
+            refused.append({"name": name, "error": str(e)})
+    ok = bool(dispatched)
+    note = ("both verification stanzas dispatched now (cron cycle is the backstop)"
+            if not refused else
+            "%d stanza(s) refused: %s - the */5 cron cycle still runs the full pass"
+            % (len(refused), ", ".join(r["name"] for r in refused)))
+    return {"ok": ok, "dispatched": dispatched, "refused": refused, "note": note}
 
 
 def _scalar(v):
@@ -905,6 +946,20 @@ class BrApiHandler(BaseRestHandler):
                 res = publish_snapshot(key, run_id=rid, user=user)
                 if res.get("ok"):
                     invalidate_scan_cache()
+                self._reply(200 if res.get("ok") else 500, res)
+            elif action == "verify_now":
+                # v3.1.0 §3.5 "Run verification now": dispatch BOTH verification
+                # stanzas immediately (instead of waiting for the */5 cron).
+                # READ-ONLY scans + app-audit writes only - non-destructive, so
+                # any authenticated session suffices (same class as count/
+                # publish_snapshot). HONEST per-stanza state: refusals defer to
+                # the cron backstop, they never lose the pass.
+                key = getattr(self, "sessionKey", None)
+                if not key:
+                    self._reply(401, {"ok": False, "error":
+                                      "operator session unavailable - cannot dispatch the verification schedules"})
+                    return
+                res = verify_dispatch(key)
                 self._reply(200 if res.get("ok") else 500, res)
             elif action == "queue":
                 idxs = validate_queue_indexes(body.get("indexes"))

@@ -389,7 +389,7 @@ ingest_log_event() {
 # The single spool-first entry point. Never fails the run over ingestion.
 record_dispatch() {
     local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
-    local tidx="${7:-}" st="${8:-}" key payload suffix="" rc=1
+    local tidx="${7:-}" st="${8:-}" key payload
     [[ -n "$st" ]] || st="bucket_roller:cli"
     tidx="${tidx:-${ONESHOT_INDEX:-$HEC_INDEX}}"; LAST_EVENT_KEY=""; LAST_REST_RC=1
 
@@ -404,7 +404,20 @@ record_dispatch() {
     payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st")"
     EVENT_KEY_CUR=""
 
-    # (2) SPOOL FIRST - durable truth from this line on (§1.1). HEC store when
+    dispatch_payload "$payload" "$tidx" "$st" "$key" "$action"
+}
+
+# dispatch_payload PAYLOAD TIDX ST KEY [ACTION] - the spool-first CORE (§1.1/
+# §1.2), shared by record_dispatch (scalar events built here) and verify_run
+# (br_verify NDJSON envelopes that already carry their own event_key). Steps:
+# durable spool append -> best-effort immediate delivery -> pending-confirm
+# registration. NEVER fails the caller over ingestion (rc is meaningless; the
+# landing verdict comes from the read-back confirmation, §1.2). ACTION is only
+# used in the auth-wall WARN text.
+dispatch_payload() {
+    local payload="$1" tidx="$2" st="$3" key="$4" action="${5:-record}" suffix="" rc=1
+
+    # (1) SPOOL FIRST - durable truth from this line on (§1.1). HEC store when
     # HEC is configured; else the oneshot stream (snapshot inventory keeps its
     # own _snapshot file - each drains to its own index/sourcetype).
     SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
@@ -415,7 +428,7 @@ record_dispatch() {
         oneshot_spool_append "$payload" "$suffix" || true
     fi
 
-    # (3) immediate delivery attempt (best effort; rc never counts as landed).
+    # (2) immediate delivery attempt (best effort; rc never counts as landed).
     if [[ "${SPLUNK_STOPPED:-0}" -eq 1 && "${SPLUNK_STARTED:-0}" -eq 0 ]]; then
         rc=1   # stopped window: delivery cannot succeed; the spool line carries it
     elif [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
@@ -449,10 +462,122 @@ record_dispatch() {
         log WARN oneshot_error "oneshot delivery refused (action=${action}): the keyed REST channel AND 'splunk add oneshot' both answer 401/403 (enterprise auth wall). Records spool to ${ONESHOT_SPOOL_DIR:-<spool disabled>} (they drain on a later successful run); the local log remains source of truth. Single remedy - refresh the service user's cached session once, then re-run (this spool drains; later runs auto-load the session, no further steps): su - ${SPLUNK_USER} -c '${SPLUNK_HOME:-<splunk-home>}/bin/splunk login'  (--auth KEY remains available for operators who prefer threading it.)"
     fi
 
-    # (4) pending read-back confirmation (§1.2): confirm_pending_records turns
+    # (3) pending read-back confirmation (§1.2): confirm_pending_records turns
     # these keys into CONFIRMED landings or keeps them for the drain retry.
     PENDING_KEYS+=("$key")
     PENDING_GROUPS+=("${tidx}|${st}")
+}
+
+# v3.1.0 §3.6: ONE-SHOT VERIFICATION PASS (CLI `bucket-roller --verify [index=...]`).
+# Same logic as the scheduled stanzas, manual trigger, AUDITED LIKE EVERY ACTION:
+# br_verify.py computes the three record kinds from the registered verify_target
+# records + node state (live management REST), and EVERY record goes through the
+# spool-first dispatch_payload core (§1.1) - nothing is "sent" without a durable
+# spool line behind it; confirm_pending_records gives the honest landed count.
+# Exit 0 = pass COMPUTED (verdicts may be match/mismatch/pending - §3.4);
+# 1 = transport/input failure (honest error JSON, NEVER a fabricated record).
+verify_run() {
+    local idx_filter="${1:-}" mod="$APP_ROOT/bin/br_verify.py" auth_kf="" out=""
+    local line st tidx key tally_line verdicts_seen=0
+    echo "verification pass (one-shot; targets = registered verify_target records; index filter: ${idx_filter:-none})"
+    if [[ ! -f "$mod" ]]; then
+        echo "ERROR: $mod missing - verification engine unavailable (honest failure, nothing fabricated)." >&2
+        return 1
+    fi
+    out="$(mktemp 2>/dev/null)" || { echo "ERROR: cannot create temp file for verify output" >&2; return 1; }
+    auth_kf="$(session_key_file)" || auth_kf=""
+    # shellcheck disable=SC2086
+    if ! ec_bundled_py "$out" "$mod" --live --splunk-home "$SPLUNK_HOME" \
+            ${idx_filter:+--verify-index "$idx_filter"} \
+            ${auth_kf:+--session-key-file "$auth_kf"} \
+            --event-key-prefix "$RUN_ID"; then
+        # honest failure: whatever br_verify printed (error JSON) IS the report.
+        [[ -s "$out" ]] && cat "$out"
+        rm -f "$out" 2>/dev/null || true
+        echo "ERROR: verification pass could not be computed (transport/input failure above). Nothing fabricated; re-run when the management REST is reachable." >&2
+        return 1
+    fi
+    if [[ -n "$auth_kf" ]]; then rm -f "$auth_kf" 2>/dev/null || true; fi
+
+    if [[ ! -s "$out" ]]; then
+        rm -f "$out" 2>/dev/null || true
+        echo "ERROR: verification engine returned no records (no registered targets? registry query failed?)" >&2
+        return 1
+    fi
+
+    # dispatch every NDJSON record through the spool-first core. Each line is a
+    # complete envelope (time/host/index/source/sourcetype/event{...event_key}).
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        st="${line#*\"sourcetype\":\"}"; st="${st%%\"*}"
+        [[ "$st" == "$line" ]] && st="bucket_roller:verify"   # no marker (defensive)
+        tidx="$SNAPSHOT_INDEX"   # §3.2c documented choice: snapshot index family
+        key="${line#*\"event_key\":\"}"; key="${key%%\"*}"
+        [[ "$key" == "$line" ]] && key=""   # no event_key marker (defensive)
+        dispatch_payload "$line" "$tidx" "$st" "$key" "${st##*:}"
+        verdicts_seen=$((verdicts_seen + 1))
+    done < "$out"
+    rm -f "$out" 2>/dev/null || true
+
+    # ONE bounded confirmation attempt (same policy as the run's hygiene pass):
+    # warm-up lag resolves within seconds; whatever stays unconfirmed simply
+    # drains on a later run (the durable spool is the promise).
+    local saved_confirm_retries="$CONFIRM_RETRIES"
+    CONFIRM_RETRIES=1
+    confirm_pending_records >/dev/null 2>&1 || true
+    CONFIRM_RETRIES="$saved_confirm_retries"
+
+    # audit the pass itself (§3.6 "audited like every action") - the tally line.
+    tally_line="records_emitted=${verdicts_seen} index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT}"
+    record_dispatch INFO verify_run "" "" "" "one-shot verification pass complete; ${tally_line}; verdicts in ${SNAPSHOT_INDEX} (sourcetypes bucket_roller:verify_placement|verify_count|verify_verdict); unconfirmed records drain on a later run (durable spool)"
+    echo "verification pass complete: ${tally_line}"
+    echo "proofs land in index=${SNAPSHOT_INDEX}: verify_placement (>=2 indexers), verify_count + verify_verdict (pre vs post, match|mismatch|pending)"
+    return 0
+}
+
+# v3.1.0 §3.2: "immediately after run_end" - BEST-EFFORT kick of the two
+# verification schedules via the saved-searches dispatch endpoint. Honest
+# state: if the endpoint refuses (auth wall, endpoint not served here), the
+# <=5-min cron cycle still runs the pass - the kick is an accelerator, never
+# a dependency. The app namespace rides SPLUNK_USER (same idiom as the
+# keyed-REST namespaced receivers variant).
+verify_dispatch_one() {   # verify_dispatch_one <stanza-name> -> http code ("")
+    local name="$1" code=""
+    command -v curl >/dev/null 2>&1 || { printf ''; return; }
+    code="$(
+        {
+            # NB: if-fi (NOT [[ ]] && cmd): pipefail-safe config pipeline.
+            if [[ -n "${SESSION_KEY:-}" ]]; then
+                printf 'header = "Authorization: Splunk %s"\n' "$(hec_cfg_escape "$SESSION_KEY")"
+            fi
+            if [[ -n "${REST_CA_BUNDLE:-}" ]]; then
+                printf 'cacert = "%s"\n' "$(hec_cfg_escape "$REST_CA_BUNDLE")"
+            fi
+            if [[ "$REST_INSECURE" -eq 1 ]]; then
+                printf 'insecure\n'
+            fi
+        } | curl -sS -m 10 --config - \
+            -o /dev/null -w '%{http_code}' -X POST \
+            "${BUCKET_ROLLER_MGMT_REST_BASE:-https://127.0.0.1:8089}/servicesNS/${SPLUNK_USER:-nobody}/bucket_roller/saved/searches/${name}/dispatch" 2>/dev/null
+    )" || code=""
+    printf '%s' "$code"
+}
+
+verify_dispatch_trigger() {
+    local name code ok_names="" fail_names=""
+    for name in bucket_roller_verification_counts bucket_roller_verification_placement; do
+        code="$(verify_dispatch_one "$name")" || code=""
+        if [[ "$code" =~ ^2 ]]; then
+            ok_names="${ok_names:+${ok_names} }${name}"
+        else
+            fail_names="${fail_names:+${fail_names} }${name}(http=${code:-none})"
+        fi
+    done
+    if [[ -n "$fail_names" ]]; then
+        log INFO verify_dispatch "immediate verification kick PARTIAL: dispatched [${ok_names:-none}]; refused [${fail_names}]. The <=5-min cron cycle (*/5 * * * *) still runs the full pass - honest state, nothing lost."
+    else
+        log INFO verify_dispatch "immediate verification kick: dispatched [${ok_names}] right after run_end (cron cycle is the backstop)."
+    fi
 }
 
 # rest_deliver_attempt PAYLOAD TIDX ST -> rc 0 when the keyed receivers/simple
@@ -2466,6 +2591,7 @@ parse_args() {
     FLAG_HEC_SPOOL_DIR_GIVEN=""
     FLAG_TEST_MODE="" FLAG_TEST_BUCKETS="" FLAG_TEST_EVENTS="" FLAG_TEST_COLD_BUCKETS=""
     FLAG_I_KNOW_STANDALONE=""
+    FLAG_VERIFY="" FLAG_VERIFY_INDEX=""
     CONFIG_FILE_GIVEN=""
     declare -ga FLAG_INDEX_LIST=() FLAG_EXCLUDE_LIST=()
 
@@ -2503,6 +2629,13 @@ parse_args() {
             --hec-spool-dir)   [[ $# -ge 2 ]] || { echo "ERROR: --hec-spool-dir requires a value" >&2; exit 2; }; FLAG_HEC_SPOOL_DIR="$2"; FLAG_HEC_SPOOL_DIR_GIVEN=1; shift ;;
             --hec-spool-dir=*) FLAG_HEC_SPOOL_DIR="${1#*=}"; FLAG_HEC_SPOOL_DIR_GIVEN=1 ;;
             --as-root)         FLAG_AS_ROOT=1 ;;
+            # v3.1.0 §3.6: one-shot verification pass. Optional trailing
+            # positional scopes it: --verify index=<name> (or --verify=<name>).
+            --verify)          FLAG_VERIFY=1
+                               if [[ $# -ge 2 && "$2" == index=* ]]; then
+                                   FLAG_VERIFY_INDEX="${2#index=}"; shift
+                               fi ;;
+            --verify=*)        FLAG_VERIFY=1; FLAG_VERIFY_INDEX="${1#--verify=}" ;;
             --i-know-standalone) FLAG_I_KNOW_STANDALONE=1 ;;
             --force)           FLAG_FORCE=1 ;;
             --test-mode)      FLAG_TEST_MODE=1 ;;
@@ -2930,7 +3063,12 @@ verify_target_emit() {
     if [[ -n "$pre_file" && -f "$pre_file" && -n "$earliest" ]]; then
         # per_bucket entry matching the registered range (first match wins -
         # overlapping ranges are a documented dbinspect/tstats caveat).
-        pre_count="$(ec_bundled_py /dev/null -c 'import json,sys
+        # NB: ec_bundled_py redirects the script's stdout to its FIRST arg -
+        # capture via a temp file, never /dev/null (that would swallow it).
+        local pre_tmp=""
+        pre_tmp="$(mktemp 2>/dev/null)" || pre_tmp=""
+        if [[ -n "$pre_tmp" ]]; then
+            ec_bundled_py "$pre_tmp" -c 'import json,sys
 try:
     r = json.load(open(sys.argv[1]))
 except Exception:
@@ -2941,7 +3079,10 @@ for b in r.get("per_bucket", []):
         print(c if c is not None else "null")
         break
 else:
-    print("null")' "$pre_file" "$earliest" "$latest" 2>/dev/null)" || pre_count="null"
+    print("null")' "$pre_file" "$earliest" "$latest" || true
+            pre_count="$(cat "$pre_tmp" 2>/dev/null)" || pre_count="null"
+            rm -f "$pre_tmp" 2>/dev/null || true
+        fi
         [[ "$pre_count" =~ ^-?[0-9]+$ ]] || pre_count="null"
     fi
     HEC_EVENT_EXTRA=""
@@ -3277,6 +3418,14 @@ main() {
         RUN_ID="$(uuidgen)"
     else
         RUN_ID="$(date +%s)-$$-${RANDOM}-$(od -An -tx1 -N4 /dev/urandom 2>/dev/null | tr -d ' \n' || echo deadbeef)"
+    fi
+
+    # v3.1.0 §3.6: --verify is a ONE-SHOT READ-ONLY pass - it runs BEFORE the
+    # migration lock/header/run_start (no migration is announced or taken) and
+    # exits with the pass verdict. Same event-key vocabulary as real runs.
+    if [[ "${FLAG_VERIFY:-0}" -eq 1 ]]; then
+        verify_run "${FLAG_VERIFY_INDEX:-}" || exit 1
+        exit 0
     fi
 
     print_header
@@ -3631,12 +3780,22 @@ print(f(r.get("events_before")), f(r.get("events_after")), f(r.get("delta")), r.
     fi
     HEC_EVENT_EXTRA=""
     RUN_END_LOGGED=1
-    # v3.1.0: silent FINAL hygiene pass - the run_end record itself (and any
-    # straggler from this window) gets ONE last best-effort confirmation, so a
-    # fully-delivering run can end with an EMPTY spool. Accounting already
-    # happened (index_delivered/index_unconfirmed above); single attempt, no
-    # retry sleeps - the run is over, and whatever stays unconfirmed simply
-    # re-delivers on a later run (the durable spool is the promise).
+    # v3.1.0 §3.2: "immediately after run_end" - best-effort kick of the two
+    # verification schedules (cron <=5 min is the backstop; honest partial
+    # state is logged). BEFORE the final hygiene pass below, so the kick's own
+    # audit record joins the same confirm sweep (a fully-delivering run ends
+    # with an EMPTY spool). Dry-run previews rename nothing -> nothing to
+    # verify -> no kick.
+    if [[ $DRY_RUN -ne 1 ]]; then
+        verify_dispatch_trigger
+    fi
+    # v3.1.0: silent FINAL hygiene pass - the run_end record (and the kick's
+    # audit line, and any straggler from this window) gets ONE last
+    # best-effort confirmation, so a fully-delivering run can end with an
+    # EMPTY spool. Accounting already happened (index_delivered/
+    # index_unconfirmed above); single attempt, no retry sleeps - the run is
+    # over, and whatever stays unconfirmed simply re-delivers on a later run
+    # (the durable spool is the promise).
     local saved_confirm_retries="$CONFIRM_RETRIES"
     CONFIRM_RETRIES=1
     confirm_pending_records >/dev/null 2>&1 || true
