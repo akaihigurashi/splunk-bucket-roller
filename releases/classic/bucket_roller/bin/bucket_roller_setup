@@ -141,9 +141,28 @@ command -v curl >/dev/null 2>&1 || { row error missing_curl "curl is required fo
 
 # --- status ------------------------------------------------------------------
 if [[ "$action" == "status" ]]; then
+    # v3.1.0 §5.1 (N1): cluster-context HONESTY. The rows below are THIS
+    # node's local view. On an indexer cluster the index defs can be
+    # peer-local and invisible to this node's view (audit U06: the CM showed
+    # MISSING while the peers held the defs) - and a bare local create on a
+    # manager yields a CM-LOCAL index (repFactor=0; search/local stanza only)
+    # the peers NEVER see (spike-tm lab observation). The advice text must
+    # therefore never recommend local create_indexes on a cluster manager
+    # without the cluster-wide caveat. CSV-safe detail: NO commas (the
+    # cluster_check contract - semicolons/dashes only).
+    st_cluster_mode="unknown"
+    # shellcheck disable=SC1091  # sibling lib resolved at runtime (same pattern as br-splunk-home.sh)
+    if source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/br-cluster-guard.sh" 2>/dev/null; then
+        st_cluster_mode="$(br_detect_cluster_mode 2>/dev/null || printf 'unknown')"
+    fi
     for i in "${idx_list[@]}"; do
-        if index_exists "$i"; then row "$i" present "index exists"
-        else row "$i" missing "NOT created yet - run: | brsetup -action create_indexes"; fi
+        if index_exists "$i"; then
+            row "$i" present "index exists (this node's view)"
+        elif [[ "$st_cluster_mode" == "clustered" ]]; then
+            row "$i" missing "NOT in this node's local view - on an indexer cluster that does NOT prove absence: defs can be peer-local (verify on EVERY node; brsetup -action cluster_check gives the membership verdict). Do NOT just run local create_indexes here: a bare POST /services/data/indexes on a manager creates a CM-LOCAL index (repFactor=0) the peers never see - define it CLUSTER-WIDE (manager app / your cluster process) then verify presence on every node."
+        else
+            row "$i" missing "NOT created yet - run: | brsetup -action create_indexes"
+        fi
     done
     hec_body="$(rest_get "/services/data/inputs/http?count=1000" 2>/dev/null || true)"
     if printf '%s' "$hec_body" | grep -q "$hec_input"; then
@@ -156,13 +175,27 @@ fi
 
 # --- create_indexes (idempotent) ----------------------------------------------
 if [[ "$action" == "create_indexes" ]]; then
+    # v3.1.0 §5.1 (N3): on a clustered node the bare POST below creates a
+    # LOCAL index only - the spike-tm lab observation: a bare CM
+    # POST /services/data/indexes yielded a CM-LOCAL repFactor=0 index the
+    # peers NEVER saw. The row says so loudly instead of implying the index
+    # is now cluster-wide.
+    ci_cluster_mode="unknown"
+    # shellcheck disable=SC1091  # sibling lib resolved at runtime (same pattern as br-splunk-home.sh)
+    if source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")/br-cluster-guard.sh" 2>/dev/null; then
+        ci_cluster_mode="$(br_detect_cluster_mode 2>/dev/null || printf 'unknown')"
+    fi
     for i in "${idx_list[@]}"; do
         if index_exists "$i"; then
             row "$i" present "already exists - nothing to do"
             continue
         fi
         if rest_post "/services/data/indexes" "name=$i" >/dev/null; then
-            row "$i" created "index created (defaults; retention is your policy)"
+            if [[ "$ci_cluster_mode" == "clustered" ]]; then
+                row "$i" created "index created - BUT this node is clustered: the bare POST creates a LOCAL index only (repFactor=0; peers never see it). Define it CLUSTER-WIDE (manager app / your cluster process) and verify presence on EVERY node before the first migration run."
+            else
+                row "$i" created "index created (defaults; retention is your policy)"
+            fi
         else
             row "$i" failed "POST /services/data/indexes failed (HTTP ${rc2:-none}); create it via Settings > Indexes or your cluster process"
         fi

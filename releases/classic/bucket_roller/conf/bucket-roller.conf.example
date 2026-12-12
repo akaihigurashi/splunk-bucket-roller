@@ -15,6 +15,7 @@
 # lock_file=$SPLUNK_HOME/etc/apps/bucket_roller/state/bucket-roller.lock # --lock-file / BUCKET_ROLLER_LOCK_FILE
 # dry_run=0                        # --dry-run / BUCKET_ROLLER_DRY_RUN (1/true/yes)
 # test_mode=0                      # --test-mode / BUCKET_ROLLER_TEST_MODE (seed synthetic legacy buckets)
+# cleanup_fixtures=0               # --cleanup-fixtures / BUCKET_ROLLER_CLEANUP_FIXTURES (delete recorded fixture dirs; verified stop window)
 # test_buckets=3                   # --test-buckets N / BUCKET_ROLLER_TEST_BUCKETS
 # test_events=200                  # --test-events M / BUCKET_ROLLER_TEST_EVENTS
 # yes=0                            # --yes / BUCKET_ROLLER_YES (skip confirmation)
@@ -23,6 +24,23 @@
 # hec_url=                         # --hec-url / BUCKET_ROLLER_HEC_URL (e.g. https://splunk:8088)
 # hec_token=                       # --hec-token / BUCKET_ROLLER_HEC_TOKEN
 # hec_index=bucket_roller          # --hec-index / BUCKET_ROLLER_HEC_INDEX
+#
+# v3.1.0 TLS options for the KEYED REST ingest channel (§4, NEW-2 fix).
+# Policy (documented): LOCAL management probes (roll-hot-buckets etc.) keep
+# the unauth-first `curl -sk` pattern - they only READ instance state. The
+# keyed ingest channel (receivers/simple with your session key) defaults to
+# SYSTEM CAs; on self-signed TLS it is dead unless you point it at a trust
+# anchor or explicitly opt out:
+# rest_ca_bundle=                  # path to a CA bundle (curl cacert). Env:
+#                                  # BUCKET_ROLLER_REST_CA_BUNDLE. No flag.
+# rest_insecure=0                  # true = TLS verification OFF for the keyed
+#                                  # channel (curl insecure). EXPLICIT, loud
+#                                  # audit line per run while set. Env:
+#                                  # BUCKET_ROLLER_REST_INSECURE. No flag.
+# Default behavior when NEITHER is set and the handshake fails: ONE WARN
+# naming exactly this fix; the oneshot service-identity fallback carries
+# every record (durable spool included) - nothing is lost, the keyed channel
+# is simply explained-as-dead instead of silently dead.
 # as_root=0                        # --as-root / BUCKET_ROLLER_AS_ROOT (OPTIONAL
 #                                  #  root edge-case path: systemctl stop/start,
 #                                  #  Restart= masking, chown safety net)

@@ -1,5 +1,60 @@
 # Changelog
 
+## v3.1.0
+
+**Verification + delivery-integrity release (spec /tmp/opencode/v310-SPEC.md,
+audit 2026-12-11).** Spool-first delivery with read-back confirmation fixes
+the F-A blocker (records lost during the post-restart warm-up window); every
+run record now carries a deterministic per-record event key; a two-leg
+verification pass proves placement (>= 2 indexers) and event-count parity for
+EVERY renamed bucket; the webapp grows a Proofs screen, a printable
+Management Record per run, and restart-lifecycle visibility.
+
+* **F-A spool-first delivery (§1)**: every record is written to the durable
+  spool FIRST, then delivery is attempted; a record counts as delivered only
+  when read-back confirmation finds its deterministic event key
+  (`run_id:seq:action`) in the index (bounded retries, at-least-once safe via
+  the dedupe key). rc=0 from `splunk add oneshot` during the warm-up window
+  no longer deletes the record - unconfirmed records stay in the spool and
+  `index_unconfirmed=` is reported honestly at window end (WARN, never
+  silent). Fixes the audit F-A blocker (cluster C2 -9 / C3 -17, standalone
+  S3 -20 rename envelopes lost).
+* **F-F per-record events (§2)**: spool batches drain as N separate
+  single-line deliveries (no more multi-line blob events), each carrying its
+  own deterministic key; drain confirms per record before truncate.
+* **Verification pass (§3/§3A)**: every rename registers a `verify_target`
+  record (audit index); two scheduled stanzas plus the `bucket-roller
+  --verify` CLI engine (br_verify.py reference impl) emit
+  `verify_placement` / `verify_count` / `verify_verdict` records into
+  bucket_roller_snapshot: placement >= 2 indexers (master buckets REST,
+  component-wise `<index>~<gen>~<guid>` title match), post-replication event
+  count == pre-rename count (dbinspect max(), confined to the registry-join
+  subsearch - G-scope), verdict math with a documented 30-min settle grace;
+  pending/mismatch states honest, baselines NEVER fabricated. Test mode
+  creates legacy-format fixtures on CLUSTER MEMBERS (M3) with
+  `--cleanup-fixtures` for safe teardown.
+* **F-B TLS unification (§4)**: `rest_ca_bundle` / `rest_insecure` config keys
+  for the keyed REST channel (self-signed TLS); loud audit line when used;
+  system CAs by default, one WARN naming the fix on handshake failure, then
+  the oneshot fallback carries everything.
+* **Docs honesty (§5)**: setup status is cluster-context aware (peer-local
+  index defs are INVISIBLE to this node's view, not MISSING); runbook: define
+  `bucket_roller` + `bucket_roller_snapshot` CLUSTER-WIDE on the manager
+  before first run; searchbnf [brsetup] gains `detect` + `cluster_check`.
+* **UI (§6/§6A)**: Proofs screen (KPIs, run/verdict/index filters, per-bucket
+  proof table, ONE CTA "Run verification now", INDEX UNREACHABLE honest
+  panel); Management Record (`#/record/<run_id>`, 8 sections, print-ready
+  paper mode); restart-lifecycle visibility - impact dialog before any REAL
+  queue, restart banner + live/stale stamp, overview catch-up card, in-flight
+  stepper with downtime band; polling controller (10 s screens / 5 s in
+  flight, hidden-tab pause). Brand tokens; type floor >= 13 px.
+* **Tests (§7)**: warm-up-window delivery test (FAILS against v3.0.9 by
+  design - fail->pass evidence kept), per-record granularity test,
+  verification-logic tests (verdict math / placement parse / registry
+  loading / stanza G-scope + explicit-_time gates), delivery sub-suite;
+  version lockstep extended for the v3.1.0 surfaces (eight screens,
+  single-valued ?v= asset refs).
+
 ## v3.0.9
 
 **Browser-as-user E2E defect pass (real Playwright session against the lab,
