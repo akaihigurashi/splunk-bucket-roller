@@ -930,6 +930,8 @@ FAKEEOF
 test_hec_spool_and_drain() {
     local bin="$TMPDIR_TEST/fakebin-spool" spool="$TMPDIR_TEST/spooltest" logf
     rm -rf "$spool"; mkdir -p "$spool"
+    DELIVERED_COUNT=0; SPOOLED_COUNT=0; DRAINED_COUNT=0
+    PENDING_KEYS=(); PENDING_GROUPS=()
     make_fake_curl "$bin"
     PATH="$bin:$PATH"
     HEC_URL="http://127.0.0.1:8088"
@@ -965,15 +967,31 @@ for line in open(sys.argv[1]):
         json.loads(line)' "$spool/sub/events.ndjson" || { printf '  spool is not NDJSON\n' >&2; return 1; }
 
     # Drain with a succeeding curl: re-POST every event, then truncate.
+    # v3.1.0 SEMANTIC UPDATE (spec §1.4): truncate happens after the READ-BACK
+    # CONFIRMATION, not after the re-POST rc. The hermetic confirm seam
+    # (BUCKET_ROLLER_CONFIRM_SEARCH_CMD) stands in for the index read-back and
+    # reports every re-POSTed key as landed; the truncation assertion below is
+    # unchanged - it now proves confirm-before-truncate end to end.
     FAKE_CURL_MODE=ok
     export FAKE_CURL_MODE
     : > "$logf"
+    cat > "$TMPDIR_TEST/confirm-all.sh" <<'EOF'
+#!/bin/sh
+for k in "$@"; do printf '%s\n' "$k"; done
+EOF
+    chmod +x "$TMPDIR_TEST/confirm-all.sh"
+    BUCKET_ROLLER_CONFIRM_SEARCH_CMD="$TMPDIR_TEST/confirm-all.sh"
+    export BUCKET_ROLLER_CONFIRM_SEARCH_CMD
     hec_spool_drain || { printf '  hec_spool_drain must never fail the run\n' >&2; return 1; }
     grep -q '"action":"spool_test"' "$logf" \
         || { printf '  drained event not re-POSTed\n' >&2; return 1; }
     local sz
     sz="$(stat -c %s "$spool/sub/events.ndjson")"
-    assert_eq "$sz" "0" "spool truncated after successful drain" || return 1
+    assert_eq "$sz" "0" "spool truncated after confirmed drain" || return 1
+    # the confirmed landing counts (DELIVERED_COUNT = confirmed-only, §1.3)
+    [[ "$DELIVERED_COUNT" -ge 1 ]] \
+        || { printf '  confirmed drain did not count DELIVERED_COUNT (%d)\n' "$DELIVERED_COUNT" >&2; return 1; }
+    unset BUCKET_ROLLER_CONFIRM_SEARCH_CMD   # no leak into later tests
     return 0
 }
 

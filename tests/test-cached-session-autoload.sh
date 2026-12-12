@@ -229,6 +229,21 @@ xml_token() {
     printf '<auth><username>admin</username><sessionkey>%s</sessionkey><cookie>splunkd_8089</cookie></auth>\n' "$1"
 }
 
+# make_confirm_seam DIR -> export BUCKET_ROLLER_CONFIRM_SEARCH_CMD pointing at
+# a stand-in that reports EVERY spooled key as landed. v3.1.0 §1.3: DELIVERED_COUNT
+# counts READ-BACK-CONFIRMED landings only - the channel mechanics (keyed 200,
+# su oneshot, secrecy) are asserted as before; this seam stands in for the
+# index read-back so the confirm-before-count path is exercised hermetically.
+make_confirm_seam() {
+    local w="$1"
+    cat > "$w/confirm-all.sh" <<'EOF'
+#!/bin/sh
+for k in "$@"; do printf '%s\n' "$k"; done
+EOF
+    chmod +x "$w/confirm-all.sh"
+    export BUCKET_ROLLER_CONFIRM_SEARCH_CMD="$w/confirm-all.sh"
+}
+
 # ----------------------------------------------------------------------------
 # cs1: cached-session autoload (both plausible formats) -> keyed channel 200
 # ----------------------------------------------------------------------------
@@ -266,7 +281,12 @@ test_cs1_autoload_formats() {
         DELIVERED_COUNT=0
         rest_send_event INFO cs1_action "" "" "" "cs1 keyed-channel probe" \
             || { printf '  cs1: keyed receivers/simple did not land (rc=$?)\n' >&2; exit 1; }
-        [[ "$DELIVERED_COUNT" -eq 1 ]] || { printf '  cs1: DELIVERED_COUNT=%d\n' "$DELIVERED_COUNT" >&2; exit 1; }
+        # v3.1.0 §1.3 SEMANTIC UPDATE: DELIVERED_COUNT counts CONFIRMED
+        # landings only - the keyed 200 above is the ATTEMPT verdict; the
+        # landing is proven by the read-back confirmation (hermetic seam).
+        make_confirm_seam "$W"
+        confirm_pending_records
+        [[ "$DELIVERED_COUNT" -eq 1 ]] || { printf '  cs1: DELIVERED_COUNT=%d after confirm\n' "$DELIVERED_COUNT" >&2; exit 1; }
         grep -Fxq "$K_NEW" "$AUTH_LOG" \
             || { printf '  cs1: auto-loaded key did not ride the --config channel\n' >&2; exit 1; }
 
@@ -351,7 +371,11 @@ test_cs1b_resolve_options_autoload_line() {
         ! grep -Fq "$K_NEW" "$W/run.log" \
             || { printf '  cs1b: key VALUE leaked into the log\n' >&2; exit 1; }
         # the INFO line itself went through the keyed channel (valid key -> 200)
-        [[ "$DELIVERED_COUNT" -ge 1 ]] || { printf '  cs1b: autoload INFO not delivered (count=%d)\n' "$DELIVERED_COUNT" >&2; exit 1; }
+        # v3.1.0 §1.3: DELIVERED_COUNT = confirmed landings; confirm the pending
+        # record through the hermetic seam first.
+        make_confirm_seam "$W"
+        confirm_pending_records
+        [[ "$DELIVERED_COUNT" -ge 1 ]] || { printf '  cs1b: autoload INFO not confirmed (count=%d)\n' "$DELIVERED_COUNT" >&2; exit 1; }
         grep -Fxq "$K_NEW" "$AUTH_LOG" || { printf '  cs1b: key did not ride the channel\n' >&2; exit 1; }
     ) >/dev/null || rc=$?
     [[ $rc -eq 0 ]] || return 1
@@ -395,7 +419,11 @@ test_cs2_expired_key_service_user_oneshot() {
             || { printf '  cs2: su invocation is not the oneshot command\n' >&2; exit 1; }
         grep -Fq "cs2 expired-key event" "$ONESHOT_LOG" \
             || { printf '  cs2: event not delivered via the service-user oneshot\n' >&2; exit 1; }
-        [[ "$DELIVERED_COUNT" -ge 1 ]] || { printf '  cs2: not DELIVERED (count=%d)\n' "$DELIVERED_COUNT" >&2; exit 1; }
+        # v3.1.0 §1.3 SEMANTIC UPDATE: the oneshot rc is the ATTEMPT verdict;
+        # the landing counts after the read-back confirmation (hermetic seam).
+        make_confirm_seam "$W"
+        confirm_pending_records
+        [[ "$DELIVERED_COUNT" -ge 1 ]] || { printf '  cs2: not confirmed (count=%d)\n' "$DELIVERED_COUNT" >&2; exit 1; }
         # BOTH plain + namespaced receivers/simple were attempted (401 each)
         grep -q "/services/receivers/simple" "$ARGV_LOG" \
             || { printf '  cs2: plain receivers/simple never attempted\n' >&2; exit 1; }
@@ -479,10 +507,16 @@ test_cs4_free_style_parity() {
     logf="$W/run.log"
 
     rc=0
+    # v3.1.0 §1.3/§1.4: every record spools first; the post-restart confirmation
+    # pass (hermetic seam: all keys land) is what empties the spool on a
+    # fully-delivering run - the assertion below is unchanged and now proves
+    # confirm-before-empty end to end.
+    make_confirm_seam "$W"
     "$CLI" --yes --force --index main \
         --splunk-home "$fx" --splunk-user "brfixture-nohome" --splunk-group "brfixture-nohome" \
         --roll-wait 1 --log-file "$logf" --lock-file "$W/run.lock" \
         >/dev/null 2>&1 || rc=$?
+    unset BUCKET_ROLLER_CONFIRM_SEARCH_CMD
     [[ $rc -eq 0 ]] || { printf '  cs4: run failed (rc=%d)\n%s\n' "$rc" "$(tail -5 "$logf")" >&2; return 1; }
 
     # v3.0.7 parity: no autoload noise, no auth wall, oneshot delivered events
@@ -493,7 +527,8 @@ test_cs4_free_style_parity() {
     # delivery went through the oneshot channel (Free-style: no key, unauth ok)
     [[ -s "$ONESHOT_LOG" ]] || { printf '  cs4: no oneshot deliveries\n' >&2; return 1; }
     grep -Fq "run_start" "$ONESHOT_LOG" || { printf '  cs4: run_start not delivered via oneshot\n' >&2; return 1; }
-    # spool untouched (everything delivered) - drain semantics unchanged
+    # v3.1.0: spool emptied by the post-restart confirm pass (everything
+    # delivered AND read back) - the durable-spool promise still holds
     [[ ! -s "$fx/var/lib/bucket_roller/spool/oneshot.ndjson" ]] \
         || { printf '  cs4: spool grew on a fully-delivering run\n' >&2; return 1; }
     return 0

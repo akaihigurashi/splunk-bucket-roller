@@ -253,29 +253,42 @@ run_test "ip5. index unreachable -> LABELED local-cache fallback; down+missing =
 test_spool_redelivery() {
     local spool="$TMPDIR_TEST/spooltest"; mkdir -p "$spool"
     local stubbin="$TMPDIR_TEST/splunk-oneshot"; cp "$STUB_ONESHOT" "$stubbin"; chmod +x "$stubbin"
-    # a NEW run's events sit undelivered in the spool
+    # v3.1.0 §1.4 hermetic confirm seam: every re-POSTed key reports as landed
+    # (the read-back stand-in; channel mechanics are proven elsewhere).
+    cat > "$TMPDIR_TEST/confirm-all.sh" <<'EOF'
+#!/bin/sh
+for k in "$@"; do printf '%s\n' "$k"; done
+EOF
+    chmod +x "$TMPDIR_TEST/confirm-all.sh"
+    # a NEW run's events sit undelivered in the spool (v3.1.0 shape: keyed)
     python3 - "$spool/oneshot.ndjson" <<'PYEOF'
 import json, sys
 T = 1796900500
-evts = [(T, "INFO", "run_start", "bucket-roller v3.0.5 starting; run id: br_spool_002; dry_run=0; as_root=0; user=akai; requested_via=cli"),
-        (T+9, "INFO", "run_end", "migration complete; indexes=main; total_legacy_buckets=2; outcome=success; renamed=2; skipped=0; skipped_indexes=none")]
+evts = [(T, "INFO", "run_start", "br_spool_002:1:run_start", "bucket-roller v3.0.5 starting; run id: br_spool_002; dry_run=0; as_root=0; user=akai; requested_via=cli"),
+        (T+9, "INFO", "run_end", "br_spool_002:2:run_end", "migration complete; indexes=main; total_legacy_buckets=2; outcome=success; renamed=2; skipped=0; skipped_indexes=none")]
 with open(sys.argv[1], "w") as fh:
-    for t, lv, ac, msg in evts:
+    for t, lv, ac, key, msg in evts:
         fh.write(json.dumps({"time": t, "host": "h", "index": "bucket_roller", "source": "bucket-roller",
                              "sourcetype": "bucket_roller:cli",
-                             "event": {"run_id": "br_spool_002", "level": lv, "action": ac, "index": "main",
+                             "event": {"run_id": "br_spool_002", "level": lv, "action": ac,
+                                       "event_key": key, "index": "main",
                                        "bucket": "", "guid": "", "message": msg}}) + "\n")
 PYEOF
     # drain via the REAL CLI path -> stub oneshot forwarder -> stub index
+    # v3.1.0 SEMANTIC UPDATE: per-record re-POST + confirm-before-truncate -
+    # the seam stands in for the index read-back, the truncation + searchability
+    # assertions below prove the whole path.
     (
         source "$CLI"; trap - ERR EXIT; set +e
         SPLUNK_USER="$(id -un)"; SPLUNK_BIN="$stubbin"
         ONESHOT_SPOOL_DIR="$spool"; HEC_INDEX="bucket_roller"; LOG_FILE="$TMPDIR_TEST/spool.log"
         ONESHOT_INDEX="bucket_roller"
+        BUCKET_ROLLER_CONFIRM_SEARCH_CMD="$TMPDIR_TEST/confirm-all.sh"
+        export BUCKET_ROLLER_CONFIRM_SEARCH_CMD
         oneshot_spool_drain
     ) >/dev/null 2>&1
-    # spool truncated on success + the re-delivered run is searchable in the index
-    [[ ! -s "$spool/oneshot.ndjson" ]] || { printf '  spool must be truncated after successful drain\n' >&2; return 1; }
+    # spool truncated after CONFIRMED drain + the re-delivered run is searchable in the index
+    [[ ! -s "$spool/oneshot.ndjson" ]] || { printf '  spool must be truncated after confirmed drain\n' >&2; return 1; }
     python3 - <<'PYEOF'
 import importlib.util, os
 spec = importlib.util.spec_from_file_location("br_api", os.environ["IDX_API"])

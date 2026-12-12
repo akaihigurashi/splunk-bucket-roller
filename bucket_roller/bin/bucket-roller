@@ -119,13 +119,39 @@ ONESHOT_INDEX=""         # index for oneshot-ingested audit events (default: HEC
 #   bucket_roller           - the FULL audit log stream (every log line event)
 #   bucket_roller_snapshot  - per-bucket state inventory + rename pairs
 SNAPSHOT_INDEX="bucket_roller_snapshot"   # env BUCKET_ROLLER_SNAPSHOT_INDEX overrides
-DELIVERED_COUNT=0        # v3.0.6: run-record delivery accounting (run_end tokens)
-SPOOLED_COUNT=0          # v3.0.6: records spooled this run (undelivered yet)
-REST_WARNED=0            # v3.0.6: WARN once per run when the REST ingest channel fails
+# v3.1.0 SPOOL-FIRST delivery accounting (NEW-1 fix, spec §1):
+#   EVERY record is appended to the durable spool FIRST (the spool file is
+#   truth), THEN delivery is attempted, and the record counts as DELIVERED
+#   only after a READ-BACK CONFIRMATION by its deterministic event key.
+#   rce-0 ("accepted but never read" during a post-restart warm-up window)
+#   can no longer lose a record: an unconfirmed line simply stays in the
+#   spool and the drain retries it (the dedupe key makes at-least-once safe).
+DELIVERED_COUNT=0        # v3.1.0: CONFIRMED landings only (run_end index_delivered)
+SPOOLED_COUNT=0          # v3.1.0: records spooled this run (spool-first: every record)
+REC_UNCONFIRMED=0        # v3.1.0: records still unconfirmed when the window ends
+                         # (run_end index_unconfirmed token, only when > 0)
 AUTH_WALL_WARNED=0       # v3.0.8: the auth-wall REMEDY WARN fires ONCE per run (it
                          # names EXACTLY ONE standard remedy; per-event spool
                          # accounting is unchanged - only the remedy line dedups)
 DRAINED_COUNT=0          # v3.0.6: spooled events RE-DELIVERED via drain this run (run_end token)
+# v3.1.0 spool-first internals:
+REC_SEQ=0                # per-run record sequence (event key component)
+EVENT_KEY_CUR=""         # event key of the record being built (read by build_hec_json)
+declare -a PENDING_KEYS=()      # event keys awaiting read-back confirmation
+declare -a PENDING_GROUPS=()   # parallel: "<index>|<sourcetype>" group per pending key
+CONFIRM_RETRIES="${BUCKET_ROLLER_CONFIRM_RETRIES:-3}"   # bounded read-back retries (§1.2)
+LAST_EVENT_KEY=""       # v3.1.0: event key of the most recent record_dispatch
+                         # (diagnostic global; harness-visible)
+LAST_REST_RC=1          # v3.1.0: keyed-REST attempt verdict of most recent dispatch
+ONESHOT_FORCE=0         # v3.1.0: channel hint - 1 = deliver via oneshot only
+                         # (set by the oneshot_send_event compat wrapper)
+# v3.1.0 §4 (NEW-2 fix): TLS options for the KEYED REST ingest channel.
+# Default: system CAs. rest_ca_bundle=<path> / rest_insecure=true are explicit
+# operator choices (conf key + BUCKET_ROLLER_REST_* env; no flag - the config
+# file is the documented home). REST_TLS_WARNED dedups the loud audit lines.
+REST_CA_BUNDLE=""
+REST_INSECURE=0
+REST_TLS_WARNED=0
 
 # Privilege model (v2.1): standard case runs as the `splunk` user with NO sudo
 # - splunk owns its instance and can stop/start it and rename its own buckets.
@@ -257,7 +283,13 @@ on_exit() {
     # Nothing logged yet (e.g. --help/--version before init): stay quiet.
     if [[ -n "$RUN_ID" && "${RUN_END_LOGGED:-0}" -eq 0 ]]; then
         RUN_END_LOGGED=1
-        log INFO run_end "run finished with exit status ${status}; run_id=${RUN_ID}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}"
+        # v3.1.0 §1.3 honest accounting: index_delivered= counts CONFIRMED
+        # landings only; the trap path runs no confirmation pass (fast exit),
+        # so every spooled record reports as index_unconfirmed= and stays in
+        # the durable spool (a later run re-delivers + confirms).
+        local unconf=${#PENDING_KEYS[@]} unconf_tok=""
+        (( unconf > 0 )) && unconf_tok=" index_unconfirmed=${unconf}"
+        log INFO run_end "run finished with exit status ${status}; run_id=${RUN_ID}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${unconf_tok}; spooled records stay in the durable spool and re-deliver on a later run"
     fi
     if [[ -n "$RUN_ID" && "$DRY_RUN" -eq 1 && "${RUN_END_LOGGED:-0}" -eq 0 ]]; then
         # v2.6.0 tile fix: dry-run run_end MUST carry a legacy count too, or the
@@ -314,67 +346,150 @@ log() {
 }
 
 # ingest_log_event LEVEL ACTION INDEX BUCKET GUID MESSAGE
-# Dispatches one audit/log event to the configured ingestion path (HEC when
-# configured/discovered, else oneshot). Recursion guard: delivery-failure/
-# spool WARNs (and the discovery INFO) never go through ingestion themselves.
+# v3.1.0 (spec §1): EVERY audit record goes through record_dispatch - the
+# SPOOL-FIRST path (spool append -> immediate delivery attempt -> pending
+# read-back confirmation). The v3.0.6 recursion guard is preserved for the
+# spool-MECHANISM lines only: hec_spool/oneshot_spool/hec_discovery stay out
+# (spooling a spool failure would recurse; a drained run's own success line
+# would regenerate the spool forever). The v3.0.6 delivery-failure actions
+# (hec_error/oneshot_error/rest_error) now flow through record_dispatch like
+# any other record - the dispatch's own delivery attempt is SILENT (no log()
+# inside it), so a failure WARN can never loop back into delivery.
 ingest_log_event() {
     local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
-    # v3.0.6 NO SILENT DROP - with a recursion/loop boundary:
-    #  * hec_error/oneshot_error (genuine delivery failures) are routed to the
-    #    durable spool, so the WARN reaches the index on the next drain;
-    #  * hec_spool/oneshot_spool/hec_discovery (spool-mechanism lines: append
-    #    failures, drain verdicts) stay OUT - spooling a spool FAILURE would
-    #    recurse, and a drained run's own log line would regenerate the spool
-    #    forever (each drain re-spooling its own success line).
     case "$action" in
-        hec_error|oneshot_error|rest_error)
-            if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
-                hec_spool_append "$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg")" || true
-            else
-                oneshot_spool_append "$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg")" || true
-            fi
-            return 0 ;;
         hec_spool|oneshot_spool|hec_discovery) return 0 ;;
     esac
-    # Channel chain (v3.0.6): HEC when configured (token-authenticated) ->
-    # authenticated receivers/simple with the operator session key (zero-config
-    # on auth-enforcing instances; corrects the "no session-key ingest" claim)
-    # -> oneshot under the effective service identity (which spools durably on
-    # its own failure - the chain never drops an event silently).
-    if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
-        hec_send_event "$level" "$action" "$idx" "$bkt" "$g" "$msg"
-    elif rest_send_event "$level" "$action" "$idx" "$bkt" "$g" "$msg"; then
-        :
-    else
-        oneshot_send_event "$level" "$action" "$idx" "$bkt" "$g" "$msg"
-    fi
+    record_dispatch "$level" "$action" "$idx" "$bkt" "$g" "$msg"
 }
 
-# oneshot_send_event LEVEL ACTION INDEX BUCKET GUID MESSAGE
-# v2.6.0 DEFAULT ingestion: one `splunk add oneshot` call per event into the
-# app's event index. Best-effort: during a stopped Splunk (or on any failure)
-# the event is SPOOLED (state/spool/oneshot.ndjson, drained on a later
-# successful run) and a WARN follows - same semantics as the HEC path. Never
-# fails the migration because ingestion is down.
-oneshot_send_event() {
-    local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
-    # v3.0.6: optional target index + sourcetype (the bucket-state inventory
-    # delivers to SNAPSHOT_INDEX / bucket_roller:snapshot; empty = audit stream).
-    local tidx="${7:-}" st="${8:-}" payload file tmpdir spool_suffix=""
-    [[ -x "${SPLUNK_BIN:-}" ]] || return 0   # no splunk CLI => file log is the truth
-    [[ -n "$st" ]] || st="bucket_roller:cli"
-    payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st")"
-    [[ "$tidx" == "$SNAPSHOT_INDEX" ]] && spool_suffix="_snapshot"
+# ----------------------------------------------------------------------------
+# v3.1.0 SPOOL-FIRST RECORD DELIVERY (spec §1, NEW-1 fix)
+#
+# The v3.0.x chain trusted a delivery rc: `splunk add oneshot` rc=0 during a
+# post-restart warm-up window meant "CLI accepted the file" - but the monitor
+# never read it under load and the record VANISHED (audit NEW-1: cluster C2
+# -9, C3 -17, standalone S3 -20; the spool net only caught FAILED calls).
+#
+# The v3.1.0 contract:
+#   1. every record is appended to the DURABLE SPOOL first (NDJSON, 0700/0600)
+#      with a deterministic event key  run_id:seq:action  (§1.1/§2.2);
+#   2. an immediate delivery attempt follows (best effort - the rc NEVER
+#      counts as a landing);
+#   3. confirm_pending_records() reads the records BACK by event key through a
+#      bounded-retry search; only a confirmed record leaves the spool and
+#      counts in DELIVERED_COUNT (§1.2/§1.3);
+#   4. unconfirmed records STAY in the spool - the drain re-delivers them and
+#      the next window confirms (the dedupe key makes at-least-once safe).
+# run_end reports index_delivered=CONFIRMED-only and index_unconfirmed= when
+# >0 - the app's claims never exceed index truth.
+# ----------------------------------------------------------------------------
 
-    # Stopped window (Splunk down during the rename phase): oneshot cannot
-    # succeed - spool straight away (mirrors the HEC path).
-    if [[ "${SPLUNK_STOPPED:-0}" -eq 1 && "${SPLUNK_STARTED:-0}" -eq 0 ]]; then
-        if oneshot_spool_append "$payload" "$spool_suffix"; then
-            SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
-        fi
-        return 0
+# record_dispatch LEVEL ACTION INDEX BUCKET GUID MESSAGE [TARGET_IDX SOURCETYPE]
+# The single spool-first entry point. Never fails the run over ingestion.
+record_dispatch() {
+    local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
+    local tidx="${7:-}" st="${8:-}" key payload suffix="" rc=1
+    [[ -n "$st" ]] || st="bucket_roller:cli"
+    tidx="${tidx:-${ONESHOT_INDEX:-$HEC_INDEX}}"; LAST_EVENT_KEY=""; LAST_REST_RC=1
+
+    # (1) deterministic event key (§1.2): run_id : seq : action. The key is
+    # NEVER embedded in message text (a message quoting a key would make the
+    # read-back grep match the wrong record).
+    REC_SEQ=$((REC_SEQ + 1))
+    key="${RUN_ID}:${REC_SEQ}:${action}"
+    # shellcheck disable=SC2034  # diagnostic global: harness-visible dispatch trace
+    LAST_EVENT_KEY="$key"
+    EVENT_KEY_CUR="$key"
+    payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st")"
+    EVENT_KEY_CUR=""
+
+    # (2) SPOOL FIRST - durable truth from this line on (§1.1). HEC store when
+    # HEC is configured; else the oneshot stream (snapshot inventory keeps its
+    # own _snapshot file - each drains to its own index/sourcetype).
+    SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
+    if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
+        hec_spool_append "$payload" || true
+    else
+        [[ "$tidx" == "$SNAPSHOT_INDEX" ]] && suffix="_snapshot"
+        oneshot_spool_append "$payload" "$suffix" || true
     fi
 
+    # (3) immediate delivery attempt (best effort; rc never counts as landed).
+    if [[ "${SPLUNK_STOPPED:-0}" -eq 1 && "${SPLUNK_STARTED:-0}" -eq 0 ]]; then
+        rc=1   # stopped window: delivery cannot succeed; the spool line carries it
+    elif [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
+        # trap path (IN_TRAP): short timeout so a failed migration's exit /
+        # Splunk restart is never delayed by the HEC attempt (v2.x contract,
+        # kept from the pre-v3.1.0 hec_send_event retry policy).
+        local hec_timeout=10
+        [[ "$IN_TRAP" -eq 1 ]] && hec_timeout=3
+        if hec_curl_post "$payload" "${HEC_URL%/}/services/collector/event" "$hec_timeout"; then rc=0; fi
+    elif [[ "${ONESHOT_FORCE:-0}" -eq 1 ]]; then
+        # channel hint: oneshot_send_event's v2.6.0 contract IS the oneshot
+        # channel (direct callers / test harness) - deliver via
+        # `splunk add oneshot`, NOT the keyed-REST-first chain.
+        if oneshot_deliver_attempt "$payload" "$tidx" "$st"; then rc=0; fi
+    else
+        # v3.0.6 chain, now attempt-only (no spooling here: the record is
+        # ALREADY spooled): keyed REST first (zero-config on auth-enforcing
+        # instances), oneshot service identity as the fall-through.
+        if [[ -n "${SESSION_KEY:-}" ]] && rest_deliver_attempt "$payload" "$tidx" "$st"; then
+            rc=0
+        elif oneshot_deliver_attempt "$payload" "$tidx" "$st"; then
+            rc=0
+        fi
+    fi
+
+    # v3.0.8 HONEST SINGLE-COMMAND WARN (dedup per run): the keyed channels AND
+    # oneshot both answered 401/403. Names EXACTLY ONE standard remedy - the
+    # cached-session refresh; later runs auto-load it and the spool drains.
+    if [[ "${ONESHOT_AUTH_WALL:-0}" -eq 1 && "$AUTH_WALL_WARNED" -eq 0 ]]; then
+        AUTH_WALL_WARNED=1
+        log WARN oneshot_error "oneshot delivery refused (action=${action}): the keyed REST channel AND 'splunk add oneshot' both answer 401/403 (enterprise auth wall). Records spool to ${ONESHOT_SPOOL_DIR:-<spool disabled>} (they drain on a later successful run); the local log remains source of truth. Single remedy - refresh the service user's cached session once, then re-run (this spool drains; later runs auto-load the session, no further steps): su - ${SPLUNK_USER} -c '${SPLUNK_HOME:-<splunk-home>}/bin/splunk login'  (--auth KEY remains available for operators who prefer threading it.)"
+    fi
+
+    # (4) pending read-back confirmation (§1.2): confirm_pending_records turns
+    # these keys into CONFIRMED landings or keeps them for the drain retry.
+    PENDING_KEYS+=("$key")
+    PENDING_GROUPS+=("${tidx}|${st}")
+}
+
+# rest_deliver_attempt PAYLOAD TIDX ST -> rc 0 when the keyed receivers/simple
+# POST answered 2xx (ATTEMPT verdict only - landing is decided by the
+# read-back confirmation, §1.2). v3.0.6 chain: plain context, then the
+# namespaced variant once on 401/403. The key rides curl --config (stdin),
+# never argv. v3.1.0 §4: TLS options rest_ca_bundle / rest_insecure apply
+# inside rest_ingest_curl (loud audit line when rest_insecure is used).
+rest_deliver_attempt() {
+    local payload="$1" tidx="$2" st="$3" base url code ns_url
+    LAST_REST_RC=1
+    base="${BUCKET_ROLLER_MGMT_REST_BASE:-https://127.0.0.1:8089}"
+    url="${base}/services/receivers/simple?index=${tidx}&sourcetype=${st}&source=bucket-roller"
+    code="$(rest_ingest_curl "$payload" "$url")"
+    if [[ "$code" =~ ^2 ]]; then
+        LAST_REST_RC=0
+        return 0
+    fi
+    if [[ "$code" =~ ^(401|403)$ && -n "${SPLUNK_USER:-}" ]]; then
+        ns_url="${base}/servicesNS/${SPLUNK_USER}/bucket_roller/receivers/simple?index=${tidx}&sourcetype=${st}&source=bucket-roller"
+        code="$(rest_ingest_curl "$payload" "$ns_url")"
+        if [[ "$code" =~ ^2 ]]; then
+            LAST_REST_RC=0
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# oneshot_deliver_attempt PAYLOAD TIDX ST -> rc 0 when `splunk add oneshot`
+# accepted the file. v3.1.0 §2 granularity: the payload is ONE record = ONE
+# single-line temp file (proven: single-line files land individually; a
+# multi-line file lands as ONE blob event - audit D1). The rc is an attempt
+# verdict only; the spool line + read-back confirmation decide the landing.
+oneshot_deliver_attempt() {
+    local payload="$1" tidx="$2" st="$3" tmpdir file
+    [[ -x "${SPLUNK_BIN:-}" ]] || return 0   # no splunk CLI => file log is the truth
     tmpdir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}"
     mkdir -p "$tmpdir" 2>/dev/null || tmpdir="$(dirname "${LOG_FILE:-/tmp/br_oneshot}")"
     file="$(mktemp "$tmpdir/br_oneshot_event.XXXXXX" 2>/dev/null)" || return 0
@@ -382,32 +497,46 @@ oneshot_send_event() {
         rm -f "$file" 2>/dev/null || true
         return 0
     fi
-    if oneshot_ingest "$file" "${tidx:-${ONESHOT_INDEX:-$HEC_INDEX}}" "$st"; then
-        DELIVERED_COUNT=$((DELIVERED_COUNT + 1))
+    if oneshot_ingest "$file" "$tidx" "$st"; then
         rm -f "$file" 2>/dev/null || true
         return 0
     fi
     rm -f "$file" 2>/dev/null || true
-    if oneshot_spool_append "$payload" "$spool_suffix"; then
-        # never abort the run over ingestion
-        SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
-    fi
-    if [[ "${ONESHOT_AUTH_WALL:-0}" -eq 1 ]]; then
-        # v3.0.8 HONEST SINGLE-COMMAND WARN: the keyed REST channel AND oneshot
-        # both answered 401/403. ONCE per run it names EXACTLY ONE standard
-        # remedy - refresh the service user's cached session with `splunk
-        # login`; the next run auto-loads it (autoload_cached_session) and the
-        # spool drains. No HEC/curl/--auth ritual wording in the primary
-        # message (--auth stays a parenthetical for operators who prefer it).
-        if [[ "$AUTH_WALL_WARNED" -eq 0 ]]; then
-            AUTH_WALL_WARNED=1
-            log WARN oneshot_error "oneshot delivery refused (action=${action}): the keyed REST channel AND 'splunk add oneshot' both answer 401/403 (enterprise auth wall). Event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>} (it drains on a later successful run); the local log remains source of truth. Single remedy - refresh the service user's cached session once, then re-run (this spool drains; later runs auto-load the session, no further steps): su - ${SPLUNK_USER} -c '${SPLUNK_HOME:-<splunk-home>}/bin/splunk login'  (--auth KEY remains available for operators who prefer threading it.)"
-        else
-            log WARN oneshot_error "oneshot delivery refused (action=${action}, enterprise auth wall); event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; local log remains source of truth"
-        fi
-    else
-        log WARN oneshot_error "oneshot delivery failed (action=${action}); event spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; local log remains source of truth"
-    fi
+    return 1
+}
+
+# rest_send_event LEVEL ACTION INDEX BUCKET GUID MESSAGE [TIDX ST]
+# v3.1.0 COMPAT WRAPPER (the v3.0.6 keyed-channel contract): routes through
+# record_dispatch (spool-first) and returns the ATTEMPT verdict - 0 when the
+# keyed receivers/simple POST answered 2xx, 1 when the channel is unavailable/
+# failed. Counting moved to read-back confirmation (§1.3): DELIVERED_COUNT
+# rises only when confirm_pending_records reads the record back.
+# shellcheck disable=SC2317  # compat wrapper: called by the test harnesses
+# (source-the-CLI contract), never by main() itself.
+rest_send_event() {
+    local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
+    local tidx="${7:-}" st="${8:-}"
+    [[ -n "${SESSION_KEY:-}" ]] || return 1   # no key: nothing to attempt (honest)
+    command -v curl >/dev/null 2>&1 || return 1
+    record_dispatch "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st"
+    # verdict = the KEYED channel specifically (the oneshot fall-through does
+    # not count as "keyed landed" - the v3.0.6 contract).
+    [[ "${LAST_REST_RC:-1}" -eq 0 ]] && return 0
+    return 1
+}
+
+# oneshot_send_event LEVEL ACTION INDEX BUCKET GUID MESSAGE [TIDX ST]
+# v3.1.0 COMPAT WRAPPER (the v2.6.0 default-ingestion contract): routes
+# through record_dispatch (spool-first; the oneshot attempt is part of the
+# chain). Never fails the run over ingestion.
+oneshot_send_event() {
+    local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
+    local tidx="${7:-}" st="${8:-}" saved_force
+    [[ -x "${SPLUNK_BIN:-}" ]] || return 0   # no splunk CLI => file log is the truth
+    saved_force="${ONESHOT_FORCE:-0}"
+    ONESHOT_FORCE=1   # v2.6.0 contract: THIS wrapper is the oneshot channel
+    record_dispatch "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st"
+    ONESHOT_FORCE="$saved_force"
 }
 
 # json_escape STRING -> JSON-safe string body (no surrounding quotes).
@@ -428,12 +557,17 @@ json_escape() {
 # Event schema (see docs/architecture.md):
 #   {"time":<epoch>,"host":<hostname>,"index":<hec_index>,"source":"bucket-roller",
 #    "sourcetype":"bucket_roller:cli",
-#    "event":{"run_id":...,"level":...,"action":...,"index":...,"bucket":...,"guid":...,"message":...}}
+#    "event":{"run_id":...,"level":...,"action":...,"index":...,"bucket":...,"guid":...,
+#            "event_key":...,"message":...}}
 # Top-level "index" field: confirmed documented HEC behavior - the event is indexed
 # into the named index if it is within the token's allowed indexes list.
 #   https://docs.splunk.com/Documentation/Splunk/latest/Data/UsetheHTTPEventCollector
 # Scope the HEC token to the logging index when you create it (Splunk Web →
 # Settings → Data → HTTP Event Collector), and this works out of the box.
+# v3.1.0: "event_key" (EVENT_KEY_CUR) is the DETERMINISTIC dedupe/confirmation
+# key (run_id:seq:action, §1.2/§2.2) - the read-back searches for it; an empty
+# EVENT_KEY_CUR (records emitted outside the spool-first wrapper, e.g. test
+# seeds) renders "event_key":"" so the envelope stays schema-stable.
 # hec_extra KEY VALUE - queue an extra audit key for the NEXT event(s).
 # The fragment accumulates as raw JSON (each fragment carries its LEADING
 # comma: ,"k1":"v1","); values go through json_escape) and build_hec_json
@@ -454,7 +588,7 @@ build_hec_json() {
     [[ -n "$st" ]] || st="bucket_roller:cli"
     tindex="${tidx:-$HEC_INDEX}"
     host="$(json_escape "${HOSTNAME:-$(hostname 2>/dev/null || echo unknown)}")"
-    printf '{"time":%d,"host":"%s","index":"%s","source":"bucket-roller","sourcetype":"%s","event":{"run_id":"%s","level":"%s","action":"%s","index":"%s","bucket":"%s","guid":"%s"%s,"message":"%s"}}' \
+    printf '{"time":%d,"host":"%s","index":"%s","source":"bucket-roller","sourcetype":"%s","event":{"run_id":"%s","level":"%s","action":"%s","index":"%s","bucket":"%s","guid":"%s","event_key":"%s"%s,"message":"%s"}}' \
         "$(date +%s)" \
         "$host" \
         "$(json_escape "$tindex")" \
@@ -465,6 +599,7 @@ build_hec_json() {
         "$(json_escape "$idx")" \
         "$(json_escape "$bkt")" \
         "$(json_escape "$g")" \
+        "$(json_escape "${EVENT_KEY_CUR:-}")" \
         "$HEC_EVENT_EXTRA" \
         "$(json_escape "$msg")"
 }
@@ -514,68 +649,49 @@ hec_curl_post() {
 # rest_ingest_curl PAYLOAD URL -> echoes the HTTP status code ("" = no answer).
 # Auth header via curl --config stdin (key never in argv). No -f: the code is
 # the contract (2xx = landed; 401/403 = auth wall -> namespaced retry).
+# v3.1.0 §4 (NEW-2 fix): TLS policy for the KEYED channel - default system CAs;
+#   rest_ca_bundle=<path>  -> curl cacert (explicit trust anchor, e.g. the lab
+#                             or corporate self-signed CA bundle)
+#   rest_insecure=true     -> curl insecure (EXPLICIT opt-out; one loud audit
+#                             line per run when used - §4.1)
+# A failed handshake with NEITHER option set earns ONE WARN naming exactly
+# that fix; the oneshot fallback then carries everything (current behavior,
+# now explained). The LOCAL unauth-first pattern (roll-hot-buckets' curl -sk)
+# stays as it is - the documented policy: local management probes may stay
+# unauth/-sk (they only READ state); anything carrying the session key gets
+# the explicit TLS configuration above. See conf/bucket-roller.conf.example.
 rest_ingest_curl() {
-    local payload="$1" url="$2" code=""
+    local payload="$1" url="$2" code="" tls_note=""
     command -v curl >/dev/null 2>&1 || { printf ''; return; }
+    if [[ "$REST_INSECURE" -eq 1 && "$REST_TLS_WARNED" -eq 0 ]]; then
+        REST_TLS_WARNED=1
+        log WARN rest_tls "rest_insecure=true is set: the keyed REST channel accepts ANY server certificate (TLS verification OFF). Explicit operator choice - prefer rest_ca_bundle=<path> with your CA bundle; until the next run this stays in effect."
+    fi
     code="$(
         {
             printf 'header = "Authorization: Splunk %s"\n' "$(hec_cfg_escape "$SESSION_KEY")"
+            # NB: if-fi (NOT [[ ]] && cmd): under `set -o pipefail` a false
+            # trailing [[ ]] would fail the WHOLE config pipeline and the
+            # answer would be swallowed by the || code="" guard below.
+            if [[ -n "${REST_CA_BUNDLE:-}" ]]; then
+                printf 'cacert = "%s"\n' "$(hec_cfg_escape "$REST_CA_BUNDLE")"
+            fi
+            if [[ "$REST_INSECURE" -eq 1 ]]; then
+                printf 'insecure\n'
+            fi
         } | curl -sS -m 10 --config - \
             -o /dev/null -w '%{http_code}' \
             -d "$payload" \
             "$url" 2>/dev/null
     )" || code=""
-    printf '%s' "$code"
-}
-
-# rest_send_event LEVEL ACTION INDEX BUCKET GUID MESSAGE [TARGET_IDX SOURCETYPE]
-# -> rc 0 when the event LANDED in the index via authenticated receivers/simple
-# (counted in DELIVERED_COUNT - run_end tokens reflect real index landing),
-# rc 1 when the channel is unavailable/failed (caller falls through to the
-# oneshot service-identity fallback, which spools durably on its own failure).
-rest_send_event() {
-    local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
-    local tidx="${7:-}" st="${8:-}" payload base url code ns_url attempt delay max_attempts
-    [[ -n "${SESSION_KEY:-}" ]] || return 1
-    command -v curl >/dev/null 2>&1 || return 1
-    # Stopped window: the management port is down with Splunk - delivery cannot
-    # succeed; the caller's fallback spools durably (mirrors the HEC/oneshot
-    # stopped-window semantics).
-    [[ "${SPLUNK_STOPPED:-0}" -eq 1 && "${SPLUNK_STARTED:-0}" -eq 0 ]] && return 1
-    [[ -n "$st" ]] || st="bucket_roller:cli"
-    tidx="${tidx:-$HEC_INDEX}"
-    payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st")"
-    base="${BUCKET_ROLLER_MGMT_REST_BASE:-https://127.0.0.1:8089}"
-    url="${base}/services/receivers/simple?index=${tidx}&sourcetype=${st}&source=bucket-roller"
-    max_attempts=2
-    [[ "${IN_TRAP:-0}" -eq 1 ]] && max_attempts=1
-    delay=1
-    for (( attempt=1; attempt<=max_attempts; attempt++ )); do
-        code="$(rest_ingest_curl "$payload" "$url")"
-        if [[ "$code" =~ ^2 ]]; then
-            DELIVERED_COUNT=$((DELIVERED_COUNT + 1))
-            return 0
-        fi
-        # Auth wall on the plain context: try the namespaced variant once
-        # (best-effort context = the effective splunk service user).
-        if [[ "$code" =~ ^(401|403)$ && -n "${SPLUNK_USER:-}" ]]; then
-            ns_url="${base}/servicesNS/${SPLUNK_USER}/bucket_roller/receivers/simple?index=${tidx}&sourcetype=${st}&source=bucket-roller"
-            code="$(rest_ingest_curl "$payload" "$ns_url")"
-            if [[ "$code" =~ ^2 ]]; then
-                DELIVERED_COUNT=$((DELIVERED_COUNT + 1))
-                return 0
-            fi
-        fi
-        if [[ "$attempt" -lt "$max_attempts" ]]; then sleep "$delay"; delay=$((delay * 2)); fi
-    done
-    # Failed: WARN ONCE per run (routed to the durable spool by ingest_log_event's
-    # guarded-action list - the warning itself reaches the index on a later drain);
-    # every event still falls through to the fallback chain, so nothing is dropped.
-    if [[ "$REST_WARNED" -eq 0 ]]; then
-        REST_WARNED=1
-        log WARN rest_error "authenticated REST ingest (receivers/simple, session key) failed (last HTTP ${code:-<no answer>}); falling back to oneshot service-identity delivery + durable spool for this run"
+    # Handshake failure with neither TLS option set (§4.1): ONE WARN naming
+    # the fix. curl prints 000 when it never got an HTTP answer.
+    if [[ "$code" == "000" && -z "${REST_CA_BUNDLE:-}" && "$REST_INSECURE" -eq 0 && "$REST_TLS_WARNED" -eq 0 ]]; then
+        REST_TLS_WARNED=1
+        tls_note="the keyed REST channel got no HTTP answer (TLS handshake failure? self-signed certificate?); fix: set rest_ca_bundle=<path to your CA bundle> or rest_insecure=true in bucket-roller.conf (or BUCKET_ROLLER_REST_CA_BUNDLE / BUCKET_ROLLER_REST_INSECURE); until then the oneshot service-identity fallback carries every record (durable spool included)"
+        log WARN rest_tls "$tls_note"
     fi
-    return 1
+    printf '%s' "$code"
 }
 
 # hec_spool_append PAYLOAD - append one event JSON line to the spool file.
@@ -617,19 +733,22 @@ hec_spool_append() {
     return 0
 }
 
-# hec_spool_drain - re-POST all spooled events. Called ONLY on the normal
-# path after 'splunk start' succeeded (never inside the failure trap's fast
-# path, where HEC delivery must not delay the exit). Best effort: every line
-# re-POSTed -> truncate the spool; any failure -> KEEP the file (self-heals
-# on the next run) and WARN with its path. The file log stays source of truth.
+# hec_spool_drain - re-POST all spooled events, then CONFIRM before truncate
+# (v3.1.0 §1.4: the drain keeps the re-POST spirit but a line leaves the spool
+# only after its read-back confirmation - the v3.0.x "all re-POSTed -> truncate"
+# rule trusted transport rc exactly like the NEW-1 defect did). Called ONLY on
+# the normal path after 'splunk start' succeeded (never inside the failure
+# trap's fast path, where HEC delivery must not delay the exit).
 #
-# Known trade-off (delta-review): a drain that fails PART-WAY keeps the whole
-# spool, so events already accepted by HEC before the failure are re-POSTed on
-# the next run - audit duplication is tolerable for this trail (events are
-# append-only observations, not transactions) and the local log remains the
-# source of truth. Documented in docs/architecture.md failure modes.
+# Known trade-off (delta-review, extended): a drain whose confirmation cannot
+# run (no search answer / auth wall) KEEPS the spool; the next run re-POSTs and
+# re-confirms - audit duplication is tolerable for this trail (events are
+# append-only observations, not transactions; the event_key marks duplicates)
+# and the local log remains the source of truth. Documented in
+# docs/architecture.md failure modes.
 hec_spool_drain() {
-    local file url line total=0 ok=0
+    local file url line total=0 reposted=0 key
+    declare -a drained_keys=()
     [[ -n "${HEC_SPOOL_DIR:-}" ]] || return 0
     file="$HEC_SPOOL_DIR/events.ndjson"
     [[ -f "$file" ]] || return 0
@@ -646,81 +765,270 @@ hec_spool_drain() {
         [[ -n "$line" ]] || continue
         total=$((total + 1))
         if hec_curl_post "$line" "$url" 10; then
-            ok=$((ok + 1))
+            reposted=$((reposted + 1))
+            key="${line#*\"event_key\":\"}"; key="${key%%\"*}"
+            [[ "$key" == "$line" ]] && key=""   # no event_key marker (legacy line)
+            [[ -n "$key" ]] && drained_keys+=("$key")
         fi
     done < "$file"
-    if [[ "$ok" -eq "$total" ]]; then
+    if [[ "$reposted" -lt "$total" ]]; then
+        log WARN hec_spool "spool drain incomplete (${reposted}/${total} re-POSTed); unconfirmed lines KEPT at ${file} (retried on the next run); file log remains source of truth"
+    fi
+    # confirm-before-truncate (§1.4): only read-back-confirmed lines leave.
+    local confirmed=0
+    if [[ ${#drained_keys[@]} -gt 0 ]]; then
+        confirmed="$(confirm_spool_lines "$file" "${drained_keys[@]}")" || confirmed=0
+    fi
+    DRAINED_COUNT=$((DRAINED_COUNT + confirmed))
+    DELIVERED_COUNT=$((DELIVERED_COUNT + confirmed))   # §1.3: confirmed = landed
+    if [[ "$confirmed" -eq "$total" && "$total" -gt 0 ]]; then
         : > "$file" 2>/dev/null || true   # truncate; the 0600 file stays for reuse
-        if [[ "$total" -gt 0 ]]; then
-            DRAINED_COUNT=$((DRAINED_COUNT + total))
-            log INFO hec_spool "drained spool: re-POSTed ${total} event(s) after Splunk start"
-        fi
+        log INFO hec_spool "drained spool: ${total} event(s) re-POSTed AND read-back confirmed after Splunk start"
+    elif [[ "$confirmed" -gt 0 ]]; then
+        log INFO hec_spool "spool partially drained: ${confirmed}/${total} event(s) confirmed; the rest KEPT at ${file} (retried on the next run)"
     else
-        log WARN hec_spool "spool drain incomplete (${ok}/${total} re-POSTed); spool KEPT at ${file} (retried on the next run); file log remains source of truth"
+        log WARN hec_spool "spool KEPT at ${file}: no read-back confirmation available this window (records stay durable; the next run retries); file log remains source of truth"
     fi
     return 0
 }
 
-# hec_send_event LEVEL ACTION INDEX BUCKET GUID MESSAGE
-# Best-effort: 3 attempts with short backoff; on failure the event is SPOOLED
-# (audit events must not vanish while Splunk is stopped) and a WARN follows.
-# Never fails the migration because logging is down.
+# hec_send_event LEVEL ACTION INDEX BUCKET GUID MESSAGE [TIDX ST]
+# v3.1.0 COMPAT WRAPPER: routes through record_dispatch (spool-first, §1). The
+# v2.x contract "never fails the migration because logging is down" is kept -
+# record_dispatch never fails the run; the HEC branch is automatic when a
+# token is configured/discovered.
 hec_send_event() {
     local level="$1" action="$2" idx="${3:-}" bkt="${4:-}" g="${5:-}" msg="$6"
-    # v3.0.6: optional target index + sourcetype (inventory -> snapshot index).
     local tidx="${7:-}" st="${8:-}"
-    local payload url attempt delay max_attempts timeout_s
-
-    # Recursion guard: the delivery-failure/spool WARNs themselves must not go
-    # through HEC. log() has already written them to console + log file.
+    # Recursion guard (v2.x): spool-mechanism lines never re-enter delivery.
     if [[ "$action" == "hec_error" || "$action" == "hec_spool" ]]; then
         return 0
     fi
+    record_dispatch "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st"
+}
 
-    if ! command -v curl >/dev/null 2>&1; then
-        # Never fail the migration because logging transport is missing.
+# ----------------------------------------------------------------------------
+# v3.1.0 read-back confirmation (§1.2/§1.3) - the mechanism that turns "the
+# transport said ok" into "the record is in the index".
+# ----------------------------------------------------------------------------
+
+# spool_filter_out_keys FILE KEY... -> rewrite FILE without the lines whose
+# event_key equals one of the given keys; echo the number of lines removed.
+# Atomic (temp file in the same dir + mv); the 0600 mode is preserved. Keys
+# are unique by construction (run_id:seq:action) and never appear inside
+# message text, so the literal envelope match cannot hit the wrong record.
+spool_filter_out_keys() {
+    local file="$1"; shift
+    local -a keys=("$@")
+    local tmp line key removed=0 drop
+    [[ -f "$file" && ${#keys[@]} -gt 0 ]] || return 0
+    tmp="$(mktemp "$(dirname "$file")/.br_spool_filter.XXXXXX" 2>/dev/null)" || return 1
+    chmod 600 "$tmp" 2>/dev/null || true
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || continue
+        drop=0
+        for key in "${keys[@]}"; do
+            if [[ "$line" == *"\"event_key\":\"${key}\""* ]]; then
+                drop=1
+                removed=$((removed + 1))
+                break
+            fi
+        done
+        if [[ "$drop" -eq 0 ]]; then
+            printf '%s\n' "$line" >> "$tmp"
+        fi
+    done < "$file"
+    if ! cat "$tmp" > "$file" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    printf '%d\n' "$removed"
+}
+
+# confirm_spool_lines FILE KEY... -> read-back-confirm the given keys (they
+# belong to FILE's index/sourcetype family); remove the confirmed lines from
+# FILE; echo the confirmed count. Returns non-zero when NO confirmation was
+# possible (the caller keeps the spool - honest, never a fake confirm).
+confirm_spool_lines() {
+    local file="$1"; shift
+    local -a keys=("$@")
+    local idx st line landed key confirmed=0
+    # the group's index/sourcetype come from the FIRST spool line (the stream
+    # is single-family by construction: one file per index/sourcetype target)
+    line="$(grep -m1 '"event_key"' "$file" 2>/dev/null)" || line=""
+    idx="${line#*\"index\":\"}"; idx="${idx%%\"*}"
+    st="${line#*\"sourcetype\":\"}"; st="${st%%\"*}"
+    [[ "$idx" == "$line" ]] && idx="${HEC_INDEX:-bucket_roller}"
+    [[ "$st" == "$line" ]] && st="bucket_roller:cli"
+    landed="$(confirm_landed_keys "$idx" "$st" "${keys[@]}")" || return 1
+    [[ -n "$landed" ]] || return 1
+    while IFS= read -r key; do
+        [[ -n "$key" ]] || continue
+        confirmed=$((confirmed + 1))
+    done <<< "$landed"
+    # shellcheck disable=SC2046  # word-split of the landed key list is intended
+    spool_filter_out_keys "$file" $(printf '%s\n' "$landed") >/dev/null || true
+    # NB: NO DELIVERED_COUNT increment here - this function's output is
+    # consumed via command substitution (subshell): the callers count the
+    # confirmed lines in THEIR scope.
+    printf '%d\n' "$confirmed"
+}
+
+# br_search_export SPL -> echo the raw JSON answer (rc 0) or rc 1 (no answer /
+# auth wall). Keyed export when a session key is present (the v3.0.6 proven
+# read seam), else the unauth local export (test_mode_indexed_count pattern).
+# The SPL carries its own time governance; earliest_time=0 keeps the job from
+# being bounded by the default dispatch window.
+br_search_export() {
+    local spl="$1" base code body_file rc=0
+    base="${BUCKET_ROLLER_MGMT_REST_BASE:-https://127.0.0.1:8089}"
+    command -v curl >/dev/null 2>&1 || return 1
+    body_file="$(mktemp 2>/dev/null)" || return 1
+    if [[ -n "${SESSION_KEY:-}" ]]; then
+        code="$(
+            printf 'header = "Authorization: Splunk %s"\n' "$(hec_cfg_escape "$SESSION_KEY")" \
+                | curl -sS -m 20 --config - -o "$body_file" -w '%{http_code}' \
+                    --data-urlencode "search=${spl}" \
+                    --data-urlencode "output_mode=json" \
+                    --data-urlencode "earliest_time=0" \
+                    "${base}/services/search/jobs/export" 2>/dev/null
+        )" || code=""
+    else
+        code="$(curl -sk -m 20 -o "$body_file" -w '%{http_code}' \
+            --data-urlencode "search=${spl}" \
+            --data-urlencode "output_mode=json" \
+            --data-urlencode "earliest_time=0" \
+            "${base}/services/search/jobs/export" 2>/dev/null)" || code=""
+    fi
+    if [[ "$code" =~ ^2 ]]; then
+        cat "$body_file" 2>/dev/null
+        rm -f "$body_file" 2>/dev/null || true
         return 0
     fi
+    rm -f "$body_file" 2>/dev/null || true
+    return 1
+}
 
-    payload="$(build_hec_json "$level" "$action" "$idx" "$bkt" "$g" "$msg" "$tidx" "$st")"
-    url="${HEC_URL%/}/services/collector/event"
-
-    # Stopped window (Splunk down during the rename phase): HEC lives on the
-    # same instance, so delivery CANNOT succeed - spool straight away without
-    # burning retry sleeps. The spool is drained after 'splunk start'.
-    if [[ "$SPLUNK_STOPPED" -eq 1 && "$SPLUNK_STARTED" -eq 0 ]]; then
-        if hec_spool_append "$payload"; then
-            # never abort the run over logging
-            SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
-        fi
+# confirm_landed_keys INDEX SOURCETYPE KEY... -> echo the subset of KEYs that
+# the index already holds (one per line). ONE export search per chunk of 50
+# keys (OR chain); each key string is then grep'd out of the answer - keys are
+# unique and never quoted in message text, so a grep hit IS the record.
+# HERMETICITY SEAM: BUCKET_ROLLER_CONFIRM_SEARCH_CMD receives the keys as argv
+# and prints the landed subset (tests drive confirmation without Splunk).
+# Transport failure / auth wall => rc 1: the group stays UNCONFIRMED (the
+# honest answer; never a fake confirmation). Bounded retries are the caller's
+# job (confirm_pending_records).
+confirm_landed_keys() {
+    local idx="$1" st="$2"; shift 2
+    local -a keys=("$@")
+    if [[ -n "${BUCKET_ROLLER_CONFIRM_SEARCH_CMD:-}" ]]; then
+        # shellcheck disable=SC2086  # hermeticity seam (operator-provided command)
+        "$BUCKET_ROLLER_CONFIRM_SEARCH_CMD" "${keys[@]}" 2>/dev/null || true
         return 0
     fi
-
-    # Inside trap handlers (on_error/on_exit): ONE quick attempt, no retries or
-    # sleeps - the file log is already written, and HEC must never delay the
-    # exit (and the Splunk restart in on_exit).
-    max_attempts=3
-    timeout_s=10
-    if [[ "$IN_TRAP" -eq 1 ]]; then
-        max_attempts=1
-        timeout_s=3
-    fi
-
-    delay=1
-    for (( attempt=1; attempt<=max_attempts; attempt++ )); do
-        if hec_curl_post "$payload" "$url" "$timeout_s"; then
-            DELIVERED_COUNT=$((DELIVERED_COUNT + 1))
-            return 0
-        fi
-        if [[ "$attempt" -lt "$max_attempts" ]]; then sleep "$delay"; delay=$((delay * 2)); fi
+    local -a chunks=() chunk_keys
+    local chunk or_chain="" k resp
+    local i n=${#keys[@]} size=50
+    (( n == 0 )) && return 0
+    for (( i=0; i<n; i+=size )); do
+        chunks+=("${keys[*]:i:size}")
     done
-    # All attempts failed: spool the event, then WARN (the spool root is
-    # DURABLE - it survives cluster-bundle pushes - and is drained after the
-    # next successful start; the file log is a cache, never the only trail).
-    if hec_spool_append "$payload"; then
-        SPOOLED_COUNT=$((SPOOLED_COUNT + 1))
+    local found_any=0
+    for chunk in "${chunks[@]}"; do
+        # shellcheck disable=SC2086  # word-split of the chunk key list is intended
+        read -r -a chunk_keys <<< "$chunk"
+        or_chain=""
+        for k in "${chunk_keys[@]}"; do
+            or_chain+="(\"${k}\" OR "
+        done
+        or_chain="${or_chain:0:((${#or_chain} - 4))}"   # strip the trailing " OR "
+        resp="$(br_search_export "search index=${idx} sourcetype=${st} earliest=-24h ${or_chain} | head 500")" || continue
+        found_any=1
+        for k in "${chunk_keys[@]}"; do
+            # envelope-literal match ONLY: the landed record's _raw carries
+            # "event_key":"K" in every delivery shape (oneshot/receivers keep
+            # the whole line; HEC may flatten - the event{} object still holds
+            # the key). A bare substring match could false-positive on an
+            # error message echoing the search string.
+            if [[ "$resp" == *"\"event_key\":\"${k}\""* ]]; then
+                printf '%s\n' "$k"
+            fi
+        done
+    done
+    (( found_any == 1 )) || return 1   # no answer at all => unconfirmed (honest)
+    return 0
+}
+
+# confirm_pending_records [CHECKPOINT] -> run the read-back confirmation over
+# every pending record (§1.2/§1.3): group by index|sourcetype, one bounded-
+# retry confirmation pass per group, confirmed keys leave the spool and count
+# in DELIVERED_COUNT; the rest stay pending for the drain / next window.
+confirm_pending_records() {
+    (( ${#PENDING_KEYS[@]} == 0 )) && return 0
+    local i g idx st attempt delay landed
+    local -a remain_keys=() remain_groups=()
+    declare -A seen_groups=()
+    for i in "${!PENDING_KEYS[@]}"; do
+        g="${PENDING_GROUPS[$i]}"
+        [[ -n "${seen_groups[$g]:-}" ]] && continue
+        seen_groups["$g"]=1
+        idx="${g%%|*}"; st="${g#*|}"
+        # gather this group's pending keys
+        local -a gk_idx=()
+        local j
+        for j in "${!PENDING_KEYS[@]}"; do
+            if [[ "${PENDING_GROUPS[$j]}" == "$g" ]]; then gk_idx+=("${PENDING_KEYS[$j]}"); fi
+        done
+        # bounded retries (§1.2): warm-up lag resolves within a few seconds
+        landed=""
+        delay=1
+        for (( attempt=1; attempt<=CONFIRM_RETRIES; attempt++ )); do
+            # shellcheck disable=SC2086  # word-split of the key list is intended
+            landed="$(confirm_landed_keys "$idx" "$st" "${gk_idx[@]}")" && break
+            (( attempt < CONFIRM_RETRIES )) && sleep "$delay" && delay=$((delay * 2))
+        done
+        if [[ -n "$landed" ]]; then
+            # remove the confirmed keys from the spool files + pending list
+            local -a landed_arr=()
+            while IFS= read -r k; do [[ -n "$k" ]] && landed_arr+=("$k"); done <<< "$landed"
+            local f suffix=""
+            if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
+                f="${HEC_SPOOL_DIR:-}/events.ndjson"
+            else
+                [[ "$idx" == "$SNAPSHOT_INDEX" ]] && suffix="_snapshot"
+                f="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot${suffix}.ndjson"
+            fi
+            if [[ -f "$f" ]]; then
+                spool_filter_out_keys "$f" "${landed_arr[@]}" >/dev/null || true
+            fi
+            DELIVERED_COUNT=$((DELIVERED_COUNT + ${#landed_arr[@]}))
+        fi
+        # rebuild the pending list without the confirmed keys
+        for k in "${gk_idx[@]}"; do
+            if [[ -n "$landed" ]] && grep -qxF "$k" <<< "$landed"; then
+                :   # confirmed: leaves the pending list (its spool line is gone)
+            else
+                remain_keys+=("$k"); remain_groups+=("$g")
+            fi
+        done
+    done
+    PENDING_KEYS=(${remain_keys[@]+"${remain_keys[@]}"})
+    PENDING_GROUPS=(${remain_groups[@]+"${remain_groups[@]}"})
+    return 0
+}
+
+# confirm_window_end -> final honesty pass before run_end (§1.3): one more
+# bounded confirmation attempt, then recount the unconfirmed records. Emits
+# the honest WARN when the window ended with unconfirmed records (never
+# silent). Echoes the unconfirmed count (run_end token index_unconfirmed=).
+confirm_window_end() {
+    confirm_pending_records
+    REC_UNCONFIRMED=${#PENDING_KEYS[@]}
+    if [[ "$REC_UNCONFIRMED" -gt 0 ]]; then
+        log WARN oneshot_spool "window ended with ${REC_UNCONFIRMED} record(s) NOT read-back confirmed (they stay in the durable spool and re-deliver on a later run; the local log remains source of truth)"
     fi
-    log WARN hec_error "HEC delivery failed after ${max_attempts} attempt(s) (action=${action}); event spooled to ${HEC_SPOOL_DIR:-<spool disabled>} (durable; re-delivered on drain)"
+    printf '%d\n' "$REC_UNCONFIRMED"
 }
 
 # ----------------------------------------------------------------------------
@@ -1226,6 +1534,10 @@ append_guid_to_buckets() {
                 # v3.0.6: the rename before/after pair lands in the snapshot
                 # index too (run-linked durable record; survives bundle pushes).
                 snapshot_emit_rename "$index" "$bucket_name" "${bucket_name}_${guid}" "$guid"
+                # v3.1.0 §3.1: register the verification target (pre_count +
+                # registered range) so the §3 verification pass checks EXACTLY
+                # the renamed buckets - no bare dbinspect, no window guessing.
+                verify_target_emit "$index" "$bucket_name" "${bucket_name}_${guid}" "$guid"
                 RENAMED_TOTAL=$((RENAMED_TOTAL + 1))
             fi
             renamed=$((renamed + 1))
@@ -1573,6 +1885,8 @@ load_config() {
             hec_url)            CFG_HEC_URL="$value" ;;
             hec_token)          CFG_HEC_TOKEN="$value" ;;
             hec_index)          CFG_HEC_INDEX="$value" ;;
+            rest_ca_bundle)     CFG_REST_CA_BUNDLE="$value" ;;
+            rest_insecure)      CFG_REST_INSECURE="$value" ;;
             index|exclude)
                 # repeatable keys: append to config lists
                 case "$key" in
@@ -1936,6 +2250,23 @@ resolve_options() {
     # HEC input). Runs AFTER flag/env/config resolution so explicit settings
     # always win; no-op when a token is configured or none exists.
     discover_hec_from_httpinput || true
+
+    # v3.1.0 §4 (NEW-2 fix): TLS options for the KEYED REST ingest channel.
+    # Precedence: env > config > default (system CAs). No flag on purpose -
+    # the config file (+ env for service/automation parity) is the documented
+    # home. rest_insecure is an explicit, loudly-audited opt-out (§4.1).
+    if [[ -n "${BUCKET_ROLLER_REST_CA_BUNDLE:-}" ]]; then REST_CA_BUNDLE="$BUCKET_ROLLER_REST_CA_BUNDLE"
+    elif [[ -n "${CFG_REST_CA_BUNDLE:-}" ]]; then REST_CA_BUNDLE="$CFG_REST_CA_BUNDLE"
+    fi
+    if [[ -n "${BUCKET_ROLLER_REST_INSECURE:-}" ]]; then
+        truthy "$BUCKET_ROLLER_REST_INSECURE" && REST_INSECURE=1 || REST_INSECURE=0
+    elif [[ -n "${CFG_REST_INSECURE:-}" ]]; then
+        truthy "$CFG_REST_INSECURE" && REST_INSECURE=1 || REST_INSECURE=0
+    fi
+    if [[ -n "$REST_CA_BUNDLE" && ! -r "$REST_CA_BUNDLE" ]]; then
+        log WARN rest_tls "rest_ca_bundle=${REST_CA_BUNDLE} is not readable by this run; the keyed channel falls back to system CAs (handshake failures will WARN with the fix)"
+        REST_CA_BUNDLE=""
+    fi
 
     # --index NAME (repeatable): flag > env (comma/space separated) > config
     local -a idx_src=()
@@ -2427,25 +2758,58 @@ oneshot_spool_append() {
     return 0
 }
 
-# oneshot_spool_drain [FILE INDEX SOURCETYPE] - re-deliver spooled events via
-# one `splunk add oneshot` call (every spooled line shares index/sourcetype).
+# oneshot_spool_drain [FILE INDEX SOURCETYPE] - re-deliver spooled events.
+# v3.1.0 changes (spec §1.4 + §2):
+#   * PER-RECORD delivery: ONE record = ONE single-line `splunk add oneshot`
+#     file. The v3.0.x whole-file call landed a multi-line NDJSON spool as ONE
+#     blob event (audit D1; spike-proved: oneshot does not split lines) - the
+#     per-record promise (D2) requires individual files (proven: single-line
+#     files land individually, cluster control 5/5).
+#   * CONFIRM-BEFORE-TRUNCATE: a line leaves the spool only after its
+#     read-back confirmation (§1.2); unconfirmed lines stay (durable spool;
+#     the next run retries - the event_key marks any at-least-once duplicate).
 # Called next to hec_spool_drain on the normal path only - once for the audit
-# stream, once for the v3.0.6 bucket-state inventory spool. Keeps the file on
-# failure (the spool root is durable: it survives cluster-bundle pushes).
+# stream, once for the v3.0.6 bucket-state inventory spool.
 oneshot_spool_drain() {
     local file="${1:-${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot.ndjson}" \
-          idx="${2:-${ONESHOT_INDEX:-$HEC_INDEX}}" st="${3:-bucket_roller:cli}" total ok
+          idx="${2:-${ONESHOT_INDEX:-$HEC_INDEX}}" st="${3:-bucket_roller:cli}"
+    local line tmpfile total=0 posted=0 key confirmed=0
+    local -a lines=() posted_keys=()
     [[ -s "$file" ]] || return 0
     [[ -x "$SPLUNK_BIN" ]] || { log WARN oneshot_spool "spool kept at ${file} (splunk CLI unavailable); the durable spool re-delivers on the next run"; return 0; }
-    total="$(wc -l < "$file" 2>/dev/null || echo 0)"
-    if oneshot_ingest "$file" "$idx" "$st"; then
-        : > "$file" 2>/dev/null || true   # truncate; the file stays for reuse
-        if [[ "$total" -gt 0 ]]; then
-            DRAINED_COUNT=$((DRAINED_COUNT + total))
-            log INFO oneshot_spool "drained spool: re-delivered ${total} event(s) via oneshot (index=${idx})"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || continue
+        lines+=("$line")
+    done < "$file"
+    total=${#lines[@]}
+    (( total == 0 )) && { rm -f "$file" 2>/dev/null || true; return 0; }
+    for line in "${lines[@]}"; do
+        tmpfile="$(mktemp "${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/br_drain_event.XXXXXX" 2>/dev/null)" || {
+            log WARN oneshot_spool "spool drain aborted (temp file unavailable); remaining lines KEPT at ${file}"; return 0; }
+        printf '%s\n' "$line" > "$tmpfile" 2>/dev/null || true
+        if oneshot_ingest "$tmpfile" "$idx" "$st"; then
+            posted=$((posted + 1))
+            key="${line#*\"event_key\":\"}"; key="${key%%\"*}"
+            [[ "$key" == "$line" ]] && key=""   # legacy line without a key marker
+            [[ -n "$key" ]] && posted_keys+=("$key")
         fi
+        rm -f "$tmpfile" 2>/dev/null || true
+    done
+    if [[ "$posted" -lt "$total" ]]; then
+        log WARN oneshot_spool "spool drain incomplete (${posted}/${total} re-delivered); unconfirmed lines KEPT at ${file} (durable; retried on the next run)"
+    fi
+    if [[ ${#posted_keys[@]} -gt 0 ]]; then
+        confirmed="$(confirm_spool_lines "$file" "${posted_keys[@]}")" || confirmed=0
+    fi
+    DRAINED_COUNT=$((DRAINED_COUNT + confirmed))
+    DELIVERED_COUNT=$((DELIVERED_COUNT + confirmed))   # §1.3: confirmed = landed
+    if [[ "$confirmed" -eq "$total" && "$total" -gt 0 ]]; then
+        : > "$file" 2>/dev/null || true   # truncate; the file stays for reuse
+        log INFO oneshot_spool "drained spool: ${total} event(s) re-delivered per-record AND read-back confirmed (index=${idx})"
+    elif [[ "$confirmed" -gt 0 ]]; then
+        log INFO oneshot_spool "spool partially drained: ${confirmed}/${total} confirmed; the rest KEPT at ${file} (retried on the next run)"
     else
-        log WARN oneshot_spool "spool drain failed; spool KEPT at ${file} (durable; retried on the next run)"
+        log WARN oneshot_spool "spool KEPT at ${file}: no read-back confirmation available this window (records stay durable; the next run retries)"
     fi
     return 0
 }
@@ -2521,15 +2885,10 @@ session_key_file() {
 # (caller sets HEC_EVENT_EXTRA for structured keys).
 snapshot_dispatch() {
     local level="$1" action="$2" idx="$3" msg="$4"
-    # Same channel chain as the audit stream (v3.0.6): HEC -> authenticated
-    # receivers/simple (session key) -> oneshot service identity + durable spool.
-    if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" ]]; then
-        hec_send_event "$level" "$action" "$idx" "" "" "$msg" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
-    elif rest_send_event "$level" "$action" "$idx" "" "" "$msg" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"; then
-        :
-    else
-        oneshot_send_event "$level" "$action" "$idx" "" "" "$msg" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
-    fi
+    # v3.1.0: ONE record_dispatch call (the spool-first chain picks the
+    # channel itself: HEC -> keyed receivers/simple -> oneshot service
+    # identity; the spool + read-back confirmation apply like every record).
+    record_dispatch "$level" "$action" "$idx" "" "" "$msg" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
 }
 
 # snapshot_emit_rename INDEX OLD NEW GUID - the rename before/after pair
@@ -2540,6 +2899,58 @@ snapshot_emit_rename() {
     hec_extra old_name "$old"
     hec_extra new_name "$new"
     snapshot_dispatch INFO snapshot_rename "$index" "bucket rename pair: ${old} -> ${new} (guid=${guid})"
+    HEC_EVENT_EXTRA=""
+}
+
+# verify_target_emit INDEX OLD_DIR NEW_DIR GUID - v3.1.0 §3.1: the REAL run
+# REGISTERS a verification target per renamed bucket, so the §3 verification
+# pass (scheduled stanza + --verify) has an explicit registry to check
+# instead of guessing scopes (the G root-cause chain: bare dbinspect + narrow
+# window + unscoped collect). Record shape (action=verify_target, audit index,
+# spool-first per §1):
+#   {bucket_old, bucket_new, index, guid, pre_count, earliest, latest}
+#   - pre_count: the PRE-restart dbinspect count for the bucket's range
+#     (measured pre-restart while the session was live; "null" when the PRE
+#     audit is unavailable - NEVER a fabricated 0);
+#   - earliest/latest: the bucket's time range, parsed from the dir name
+#     (db_<latest>_<earliest>_<localid>, Splunk convention - latest FIRST);
+#     the verification counts BOTH sides over these registered ranges.
+verify_target_emit() {
+    local index="$1" old="$2" new="$3" guid="$4"
+    local pre_file="" latest="" earliest="" pre_count="null"
+    # EC_PRE_FILE is declared by main() (declare -A => main-local, dynamic
+    # scope); direct function callers (test harness) may not have it at all.
+    if [[ "$(declare -p EC_PRE_FILE 2>/dev/null)" == "declare -A"* ]]; then
+        pre_file="${EC_PRE_FILE[$index]:-}"
+    fi
+    if [[ "$old" =~ ^db_([0-9]+)_([0-9]+)_ ]]; then
+        latest="${BASH_REMATCH[1]}"
+        earliest="${BASH_REMATCH[2]}"
+    fi
+    if [[ -n "$pre_file" && -f "$pre_file" && -n "$earliest" ]]; then
+        # per_bucket entry matching the registered range (first match wins -
+        # overlapping ranges are a documented dbinspect/tstats caveat).
+        pre_count="$(ec_bundled_py /dev/null -c 'import json,sys
+try:
+    r = json.load(open(sys.argv[1]))
+except Exception:
+    print("null"); raise SystemExit(0)
+for b in r.get("per_bucket", []):
+    if str(b.get("earliest")) == sys.argv[2] and str(b.get("latest")) == sys.argv[3]:
+        c = b.get("count")
+        print(c if c is not None else "null")
+        break
+else:
+    print("null")' "$pre_file" "$earliest" "$latest" 2>/dev/null)" || pre_count="null"
+        [[ "$pre_count" =~ ^-?[0-9]+$ ]] || pre_count="null"
+    fi
+    HEC_EVENT_EXTRA=""
+    hec_extra bucket_old "$old"
+    hec_extra bucket_new "$new"
+    hec_extra earliest "$earliest"
+    hec_extra latest "$latest"
+    hec_extra pre_count "$pre_count"
+    log INFO verify_target "registered verification target: ${old} -> ${new} (index=${index} guid=${guid} pre_count=${pre_count} range=${earliest:-?}-${latest:-?})" "$index" "$new" "$guid"
     HEC_EVENT_EXTRA=""
 }
 
@@ -3076,10 +3487,16 @@ main() {
     echo -e "${GREEN}${BOLD}Processing complete.${NC}"
     start_splunk
 
+    # v3.1.0 §1.2: FIRST confirmation pass after the restart - records whose
+    # immediate attempt already landed (or that the warm-up window still holds)
+    # are read back by event key; confirmed records leave the spool here, so
+    # the drains below only re-POST what is genuinely unconfirmed.
+    confirm_pending_records
+
     # v2.2.0: drain the HEC spool on the NORMAL path only (never inside the
     # failure trap's fast path): events spooled during the stopped window are
-    # re-POSTed now that HEC is reachable again. Best effort; a failed drain
-    # keeps the spool for the next run and WARNs with its path.
+    # re-POSTed now that HEC is reachable again. v3.1.0 §1.4: per-record
+    # re-POST + confirm-before-truncate.
     hec_spool_drain
     # v2.6.0: same drain semantics for the oneshot spool (default path);
     # v3.0.6: + the bucket-state inventory spool (separate file -> separate
@@ -3196,17 +3613,34 @@ print(f(r.get("events_before")), f(r.get("events_after")), f(r.get("delta")), r.
         hec_extra event_audit_verdict "$EC_WORST"
         ec_run_end_tail="; event_audit=${EC_WORST}"
     fi
+    # v3.1.0 §1.3: final confirmation pass + honest delivery accounting.
+    # index_delivered= counts CONFIRMED landings ONLY; index_unconfirmed= is
+    # added when >0 (confirm_window_end WARNs - never silent).
+    local unconfirmed unconf_tok=""
+    unconfirmed="$(confirm_window_end)"
+    [[ "$unconfirmed" =~ ^[0-9]+$ ]] || unconfirmed=0
+    (( unconfirmed > 0 )) && unconf_tok=" index_unconfirmed=${unconfirmed}"
     if [[ $DRY_RUN -eq 1 ]]; then
         # v3.0.4 UX-honesty fix: the dry-run run_end must be UNMISTAKABLE -
         # the old line read "migration complete ... outcome=success" which the
         # corporate auditor read as a completed REAL migration. Tokens kept:
         # total_legacy_buckets= (overview rex) and outcome= (run_history rex).
-        log INFO run_end "DRY RUN preview complete; NOTHING changed (0 renamed); indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=dry_run_preview; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}; re-run WITHOUT --dry-run to perform the REAL migration"
+        log INFO run_end "DRY RUN preview complete; NOTHING changed (0 renamed); indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=dry_run_preview; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${unconf_tok}; re-run WITHOUT --dry-run to perform the REAL migration"
     else
-        log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${ec_run_end_tail}"
+        log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${unconf_tok}${ec_run_end_tail}"
     fi
     HEC_EVENT_EXTRA=""
     RUN_END_LOGGED=1
+    # v3.1.0: silent FINAL hygiene pass - the run_end record itself (and any
+    # straggler from this window) gets ONE last best-effort confirmation, so a
+    # fully-delivering run can end with an EMPTY spool. Accounting already
+    # happened (index_delivered/index_unconfirmed above); single attempt, no
+    # retry sleeps - the run is over, and whatever stays unconfirmed simply
+    # re-delivers on a later run (the durable spool is the promise).
+    local saved_confirm_retries="$CONFIRM_RETRIES"
+    CONFIRM_RETRIES=1
+    confirm_pending_records >/dev/null 2>&1 || true
+    CONFIRM_RETRIES="$saved_confirm_retries"
     echo -e "${GREEN}${BOLD}All done!${NC} 🚀"
 }
 
