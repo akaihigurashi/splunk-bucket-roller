@@ -6052,6 +6052,270 @@ CURL
 
 run_test "80. v3.1.0 test-seed blob fix: per-record seed delivery (N single-line oneshot calls, never 1 blob - fails on v3.0.x by design) + honest events_delivered counting (shortfall LOUD WARN) + spool-on-failure preserved" test_seed_perrecord_v310
 
+# ----------------------------------------------------------------------------
+# Test 81: v3.1.0 rehearsal blocker F-M3LOCALID (live p1 evidence 2026-12-13):
+# the M3 fixture call site passed TWO args (LATEST EARLIEST) to
+# m3_free_localid, whose contract is THREE (INDEX LATEST EARLIEST). Under set
+# -u the unbound $3 killed the command-substitution subshell (rc=1, EMPTY
+# stdout) and the caller context (`if ! test_mode_member_fixtures`) disables
+# set -e for its dynamic extent -> cand_local="" flowed on silently -> fixture
+# dirs named db_<latest>_<earliest>_ with an EMPTY localid (p1 manifest).
+# Cascade 1: br_eventcount BUCKET_DIR_RE cannot parse those names -> PRE audit
+# "ok:true total:0" -> count-match verification impossible. Cascade 2: the
+# REAL-run rename yields db_X_X__<GUID> (double underscore) which Splunk
+# itself cannot parse -> renamed dirs invisible to dbinspect, never replicated
+# (p1 dbinspect-proved). Pins:
+#   A) unit contract: a correct 3-arg call answers a number 1000-8999 that
+#      never collides with the used localids of the prefix (deterministic
+#      RANDOM seed: first draw lands ON a used id, the walk steps past it);
+#   B) arity guard: a 2-arg mis-call returns rc=1 AND leaves a structured
+#      ERROR record - LOUD even where set -e is suppressed, never a silent
+#      empty localid (pre-fix: the set -u subshell dies with NO audit record;
+#      without set -u it fabricates a name from an empty $3, rc=0);
+#   C) naming contract e2e: the REAL test_mode_member_fixtures path (stub
+#      transport) yields fixture dirs + manifest dir_new matching
+#      ^db_\d+_\d+_\d+$ - never the empty-localid shape;
+#   D) defensive WARN: append_guid_to_buckets on a non-canonical legacy dir
+#      (db_X_X_) WARNs loudly (the post-rename double-underscore name is
+#      invisible to Splunk) and STILL renames - no behavior change.
+# ----------------------------------------------------------------------------
+test_m3_localid_v310() {
+    local t81="$TMPDIR_TEST/t81" seed="" s v rc=0
+    local dbfx="$t81/db"
+    rm -rf "$t81"; mkdir -p "$dbfx/main/db"
+    mkdir -p "$dbfx/main/db/db_5000_4000_5001" \
+             "$dbfx/main/db/db_5000_4000_5002_${FIXTURE_GUID}" \
+             "$dbfx/main/db/db_5000_4000_5010" \
+             "$dbfx/main/db/db_9999_8888_5001"   # other prefix: NOT used here
+    # deterministic seed whose FIRST draw is a USED id (5001): the walk must
+    # step 5001 -> 5002 -> 5003 and answer 5003. (Seeding RANDOM controls the
+    # first draw in THIS shell; the call below is direct + redirected, never
+    # via command substitution - a $() subshell does not inherit the seed.)
+    for s in $(seq 0 40000); do
+        RANDOM="$s"
+        v=$(( (RANDOM % 8000) + 1000 ))
+        [[ "$v" == "5001" ]] && { seed="$s"; break; }
+    done
+    [[ -n "$seed" ]] || { printf '  no seed found whose first draw is 5001\n' >&2; return 1; }
+
+    # --- A: unit contract (3-arg call, used-localid avoidance) -------------
+    (
+        # shellcheck source=/dev/null
+        source "$CLI"; trap - ERR EXIT; set +e
+        SPLUNK_DB="$dbfx"
+        LOG_FILE="$t81/a.log"; : > "$LOG_FILE"
+        RANDOM="$seed"
+        m3_free_localid main 5000 4000 > "$t81/a.out" || { echo "ASSERT-FAIL: rc nonzero on the correct 3-arg call"; exit 1; }
+        out="$(cat "$t81/a.out")"
+        [[ "$out" == "5003" ]] || { echo "ASSERT-FAIL: walk answer '$out' (want 5003: 5001+5002 used for the prefix)"; exit 1; }
+        # fresh draws: in-band 1000-8999, never a used localid
+        local used_list=" 5001 5002 5010 "
+        for k in 1 2 3 4 5 6 7 8; do
+            RANDOM=$((seed + k))
+            m3_free_localid main 5000 4000 > "$t81/a.out" || { echo "ASSERT-FAIL: rc nonzero (draw $k)"; exit 1; }
+            out="$(cat "$t81/a.out")"
+            [[ "$out" =~ ^[0-9]{4}$ ]] && (( out >= 1000 && out <= 8999 )) \
+                || { echo "ASSERT-FAIL: draw $k = '$out' out of band"; exit 1; }
+            case "$used_list" in *" $out "*) echo "ASSERT-FAIL: draw $k collided with a used localid ($out)"; exit 1 ;; esac
+        done
+        exit 0
+    ) > "$t81/a.res" 2>&1 || { printf '  leg A (unit contract) FAILED:\n' >&2; sed 's/^/    /' "$t81/a.res" >&2; return 1; }
+
+    # --- B: arity guard - a 2-arg mis-call is LOUD, never silent -----------
+    # B1: the EXACT production context - command substitution under set -u
+    #     (pre-fix: the subshell dies on the unbound $3, rc=1, EMPTY stdout,
+    #     and NO audit record anywhere; the suppressed-set-e caller flows on).
+    local logB="$t81/b.log" outB rcB=0
+    rm -f "$logB"; : > "$logB"
+    printf '#!/bin/sh\nexit 0\n' > "$t81/true-stub"; chmod +x "$t81/true-stub"
+    (
+        # shellcheck source=/dev/null
+        source "$CLI"; trap - ERR EXIT; set +e
+        SPLUNK_DB="$dbfx"
+        LOG_FILE="$logB"; RUN_ID="t81-b"
+        SPLUNK_USER="$(id -un)"; SPLUNK_BIN="$t81/true-stub"
+        ONESHOT_SPOOL_DIR="$t81/spool-b"
+        set -u
+        outB="$(m3_free_localid 1600000000 1599999600)"   # 2 args: THE mis-call
+        rcB=$?
+        set +u
+        [[ $rcB -eq 1 ]] || { echo "ASSERT-FAIL: rc=$rcB (want 1)"; exit 1; }
+        [[ -n "$outB" ]] || { echo "ASSERT-FAIL: silent empty output (the pre-fix failure mode)"; exit 1; }
+        grep -q 'm3_free_localid called with 2 argument' "$logB" \
+            || { echo "ASSERT-FAIL: no structured ERROR record for the mis-call"; exit 1; }
+        exit 0
+    ) > "$t81/b.res" 2>&1 || { printf '  leg B1 (arity guard, set -u context) FAILED:\n' >&2; sed 's/^/    /' "$t81/b.res" >&2; return 1; }
+    # B2: WITHOUT set -u the pre-fix code fabricated from an empty $3 (rc=0 +
+    #     a number); the guard must refuse there too.
+    rcB=0
+    (
+        # shellcheck source=/dev/null
+        source "$CLI"; trap - ERR EXIT; set +e; set +u
+        SPLUNK_DB="$dbfx"
+        LOG_FILE="$logB"; RUN_ID="t81-b2"
+        SPLUNK_USER="$(id -un)"; SPLUNK_BIN="$t81/true-stub"
+        ONESHOT_SPOOL_DIR="$t81/spool-b2"
+        m3_free_localid 1600000000 1599999600 > "$t81/b2.out" 2>/dev/null
+        rcB=$?
+        [[ $rcB -eq 1 ]] || { echo "ASSERT-FAIL: rc=$rcB (want 1 - the guard refuses a mis-call with or without set -u)"; exit 1; }
+        # stdout carries the LOUD guard message - never a fabricated localid
+        # (the pre-fix behaviour: an empty $3 flowed into a name, rc=0).
+        grep -q 'm3_free_localid called with 2 argument' "$t81/b2.out" \
+            || { echo "ASSERT-FAIL: mis-call output is not the loud guard message: $(cat "$t81/b2.out")"; exit 1; }
+        grep -q 'm3_free_localid called with 2 argument' "$logB" \
+            || { echo "ASSERT-FAIL: no structured ERROR record (no-set-u leg)"; exit 1; }
+        exit 0
+    ) > "$t81/b2.res" 2>&1 || { printf '  leg B2 (arity guard, no set -u) FAILED:\n' >&2; sed 's/^/    /' "$t81/b2.res" >&2; return 1; }
+
+    # --- C: naming contract e2e through the REAL fixture path --------------
+    # Stub transport (hermetic): service control exits 0; `cmd python3` runs
+    # the real snippet for -c calls and synthesizes the dbinspect count JSON
+    # for the module invocation (the fixture practice of
+    # tests/fixtures/stub-splunkd-index.py - counts are STUB data, never a
+    # production claim). The fake APP_ROOT keeps state/ out of the repo.
+    local appC fx C rcC=0 outC
+    appC="$t81/app-c"; fx="$(build_fixture)"
+    rm -rf "$appC"; mkdir -p "$appC/bin" "$appC/state/fixtures"
+    cp "$APP_DIR/bin/br_eventcount.py" "$appC/bin/br_eventcount.py"
+    cat > "$t81/splunk-stub-c" <<'STUB'
+#!/bin/sh
+# TRANSPORT STUB - see the test header. stop/start: exit 0. `cmd python3`:
+# -c -> run the real snippet; module invocation -> synthesized 2-range JSON.
+case "$1 $2" in
+    "cmd python3")
+        shift 2
+        if [ "$1" = "-c" ]; then exec python3 "$@"; fi
+        printf '{"ok":true,"method":"dbinspect","total":33,"per_bucket":[{"earliest":1599999600,"latest":1600000000,"count":11},{"earliest":1600000200,"latest":1600000600,"count":22}]}\n'
+        exit 0
+        ;;
+esac
+exit 0
+STUB
+    chmod +x "$t81/splunk-stub-c"
+    (
+        export BUCKET_ROLLER_HOME="$appC"
+        # shellcheck source=/dev/null
+        source "$CLI"; trap - ERR EXIT; set +e
+        SPLUNK_HOME="$fx"
+        SPLUNK_DB="$fx/var/lib/splunk"
+        SPLUNK_USER="$(id -un)"
+        SPLUNK_BIN="$t81/splunk-stub-c"
+        DRY_RUN=0; RUN_ID="t81-c"; LOG_FILE="$t81/c.log"
+        ONESHOT_SPOOL_DIR="$t81/spool-c"
+        BUCKET_ROLLER_LIFECYCLE_FILE="$t81/lifecycle-c.ndjson"
+        SESSION_KEY=""; HEC_URL=""; HEC_TOKEN=""
+        test_mode_member_fixtures main
+    ) > "$t81/c.out" 2>&1 || rcC=$?
+    [[ $rcC -eq 0 ]] || { printf '  leg C (fixture e2e) exit %d:\n%s\n' "$rcC" "$(cat "$t81/c.out")" >&2; return 1; }
+    python3 - "$appC/state/fixtures/manifest.ndjson" "$fx" <<'PYEOF' || return 1
+import json, os, re, sys
+man, home = sys.argv[1], sys.argv[2]
+rows = [json.loads(l) for l in open(man) if l.strip()]
+assert len(rows) == 2, "want 2 fixture records, got %d" % len(rows)
+db = os.path.join(home, "var", "lib", "splunk", "main", "db")
+canon = re.compile(r"^db_\d+_\d+_\d+$")
+counts = set()
+for r in rows:
+    # THE naming contract: canonical db_<latest>_<earliest>_<localid>, never
+    # the empty-localid shape db_X_X_ (trailing underscore) from the mis-call.
+    assert canon.match(r["dir_new"]), "non-canonical fixture name: %r" % r["dir_new"]
+    assert os.path.isdir(os.path.join(db, r["dir_new"])), "fixture dir missing: %r" % r["dir_new"]
+    assert r["expected_count"] in (11, 22), r["expected_count"]
+    counts.add(r["expected_count"])
+assert counts == {11, 22}, counts
+# and NO empty-localid dir anywhere in the index db/
+for nm in os.listdir(db):
+    assert not re.match(r"^db_\d+_\d+_$", nm), "empty-localid dir present: %r" % nm
+print("naming contract OK")
+PYEOF
+
+    # --- D: defensive WARN at the REAL-run rename path ---------------------
+    # A non-canonical legacy dir (db_X_X_, empty localid) would rename to a
+    # DOUBLE-underscore name Splunk cannot parse: loud WARN first, rename
+    # proceeds (no behavior change), the canonical dir gets NO warn.
+    local dbD logD rcD=0
+    dbD="$t81/db-d"; rm -rf "$dbD"
+    mkdir -p "$dbD/main/db/db_1600000000_1599999600_" "$dbD/main/db/db_100_50_77"
+    logD="$t81/d.log"; rm -f "$logD"
+    (
+        # shellcheck source=/dev/null
+        source "$CLI"; trap - ERR EXIT; set +e
+        SPLUNK_DB="$dbD"
+        LOG_FILE="$logD"; RUN_ID="t81-d"
+        SPLUNK_USER="$(id -un)"; SPLUNK_BIN="$t81/true-stub"
+        ONESHOT_SPOOL_DIR="$t81/spool-d"
+        DRY_RUN=0
+        append_guid_to_buckets main "$FIXTURE_GUID"
+    ) > "$t81/d.out" 2>&1 || rcD=$?
+    [[ $rcD -eq 0 ]] || { printf '  leg D (rename WARN) exit %d:\n%s\n' "$rcD" "$(cat "$t81/d.out")" >&2; return 1; }
+    grep -q 'NON-CANONICAL bucket name db_1600000000_1599999600_' "$logD" \
+        || { printf '  leg D: WARN missing for the non-canonical dir:\n%s\n' "$(grep -i 'non-canon\|WARN' "$logD" | head -5)" >&2; return 1; }
+    grep -q 'invisible to dbinspect' "$logD" \
+        || { printf '  leg D: WARN lacks the invisibility explanation\n' >&2; return 1; }
+    [[ "$(grep -c 'NON-CANONICAL' "$logD")" == "1" ]] \
+        || { printf '  leg D: canonical dir db_100_50_77 must NOT warn\n' >&2; return 1; }
+    # the rename STILL proceeded (WARN only, no behavior change)
+    [[ -d "$dbD/main/db/db_1600000000_1599999600__${FIXTURE_GUID}" ]] \
+        || { printf '  leg D: the non-canonical dir was not renamed (behavior changed?)\n' >&2; return 1; }
+    [[ -d "$dbD/main/db/db_100_50_77_${FIXTURE_GUID}" ]] \
+        || { printf '  leg D: the canonical dir was not renamed\n' >&2; return 1; }
+    return 0
+}
+
+run_test "81. v3.1.0 rehearsal-blocker F-M3LOCALID: m3_free_localid arity guard (2-arg mis-call LOUD, never a silent empty localid) + canonical fixture naming e2e + non-canonical rename WARN" test_m3_localid_v310
+
+# ----------------------------------------------------------------------------
+# Test 82: v3.1.0 rehearsal blocker F-DEDUPE (live p1 evidence 2026-12-13):
+# BOTH verification stanzas used `| dedupe vbucket` - `dedupe` is NOT an SPL
+# command; Splunk 9.4.16 answers "Unknown search command 'dedupe'" (live POST
+# probe) and splunkd.log shows SavedSearchAdminHandler ERROR at every */5 cron
+# cycle + every UI dispatch: verification NEVER ran on this build. The fix is
+# `dedup`. Pin: every first-token command of every `search = ` line in
+# savedsearches.conf is in a known-good SPL allowlist (simple, deterministic),
+# and the mis-spelled token is gone. FAILS against the pre-fix conf.
+# ----------------------------------------------------------------------------
+test_verify_stanza_commands_v310() {
+    local conf="$APP_DIR/default/savedsearches.conf"
+    [[ -f "$conf" ]] || { printf '  %s missing\n' "$conf" >&2; return 1; }
+    python3 - "$conf" <<'PYEOF' || return 1
+import re, sys
+conf = sys.argv[1]
+# Known-good SPL commands (the vocabulary these stanzas actually use + the
+# spec allowlist). First-token-of-segment check only: deterministic.
+ALLOW = {"search", "spath", "eval", "fields", "sort", "dedup", "join",
+         "dbinspect", "stats", "rename", "tonumber", "case", "isnull", "now",
+         "collect", "rest", "mvindex", "split", "upper", "foreach"}
+text = open(conf).read()
+# both verification stanzas must exist (the ones the */5 cron + UI dispatch)
+stanza_re = re.compile(r"^\[bucket_roller_verification_(?:counts|placement)\]", re.M)
+assert len(stanza_re.findall(text)) == 2, "want exactly the 2 verification stanzas"
+lines = [l for l in text.splitlines() if l.startswith("search = ")]
+assert lines, "no search = lines found"
+bad = []
+for l in lines:
+    for seg in l[len("search = "):].split("|"):
+        seg = seg.strip()
+        if not seg:
+            continue          # leading/trailing pipe: no command segment
+        tok = seg.split()[0]
+        if tok in ("[", "]"):
+            continue          # subsearch delimiter, not a command
+        if tok not in ALLOW:
+            bad.append((tok, seg[:60]))
+assert not bad, "non-allowlisted SPL command(s): %r" % (bad,)
+# the direct pin: `dedupe` is not SPL; both stanzas must use `dedup`
+assert "dedupe" not in text, "'dedupe' is not an SPL command (Splunk 9.4.16: Unknown search command 'dedupe') - use 'dedup'"
+print("verify-stanza SPL allowlist OK (%d search lines)" % len(lines))
+PYEOF
+    # structural pin: both stanzas carry the corrected command exactly once
+    n="$(grep -c '| dedup vbucket' "$conf")"
+    [[ "$n" == "2" ]] || { printf '  want 2 "| dedup vbucket" occurrences, found %s\n' "$n" >&2; return 1; }
+    return 0
+}
+
+run_test "82. v3.1.0 rehearsal-blocker F-DEDUPE: every search = command in savedsearches.conf is real SPL (allowlist) - dedupe->dedup in both verify stanzas" test_verify_stanza_commands_v310
+
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

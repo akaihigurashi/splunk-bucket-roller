@@ -105,6 +105,37 @@ Management Record per run, and restart-lifecycle visibility.
    payload's `indexes` field keeps its candidate-only semantics; the full
    scan ships via the existing `buckets` field (no payload shape change).
    Test 79.
+* **Rehearsal blocker F-M3LOCALID (live p1 evidence 2026-12-13)**: the M3
+  fixture call site passed TWO args (LATEST EARLIEST) to `m3_free_localid`,
+  whose contract is THREE (INDEX LATEST EARLIEST). Under `set -u` the unbound
+  `$3` killed the command-substitution subshell, and the caller context
+  (`if ! test_mode_member_fixtures`) disables `set -e` for its dynamic extent
+  - so `cand_local=""` flowed on SILENTLY and fixtures were created as
+  `db_<latest>_<earliest>_` with an EMPTY localid (p1 manifest). Cascade 1:
+  br_eventcount's `BUCKET_DIR_RE` cannot parse those names -> the PRE audit
+  answered "ok:true total:0" -> count-match verification was impossible
+  (event_audit vacuously 0/0 "pass"). Cascade 2: the REAL-run rename produced
+  `db_X_X__<GUID>` (double underscore = empty localid field) which Splunk
+  itself cannot parse - p1 dbinspect proved the renamed dirs invisible, so
+  migrated data would be orphaned and never replicated. Fixes: the call site
+  passes the index; an arity guard inside `m3_free_localid` makes ANY future
+  mis-call fail LOUD (structured ERROR + rc 1) even where `set -e` is
+  suppressed; the caller refuses a non-numeric localid instead of building a
+  name from it; a defensive WARN fires at the REAL-run rename path when a
+  legacy dir name lacks the canonical localid component (names the dir + why
+  the post-rename shape is invisible to Splunk - WARN only, rename behavior
+  and `is_legacy_bucket` semantics untouched). Bonus finding from the new
+  unit test: the used-localid scan's sed pattern used a bare `+` in a BRE
+  bracket (a LITERAL plus) so it never matched - the collision walk never
+  walked; escaped now. Test 81 (legs A-D fail against the pre-fix code).
+* **Rehearsal blocker F-DEDUPE (live p1 evidence 2026-12-13)**: both
+  verification stanzas used `| dedupe vbucket` - `dedupe` is NOT an SPL
+  command; Splunk 9.4.16 answers "Unknown search command 'dedupe'" (live
+  POST probe) and splunkd.log shows SavedSearchAdminHandler ERROR at every
+  */5 cron cycle + every UI "Run verification now" dispatch: verification had
+  NEVER run on this build. Both stanzas now use `dedup`. Test 82 pins every
+  `search = ` command token in savedsearches.conf against a known-good SPL
+  allowlist (fails on the pre-fix conf).
 
 ## v3.0.9
 

@@ -1704,6 +1704,17 @@ append_guid_to_buckets() {
             if [[ "$DRY_RUN" -eq 1 ]]; then
                 log INFO guid_append "[dry-run] would rename ${bucket_name} -> ${bucket_name}_${guid}" "$index" "$bucket_name" "$guid"
             else
+                # v3.1.0 F-M3LOCALID defensive WARN (rehearsal p1 evidence
+                # 2026-12-13): a legacy name that is NOT canonical
+                # ^(db|rb|tb)_<latest>_<earliest>_<localid> (e.g. a fixture
+                # dir db_X_X_ with an EMPTY localid from the arity mis-call)
+                # renames to a DOUBLE-underscore name - Splunk cannot parse
+                # it, so the renamed dir stays invisible to dbinspect and is
+                # NEVER replicated. LOUD WARN, then proceed (WARN only - the
+                # rename behavior and is_legacy_bucket semantics are intact).
+                if [[ ! "$bucket_name" =~ ^(db|rb|tb)_[0-9]+_[0-9]+_[0-9]+$ ]]; then
+                    log WARN guid_append "NON-CANONICAL bucket name ${bucket_name} in index ${index}: renaming to ${bucket_name}_${guid} carries an EMPTY localid field (double underscore) - Splunk cannot parse such names, so the migrated dir stays invisible to dbinspect and is NEVER replicated. Investigate the source dir before trusting this migration." "$index" "$bucket_name" "$guid"
+                fi
                 mv "$bucket" "${bucket}_${guid}"
                 # v2.4.0 root-run artifact net: the rename is a path THIS run
                 # touched - if it ends up non-splunk-owned (e.g. the dir was
@@ -3382,16 +3393,29 @@ m3_source_candidates() {
     done | sort -t "$(printf '\t')" -k1,1nr -k2,2n
 }
 
-# m3_free_localid LATEST EARLIEST -> a unique out-of-band localid for the new
+# m3_free_localid INDEX LATEST EARLIEST -> a unique out-of-band localid for the new
 # fixture dir db_<latest>_<earliest>_<localid> (no GUID suffix = legacy name).
 # C2 precedent used clearly out-of-band bids (87/88 next to a source bid 10);
 # this picks a random 4-digit id and walks it until no db_* dir with that
 # localid exists in this index (exact or GUID-suffixed).
 m3_free_localid() {
+    # v3.1.0 F-M3LOCALID arity guard (rehearsal blocker, live p1 evidence
+    # 2026-12-13): a mis-call must fail LOUD even where the caller suppresses
+    # set -e - the fixture loop runs inside `if ! test_mode_member_fixtures`,
+    # whose dynamic extent disables errexit, so the 2-arg mis-call once
+    # produced an EMPTY localid silently (set -u killed the command-
+    # substitution subshell; cand_local="" flowed on). Never guess a name.
+    if [[ $# -lt 3 ]]; then
+        log ERROR test_fixture "m3_free_localid called with $# argument(s); the contract is INDEX LATEST EARLIEST - refusing to guess a fixture dir name"
+        return 1
+    fi
     local db_dir="$SPLUNK_DB/$1/db" latest="$2" earliest="$3" cand used
     # Collect the localids already in use for this exact prefix (exact dir or
     # GUID-suffixed variant) in ONE ls pass - no glob-inside-[[ ]] games.
-    used="$(find "$db_dir" -maxdepth 1 -name "db_${latest}_${earliest}_*" -printf '%f\n' 2>/dev/null | sed -n 's/^db_'"$latest"'_'"$earliest"'_\([0-9]+\)\(_.*\)\?$/\1/p' | sort -un || true)"
+    # v3.1.0: the plus is ESCAPED - a bare `+` in a BRE bracket is a LITERAL
+    # plus, so the old pattern never matched and `used` was always empty (the
+    # collision walk never walked; test 81 leg A pins the contract).
+    used="$(find "$db_dir" -maxdepth 1 -name "db_${latest}_${earliest}_*" -printf '%f\n' 2>/dev/null | sed -n 's/^db_'"$latest"'_'"$earliest"'_\([0-9]\+\)\(_.*\)\?$/\1/p' | sort -un || true)"
     cand=$(( (RANDOM % 8000) + 1000 ))
     while printf '%s\n' "$used" | grep -qx "$cand"; do
         cand=$(( cand + 1 ))
@@ -3628,7 +3652,18 @@ for b in pb:
     lifecycle_transition restarting "M3 fixture stop window (index ${idx})" restart_begin
     stop_splunk
     for (( i=0; i<${#src_names[@]}; i++ )); do
-        cand_local="$(m3_free_localid "${src_latest[$i]}" "${src_earliest[$i]}")"
+        # v3.1.0 F-M3LOCALID: THREE args (INDEX LATEST EARLIEST) - the 2-arg
+        # mis-call silently yielded an empty localid under set -u (see the
+        # guard inside m3_free_localid). The numeric check keeps this caller
+        # honest even where set -e is suppressed: a fixture is NEVER created
+        # with a fabricated/empty name component.
+        cand_local="$(m3_free_localid "$idx" "${src_latest[$i]}" "${src_earliest[$i]}")"
+        if [[ ! "$cand_local" =~ ^[0-9]+$ ]]; then
+            failed_copies=$((failed_copies + 1))
+            dst_names+=("")
+            log ERROR test_fixture "index ${idx}: no free localid for source ${src_names[$i]} (see the ERROR above); this fixture was NOT created - no fabricated state" "$idx" "${src_names[$i]}" "$node_guid"
+            continue
+        fi
         dst_name="db_${src_latest[$i]}_${src_earliest[$i]}_${cand_local}"
         if cp -a "$db_dir/${src_names[$i]}" "$db_dir/$dst_name"; then
             root_chown "$db_dir/$dst_name"
