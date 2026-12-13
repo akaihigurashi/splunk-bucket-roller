@@ -5620,6 +5620,235 @@ PYEOF
 
 run_test "78. v3.1.0 perf fix honesty: shared error verdicts skip retries, labeled local-cache fallback, fs-detail memo + invalidation, publish_snapshot raw walk" test_perf_fsdetail_v310
 
+# ----------------------------------------------------------------------------
+# Test 79: v3.1.0 test-mode UI gap - the migration screen built its rows ONLY
+# from the legacy-candidate list (payload "indexes"), so a 0-legacy scratch
+# index (test mode's whole purpose: seed fixtures into an empty index; e.g.
+# br_fixtures present in payload "buckets" with legacy_db=0 but indexes: [])
+# rendered NO row -> no selection possible -> the Test-mode button stayed
+# disabled (O1) -> test mode could not be launched from the UI at all (lab-
+# proven blocker for the §3A TM3/TM6 rehearsal pipelines). Fix: rows come
+# from the FULL scan (payload "buckets"); "indexes" keeps its candidate-only
+# semantics for existing consumers. Pinned here:
+#   a) a 0-legacy index renders a selectable row (honest "0 legacy · clean");
+#   b) ticking it enables dry/test/queue; O1: zero selection disables ALL
+#      three (never regressed);
+#   c) dry/test on the 0-legacy pick POST the honest payload;
+#   d) REAL queue on the pick keeps its guards: impact dialog FIRST, no post
+#      before its CTA, force only when armed;
+#   e) CLI dry run on an empty index stays honest: rc 0, "would suffix
+#      0 bucket(s)", "NOTHING was changed", tree untouched;
+#   f) server queue gates: validate_queue_indexes has NO legacy gate (a
+#      scratch index is queueable); guard_refusal unchanged (REAL refused on
+#      standalone/unknown, force or not; dry/test never refused);
+#   g) payload contract: build_payload ships the full scan (0-legacy included)
+#      as "buckets" and keeps "indexes" candidate-only.
+# ----------------------------------------------------------------------------
+test_testmode_ui_gap_v310() {
+    command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary\n' >&2; return 1; }
+
+    # --- a-d) UI: rows from the full scan, O1 enable/disable, honest payloads
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/migration.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+function fail(msg) { console.error("ui FAIL: " + msg); process.exit(1); }
+// --- a) map()/load(): the 0-legacy scratch index is a ROW (payload shape:
+//        "indexes" candidate-only, "buckets" the full scan)
+const fixture = {
+  indexes: [{ index: "os", legacy_db: 3, legacy_colddb: 0, migrated: 0, pending_bytes: 500, migrated_bytes: 0 }],
+  buckets: [
+    { index: "os", legacy_db: 3, legacy_colddb: 0, migrated: 0, pending_bytes: 500, migrated_bytes: 0 },
+    { index: "br_fixtures", legacy_db: 0, legacy_colddb: 0, migrated: 0, pending_bytes: 0, migrated_bytes: 0 },
+  ],
+  guard: { mode: "clustered", detail: "stub probe" },
+  runs: [], audit: [],
+};
+const win = {
+  BRData: { api: () => Promise.resolve(fixture), post: null,
+            gb: (b) => ((Number(b) || 0) / 1e9).toFixed(1) },
+  BR: { esc: (s) => String(s) }, BRScreens: {},
+  BRShell: { poll() {}, stopPoll() {}, markKnownRun() {} },
+};
+const createdAll = [];
+function el(extra) {
+  return Object.assign({ innerHTML: "", textContent: "", disabled: false, checked: false,
+    className: "", dataset: {}, classList: { add() {}, remove() {} },
+    appendChild() {}, remove() {},
+    addEventListener(ev, fn) { this._h = fn; },
+    querySelector(sel) { this._kids = this._kids || {}; return (this._kids[sel] = this._kids[sel] || el()); },
+    querySelectorAll() { return []; } }, extra || {});
+}
+const document = { createElement() { const e = el(); createdAll.push(e); return e; } };
+vm.runInNewContext(src, { window: win, document, console, setTimeout });
+const mig = win.BRScreens.migration;
+mig.load().then(function (s) {
+  if (s.indexes.length !== 2) fail("rows=" + s.indexes.length + " - the 0-legacy index must render a row");
+  const r = s.indexes[1];
+  if (r[0] !== "br_fixtures" || r[1] !== 0 || r[3] !== "ok" || r[4] !== "clean") {
+    fail("0-legacy row shape wrong: " + JSON.stringify(r));
+  }
+  const st = mig.selStats(s, [1]);
+  if (st.n !== 1 || st.buckets !== 0 || st.gbText !== "0.0") fail("selStats on 0-legacy: " + JSON.stringify(st));
+  const html = mig.render(s);
+  // honesty: no claim that contradicts the selectable 0-legacy rows
+  if (html.indexOf("nothing to migrate") >= 0) fail("render still claims 'nothing to migrate'");
+  if (html.indexOf("only indexes WITH legacy buckets") >= 0) fail("render still claims candidates-only");
+  if (html.indexOf("clean (not shown)") >= 0) fail("render still hides clean indexes");
+  if (html.indexOf("every scanned index is selectable") < 0) fail("hint lacks the selectability statement");
+  // --- b-d) init(): O1 at zero selection, enable on the 0-legacy tick,
+  //          honest dry/test payloads, REAL guards (dialog first) unchanged
+  const posts = [], handlers = {};
+  function btn(id) { const e = el(); e.addEventListener = (ev, fn) => { handlers[id] = fn; }; return e; }
+  const qbtn = btn("q"), drybtn = btn("d"), testbtn = btn("t");
+  const forcechk = el(); forcechk.checked = false;
+  const rows = el();
+  const s2 = { indexes: [["os", 5, 123456, "warn", "legacy present"],
+                         ["br_fixtures", 0, 0, "ok", "clean"]],
+               runs: [], audit: [],
+               guard: { verdict: "CLUSTERED", cls: "ok", body: "", kvs: [], fn: "" } };
+  const cbs = s2.indexes.map(function (row, i) { const c = el(); c.dataset.i = String(i); return c; });
+  rows.querySelectorAll = () => cbs;
+  const root = {
+    appendChild() {},
+    querySelector(sel) {
+      if (sel === "#qbtn") return qbtn; if (sel === "#drybtn") return drybtn;
+      if (sel === "#testbtn") return testbtn; if (sel === "#forcechk") return forcechk;
+      if (sel === ".act .meta") return el(); if (sel === "#idxrows") return rows;
+      return el();
+    },
+    querySelectorAll() { return []; },
+  };
+  win.BRData.post = (a, p) => { posts.push(p); return Promise.resolve({ ok: true, job_id: "j" }); };
+  mig.init(root, s2);
+  // O1: zero selection -> ALL three disabled
+  if (!(qbtn.disabled && drybtn.disabled && testbtn.disabled)) {
+    fail("O1 regressed: buttons enabled at zero selection");
+  }
+  // tick the 0-legacy row -> all three enable (test mode is reachable!)
+  cbs[1].checked = true; cbs[1]._h();
+  if (!(qbtn.disabled === false && drybtn.disabled === false && testbtn.disabled === false)) {
+    fail("buttons did not enable on the 0-legacy selection");
+  }
+  // c) test-mode + dry payloads on the 0-legacy pick
+  handlers.t();
+  const p0 = posts[0];
+  if (!p0 || p0.test_mode !== true || p0.dry_run || JSON.stringify(p0.indexes) !== '["br_fixtures"]') {
+    fail("test-mode payload wrong: " + JSON.stringify(p0));
+  }
+  handlers.d();
+  const p1 = posts[1];
+  if (!p1 || p1.dry_run !== true || p1.test_mode || JSON.stringify(p1.indexes) !== '["br_fixtures"]') {
+    fail("dry payload wrong: " + JSON.stringify(p1));
+  }
+  // d) REAL queue on the pick: impact dialog FIRST, nothing queued before CTA
+  handlers.q();
+  if (posts.length !== 2) fail("REAL queued without dialog confirm");
+  const dlgs = createdAll.filter((e) => e.className === "scrim");
+  if (!dlgs.length) fail("no impact dialog opened");
+  const go = dlgs[dlgs.length - 1].querySelector("#dlggo");
+  if (!go || !go._h) fail("dialog CTA handler missing");
+  go._h();
+  const p2 = posts[2];
+  if (!p2 || p2.dry_run || p2.test_mode || "force" in p2) {
+    fail("REAL payload wrong: " + JSON.stringify(p2));
+  }
+  // O1 regression: back to zero selection -> all three disabled again
+  cbs[1].checked = false; cbs[1]._h();
+  if (!(qbtn.disabled && drybtn.disabled && testbtn.disabled)) {
+    fail("O1 regressed after deselect");
+  }
+  // honest empty state: ZERO scanned rows -> "nothing to select", never the
+  // old "nothing to migrate" claim (it would contradict selectable rows)
+  const s3 = { indexes: [], runs: [], audit: [],
+               guard: { verdict: "CLUSTERED", cls: "ok", body: "", kvs: [], fn: "" } };
+  const rows3 = el();
+  const root3 = {
+    appendChild() {},
+    querySelector(sel) {
+      if (sel === "#idxrows") return rows3;
+      return el();
+    },
+    querySelectorAll() { return []; },
+  };
+  mig.init(root3, s3);
+  if (rows3.innerHTML.indexOf("nothing to migrate") >= 0) fail("empty state still claims 'nothing to migrate'");
+  if (rows3.innerHTML.indexOf("nothing to select") < 0) fail("empty state lacks the honest 'nothing to select' text");
+  console.log("test-mode UI gap OK");
+}).catch(function (e) { fail(e.message); });
+JSEOF
+
+    # --- e) CLI precedent: dry run on an EMPTY index stays honest
+    local fx out rc before after
+    fx="$(build_fixture)"
+    mkdir -p "$fx/var/lib/splunk/br_fixtures/db"   # 0-legacy scratch index
+    before="$(find "$fx/var/lib/splunk" | sort)"
+    out="$("$CLI" --dry-run --yes --index br_fixtures \
+        --splunk-home "$fx" --log-file "$TMPDIR_TEST/tmgap-dry.log" \
+        --lock-file "$TMPDIR_TEST/tmgap.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 0 ]] || { printf '  dry-on-empty rc=%d\noutput:\n%s\n' "$rc" "$out" >&2; return 1; }
+    printf '%s' "$out" | grep -q 'would suffix 0 bucket(s)' \
+        || { printf '  dry-on-empty lacks the 0-bucket plan line:\n%s\n' "$out" >&2; return 1; }
+    printf '%s' "$out" | grep -q 'NOTHING was changed' \
+        || { printf '  dry-on-empty lacks the honesty line:\n%s\n' "$out" >&2; return 1; }
+    after="$(find "$fx/var/lib/splunk" | sort)"
+    assert_eq "$after" "$before" "dry-on-empty left the tree unchanged" || return 1
+
+    # --- f+g) server gates + payload contract (queueable scratch index,
+    #          guards unchanged, buckets=full scan / indexes=candidate-only)
+    python3 - "$APP_DIR/bin/br_api.py" "$TMPDIR_TEST" <<'PYEOF' || return 1
+import importlib.util, os, sys
+api_path, tmp = sys.argv[1], sys.argv[2]
+# CACHE_DIR is read at module load: point it at the temp dir so the test
+# never writes into the repo's state tree.
+os.environ["BUCKET_ROLLER_CACHE_DIR"] = os.path.join(tmp, "tmgap-cache")
+spec = importlib.util.spec_from_file_location("br_api", api_path)
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+# (f) the queue path has NO legacy gate - a 0-legacy scratch index is
+#     queueable (that is what makes test mode reachable at all) ...
+assert ba.validate_queue_indexes(["br_fixtures"]) == ["br_fixtures"]
+# ... and the REAL guards are unchanged: standalone/unknown refuse REAL
+#     without force; dry run and test mode are never refused.
+assert ba.guard_refusal("standalone", False, False) is not None
+assert ba.guard_refusal("unknown", False, False) is not None
+assert ba.guard_refusal("standalone", False, False, force=True) is None
+assert ba.guard_refusal("standalone", True, False) is None
+assert ba.guard_refusal("standalone", False, True) is None
+# (g) payload contract: the FULL scan ships as "buckets" (0-legacy included);
+#     "indexes" stays candidate-only - existing consumers see no change.
+home = os.path.join(tmp, "tmgap-home")
+db = os.path.join(home, "var", "lib", "splunk")
+os.makedirs(os.path.join(home, "etc")); os.makedirs(os.path.join(home, "bin"))
+open(os.path.join(home, "etc", "instance.cfg"), "w").write("guid = t79\n")
+_sp = os.path.join(home, "bin", "splunk")
+open(_sp, "w").write("#!/bin/sh\nexit 0\n"); os.chmod(_sp, 0o755)
+os.makedirs(os.path.join(db, "main", "db", "db_1600000010_1"))
+os.makedirs(os.path.join(db, "br_fixtures", "db"))   # 0-legacy scratch index
+probe = os.path.join(tmp, "t79-probe")
+open(probe, "w").write("free license features gate\n")
+os.environ["SPLUNK_HOME"] = home
+os.environ["BUCKET_ROLLER_SPLUNK_HOME"] = home
+os.environ["BUCKET_ROLLER_CLUSTER_PROBE_FILE"] = probe
+ba.LOG_FILE = os.path.join(tmp, "absent.log")
+p = ba.build_payload()
+cands = {r["index"] for r in p["indexes"]}
+buckets = {r["index"] for r in p["buckets"]}
+assert "br_fixtures" in buckets, "the full scan must ship the 0-legacy index"
+assert "br_fixtures" not in cands, "'indexes' must stay candidate-only"
+assert cands == {"main"}, cands
+print("test-mode UI gap: queue gates + payload contract OK")
+PYEOF
+
+    return 0
+}
+
+run_test "79. v3.1.0 test-mode UI gap: 0-legacy rows selectable, dry/test enable on selection, O1 zero-selection disables all three, dry-on-empty honest, REAL guards unchanged" test_testmode_ui_gap_v310
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

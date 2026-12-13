@@ -1350,9 +1350,12 @@ def build_payload(session_key=None):
     scan = _scan(home)
     # v3.0.0 candidate honesty (user screenshot: 20+ "0 legacy · clean" rows):
     # an index is a CANDIDATE only when it actually holds legacy buckets
-    # (db/ with non-GUID dirs). Zero-legacy indexes are never offered; the
-    # full scan still ships as "buckets" for the scene/progress totals and
-    # the transparent "N indexes clean (not shown)" line.
+    # (db/ with non-GUID dirs), so "indexes" stays candidate-only. The full
+    # scan ships as "buckets" for the scene/progress totals AND - v3.1.0 -
+    # as the migration screen's row source: test mode must be launchable on
+    # a 0-legacy scratch index (its purpose is seeding fixtures into one),
+    # so every scanned index renders a selectable row with an honest count.
+    # Existing consumers of either field see byte-identical semantics.
     cands = [r for r in scan if r["legacy_db"] + r["legacy_colddb"] > 0]
     # v3.0.6: audit/runs/event_audit come from the bucket_roller INDEX when
     # reachable (operator session); the local log is a labeled fallback cache.

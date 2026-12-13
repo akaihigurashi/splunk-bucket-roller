@@ -9,7 +9,16 @@
    after; worker survives; tab can be closed) - ONE CTA "Start migration".
    O1 (§6.9): with 0 indexes selected the dry/test buttons disable like the
    queue button (the CM audit found them enabled at "(0)"). §6.9: 10 s poll
-   refreshes candidates/guard (selection preserved by index name). */
+   refreshes candidates/guard (selection preserved by index name).
+
+   v3.1.0 test-mode gap fix: rows come from the FULL scan - the union of the
+   candidate list ("indexes") and "buckets" (every scanned index) - so a
+   0-legacy scratch index (test mode's whole purpose: seed fixtures into an
+   empty index) renders a selectable "0 legacy · clean" row. Dry run on a
+   0-legacy pick stays honest (the CLI answers "would suffix 0 bucket(s) ...
+   NOTHING was changed"); the REAL queue keeps its guard verdict + impact
+   dialog + force flow unchanged. O1 holds: zero selection disables ALL
+   three buttons. */
 (function () {
   "use strict";
   var D = window.BRData;
@@ -43,11 +52,11 @@
         g.kvs.map(function (k) { return '<div class="kv"><span class="k">' + window.BR.esc(k[0]) + '</span><span class="v ' + k[2] + '">' + window.BR.esc(k[1]) + '</span></div>'; }).join("") +
         '<div class="fn">' + window.BR.esc(g.fn) + '</div></section>' +
         '<section class="panel" style="animation-delay:.15s">' +
-        '<div class="ph"><h2>Candidate indexes</h2><span class="sub">legacy cold path · db/</span><span class="right">multi-select · volumes summed</span></div>' +
+        '<div class="ph"><h2>Scanned indexes</h2><span class="sub">legacy cold path · db/ + colddb/</span><span class="right">multi-select · volumes summed</span></div>' +
         '<div class="row head"><label><input type="checkbox" id="selall" aria-label="select all"></label><span>index</span><span>legacy</span><span style="text-align:right">pending</span><span></span></div>' +
         '<div id="idxrows"></div>' +
-        '<div class="hint">informational list — only indexes WITH legacy buckets are offered · system indexes (^_*) and service stores are never listed' +
-        (s.cleanCount ? ' · <b>' + s.cleanCount + '</b> index' + (s.cleanCount > 1 ? 'es' : '') + ' clean (not shown)' : '') +
+        '<div class="hint">every scanned index is selectable — a 0-legacy row is valid for test mode (it seeds fixtures) and for dry run · ' +
+        'system indexes (^_*) and service stores are never listed' +
         ' · dbinspect reports loaded buckets; the CLI filesystem scan (db/ + colddb/) is authoritative for what a run would do</div></section>' +
         '</div><div class="col">' +
         '<section class="panel" style="animation-delay:.1s"><div class="ph"><h2>Queue migration</h2><span class="sub">selection</span></div>' +
@@ -79,8 +88,11 @@
         rows.innerHTML = "";
         cbs = [];
         if (!s.indexes.length) {
-          // v3.0.0 honest empty state: no legacy buckets = nothing to migrate.
-          rows.innerHTML = '<div class="hint" style="margin:6px 0">no legacy buckets — nothing to migrate</div>';
+          // v3.1.0 honest empty state: this fires ONLY when the filesystem
+          // scan found no candidate index at all - a 0-legacy index now
+          // renders a selectable row, so "nothing to migrate" here would be
+          // a false claim (test mode seeds exactly such an index).
+          rows.innerHTML = '<div class="hint" style="margin:6px 0">no indexes scanned on this node (var/lib/splunk) — nothing to select yet</div>';
           return;
         }
         s.indexes.forEach(function (ix, i) {
@@ -106,7 +118,7 @@
         // that would queue "(0)" is an honest no-op waiting to confuse.
         dry.disabled = !n; test.disabled = !n;
         selsum.innerHTML = n ? "<b>" + n + "</b> index" + (n > 1 ? "es" : "") + " · <b>" + st.buckets + "</b> buckets · <b>" + st.gbText + " GB</b> pending"
-          : "no indexes selected — tick rows in the candidate table";
+          : "no indexes selected — tick rows in the scanned-index table";
         all.checked = n === cbs.length; all.indeterminate = n > 0 && n < cbs.length;
       }
       all.addEventListener("change", function () { cbs.forEach(function (c) { c.checked = all.checked; }); sync(); });
@@ -210,13 +222,12 @@
       window.BRShell.poll(10000, function () {
         return D.api(true).then(function (d2) {
           var s2 = map(d2);
-          var next = JSON.stringify([s2.indexes, s2.guard, s2.cleanCount]);
+          var next = JSON.stringify([s2.indexes, s2.guard]);
           if (next !== sigLast) {
             sigLast = next;
             var keep = {};
             cbs.forEach(function (c) { if (c.checked) keep[s.indexes[+c.dataset.i][0]] = true; });
             s.indexes = s2.indexes; s.guard = s2.guard; s.guardLabel = s2.guardLabel;
-            s.cleanCount = s2.cleanCount;
             buildRows();
             cbs.forEach(function (c) {
               var nm = s.indexes[+c.dataset.i][0];
@@ -228,18 +239,26 @@
           return d2;
         });
       });
-      sigLast = JSON.stringify([s.indexes, s.guard, s.cleanCount]);
+      sigLast = JSON.stringify([s.indexes, s.guard]);
     },
     teardown: function () { window.BRShell.stopPoll(); }
   };
 
   function map(d) {
-    // M1 (v2.9.3): server-side candidate policy is the single source; v3.0.0:
-    // the candidate table shows ONLY indexes with legacy buckets (d.indexes);
-    // cleanCount keeps the omission transparent.
-    var idx = d.indexes.slice()
-      .sort(function (a, b) { return (Number(b.legacy_db) || 0) - (Number(a.legacy_db) || 0); });
-    var clean = Math.max(0, (d.buckets || []).length - idx.length);
+    // v3.1.0 test-mode gap fix (single selection model): the screen must
+    // offer EVERY scanned index, so rows are the UNION of the candidate list
+    // ("indexes": rich legacy records) and the full filesystem scan
+    // ("buckets"), deduped by name. build_payload derives "indexes" AS a
+    // subset of "buckets", so in production the union IS the full scan -
+    // a 0-legacy scratch index renders a selectable row. Test mode exists
+    // precisely to seed fixtures into one, and dry run on it is honest
+    // ("would suffix 0 bucket(s) ... NOTHING was changed"). Neither payload
+    // field's semantics change for any other consumer.
+    var rows = [], seen = {};
+    (d.indexes || []).concat(d.buckets || []).forEach(function (r) {
+      if (r && r.index && !seen[r.index]) { seen[r.index] = true; rows.push(r); }
+    });
+    var idx = rows.sort(function (a, b) { return (Number(b.legacy_db) || 0) - (Number(a.legacy_db) || 0); });
     var guard = d.guard;
     var verdict = guard.mode === "standalone" ? "STANDALONE" : guard.mode === "clustered" ? "CLUSTERED" : "UNKNOWN";
     var cls = guard.mode === "standalone" ? "err" : guard.mode === "clustered" ? "ok" : "warn";
@@ -261,12 +280,13 @@
         ],
         fn: "override + refusals recorded in " + (d.host && d.host.splunk_home ? d.host.splunk_home : "<SPLUNK_HOME>") + "/var/log/bucket_roller/audit.log · zero-legacy picks appear in run_end as skipped_indexes (see run history)"
       },
-      cleanCount: clean,
       indexes: idx.map(function (r) {
         // [1]/[2] are coerced NUMBERS - v3.0.0 lab bugs: a string-typed
         // legacy_db made [1] concatenate ("40"+4 -> "404") and a string
         // pending_bytes made sync()'s GB reduce concatenate; the GB display
-        // string is formatted at render time through D.gb.
+        // string is formatted at render time through D.gb. v3.1.0: 0-legacy
+        // rows are FIRST-CLASS selectable rows (chip "clean", lg column
+        // reads "0 legacy") - test mode seeds fixtures into exactly these.
         var lg = (Number(r.legacy_db) || 0) + (Number(r.legacy_colddb) || 0);
         return [r.index, lg, Number(r.pending_bytes) || 0, lg > 0 ? "warn" : "ok", lg > 0 ? "legacy present" : "clean"];
       })

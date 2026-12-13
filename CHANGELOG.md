@@ -78,6 +78,20 @@ Management Record per run, and restart-lifecycle visibility.
   churn): median 0.264 s -> 0.024 s; unreachable-index path 8.3 s -> 0.07 s;
   semantics unchanged (read_source/sources honesty, guard verdicts, no mock
   data). Tests 77/78.
+* **Test-mode UI gap fix (§6, lab-proven)**: the migration screen built its
+   rows ONLY from the legacy-candidate list, so a 0-legacy scratch index -
+   exactly what test mode seeds fixtures into - rendered no row, could not be
+   selected, and the Test-mode button stayed disabled at O1: test mode was
+   unreachable from the UI (lab evening 2026-12-12; §3A TM3/TM6 rehearsal
+   pipelines blocked). Rows now come from the FULL filesystem scan: every
+   scanned index is selectable with an honest per-row count ("0 legacy ·
+   clean"); dry run / test mode enable on >= 1 selection while zero selection
+   still disables all three buttons (O1 intact), dry on an empty index stays
+   honest ("would suffix 0 bucket(s) ... NOTHING was changed"), and the REAL
+   queue keeps its guard verdict + impact dialog + force flow unchanged. The
+   payload's `indexes` field keeps its candidate-only semantics; the full
+   scan ships via the existing `buckets` field (no payload shape change).
+   Test 79.
 
 ## v3.0.9
 
