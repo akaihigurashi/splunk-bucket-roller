@@ -141,6 +141,15 @@
         if (btn === qbtn && forcechk && forcechk.checked) payload.force = true;
         D.post("queue", payload)
           .then(function (j) {
+            // v3.1.0 F3 honesty: a 2xx body that says ok:false is a
+            // refusal/failure (the queue handler's envelope: {ok, error,
+            // ...}) - NEVER "queued (...)". Surface the server's error text
+            // with the same convention as the .catch below.
+            if (j && j.ok === false) {
+              meta.innerHTML = "<b>refused/failed:</b> " +
+                window.BR.esc(j.error || "server returned ok:false without an error text");
+              return;
+            }
             meta.innerHTML = "<b>" + window.BR.esc(j.job_id || "job") + "</b> queued (" +
               mode + ") — the worker drains it within seconds; watch run history / audit";
             // §6A.5: a successful REAL queue marks the run "known in flight" -

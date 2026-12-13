@@ -136,6 +136,27 @@ Management Record per run, and restart-lifecycle visibility.
   NEVER run on this build. Both stanzas now use `dedup`. Test 82 pins every
   `search = ` command token in savedsearches.conf against a known-good SPL
   allowlist (fails on the pre-fix conf).
+* **F4 env-leak hardening (live p1 evidence 2026-12-13)**: splunkd's
+  `/proc/<pid>/environ` carried `BUCKET_ROLLER_AUTH=<operator session key>`
+  - the app spawns `splunk start/stop` during the migration window from the
+  CLI/worker process whose env carries the operator session key, and splunkd
+  then passes it to ALL children (the CLI auto-picks BUCKET_ROLLER_AUTH when
+  no flag wins). The splunkd SERVICE-CONTROL spawns now run through a
+  dedicated `run_splunk_service_ctrl` wrapper that strips the session-key
+  vars (`env -u BUCKET_ROLLER_AUTH -u BR_SESSION_KEY`), so splunkd and its
+  children never inherit them. Scope is exactly those two spawns: the
+  generic `run_splunk` path (oneshot delivery, `_internal` calls) and the
+  CLI's own key reading for its REST calls are unchanged - test 83 pins both
+  sides (leak gone on stop/start; boundary intact on the generic path).
+* **F3 UI hardening (doQueue honesty)**: the migration screen's `doQueue`
+  `.then` never checked `j.ok` - a 2xx JSON body carrying `ok:false` (the
+  queue handler's refusal/failure envelope `{ok, error, ...}`) still showed
+  "queued (...)". The `.then` now surfaces an honest "refused/failed:" line
+  with the server's error text (same convention as the `.catch`); the
+  session_expired login-bounce behavior is unchanged. Test 84 drives the
+  real migration.js under node vm (ok:false -> refusal, ok:true -> queued,
+  session_expired -> silent bounce). Mirrored to the app statics + release
+  trees.
 
 ## v3.0.9
 

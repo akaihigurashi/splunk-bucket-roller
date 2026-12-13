@@ -1272,6 +1272,25 @@ run_splunk() {
     fi
 }
 
+# v3.1.0 F4 env-leak hardening (live p1 evidence 2026-12-13: splunkd's
+# /proc/<pid>/environ carried BUCKET_ROLLER_AUTH=<operator session key> - the
+# CLI/worker env leaked into splunkd through the service-control spawn and
+# splunkd passes its env to ALL children). SPLUNK SERVICE CONTROL (stop/
+# start) never needs the operator key: spawn it with the session-key vars
+# STRIPPED (env -u). SCOPE: ONLY these spawns - the generic run_splunk path
+# (oneshot delivery, _internal calls) and the CLI's own key reading for its
+# REST calls are UNCHANGED (test 83 pins the boundary). The su branch resets
+# the env via the login shell anyway; the strip there is belt-and-braces.
+run_splunk_service_ctrl() {   # e.g. run_splunk_service_ctrl "stop"
+    if [[ "$(id -un)" == "$SPLUNK_USER" ]]; then
+        local -a cmd
+        read -r -a cmd <<< "$*"
+        env -u BUCKET_ROLLER_AUTH -u BR_SESSION_KEY "${SPLUNK_BIN}" "${cmd[@]}"
+    else
+        env -u BUCKET_ROLLER_AUTH -u BR_SESSION_KEY su - "$SPLUNK_USER" -c "$SPLUNK_BIN $*"
+    fi
+}
+
 # v3.0.8 enterprise auth-wall fix: run ONE Splunk CLI invocation as the
 # SERVICE user when THIS run is root (euid 0) and the service identity is a
 # dedicated account. `su - <user> -c ...` is the same privilege pattern
@@ -1369,13 +1388,15 @@ restore_restart_policy() {
     ROOT_RESTART_MASKED=0
 }
 
-# splunk_stop_now / splunk_start_now: actual service control.
+# splunk_stop_now / splunk_start_now: actual service control. v3.1.0 F4: the
+# non-root path spawns through run_splunk_service_ctrl (session-key env
+# stripped - splunkd must never inherit the operator's key).
 splunk_stop_now() {
     if [[ "$AS_ROOT" -eq 1 ]]; then
         maybe_mask_restart_policy
         systemctl stop "$(splunk_service_unit)"
     else
-        run_splunk "stop"
+        run_splunk_service_ctrl "stop"
     fi
 }
 
@@ -1384,7 +1405,7 @@ splunk_start_now() {
         restore_restart_policy
         systemctl start "$(splunk_service_unit)"
     else
-        run_splunk "start"
+        run_splunk_service_ctrl "start"
     fi
 }
 

@@ -6315,6 +6315,163 @@ PYEOF
 
 run_test "82. v3.1.0 rehearsal-blocker F-DEDUPE: every search = command in savedsearches.conf is real SPL (allowlist) - dedupe->dedup in both verify stanzas" test_verify_stanza_commands_v310
 
+# ----------------------------------------------------------------------------
+# Test 83: v3.1.0 F4 env-leak hardening (live p1 evidence 2026-12-13):
+# splunkd's /proc/<pid>/environ carried BUCKET_ROLLER_AUTH=<operator session
+# key> - the CLI/worker environment leaked into splunkd through the service-
+# control spawn (`splunk start/stop` during the migration window) and splunkd
+# passes its env to ALL children. The splunkd service-control spawns are now
+# sanitized (env -u BUCKET_ROLLER_AUTH -u BR_SESSION_KEY). Pins:
+#   A) stop/start spawns carry NO session-key vars in their environment;
+#   B) the boundary: the generic run_splunk path (oneshot delivery, _internal
+#      calls) is UNCHANGED - only the splunkd service-control spawns are
+#      sanitized; the CLI's own key reading for its REST calls is untouched.
+# ----------------------------------------------------------------------------
+test_splunk_ctrl_env_sanitize_v310() {
+    local t83="$TMPDIR_TEST/t83" stub log rc=0 me
+    rm -rf "$t83"; mkdir -p "$t83"
+    me="$(id -un)"
+    stub="$t83/splunk-stub"
+    log="$t83/env.log"
+    cat > "$stub" <<STUB
+#!/usr/bin/env bash
+printf 'ARGV=%s AUTH=[%s] BRKEY=[%s]\n' "\$*" "\${BUCKET_ROLLER_AUTH:-}" "\${BR_SESSION_KEY:-}" >> "$log"
+exit 0
+STUB
+    chmod +x "$stub"
+
+    # --- A: service-control spawns (stop/start) carry no session keys ------
+    : > "$log"
+    (
+        # shellcheck source=/dev/null
+        source "$CLI"; trap - ERR EXIT; set +e
+        SPLUNK_USER="$me"; SPLUNK_BIN="$stub"
+        AS_ROOT=0; ROOT_RESTART_MASKED=0
+        export BUCKET_ROLLER_AUTH="leak-test-auth-key" BR_SESSION_KEY="leak-test-br-key"
+        splunk_stop_now
+        splunk_start_now
+    ) > "$t83/a.out" 2>&1 || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  leg A exit %d:\n%s\n' "$rc" "$(cat "$t83/a.out")" >&2; return 1; }
+    grep -qF 'ARGV=stop AUTH=[] BRKEY=[]' "$log" \
+        || { printf '  stop spawn leaked session keys:\n%s\n' "$(cat "$log")" >&2; return 1; }
+    grep -qF 'ARGV=start AUTH=[] BRKEY=[]' "$log" \
+        || { printf '  start spawn leaked session keys:\n%s\n' "$(cat "$log")" >&2; return 1; }
+
+    # --- B: boundary pin - the generic run_splunk path keeps its env -------
+    rc=0
+    : > "$log"
+    (
+        # shellcheck source=/dev/null
+        source "$CLI"; trap - ERR EXIT; set +e
+        SPLUNK_USER="$me"; SPLUNK_BIN="$stub"
+        export BUCKET_ROLLER_AUTH="leak-test-auth-key" BR_SESSION_KEY="leak-test-br-key"
+        run_splunk "add oneshot /tmp/br-env-test -index main"
+    ) > "$t83/b.out" 2>&1 || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  leg B exit %d\n' "$rc" >&2; return 1; }
+    grep -qF 'AUTH=[leak-test-auth-key]' "$log" \
+        || { printf '  boundary regressed: the generic run_splunk path must NOT be sanitized (only splunkd service control is):\n%s\n' "$(cat "$log")" >&2; return 1; }
+    return 0
+}
+
+run_test "83. v3.1.0 F4 env-leak hardening: splunkd service-control spawns (stop/start) carry no session-key env; generic run_splunk boundary unchanged" test_splunk_ctrl_env_sanitize_v310
+
+# ----------------------------------------------------------------------------
+# Test 84: v3.1.0 F3 UI hardening - migration.js doQueue never checked j.ok:
+# a 2xx JSON body carrying ok:false (the queue handler's refusal/failure
+# envelope shape: {ok, error, ...}) still showed "queued (...)". The .then now
+# surfaces an honest refusal (same convention as the .catch) when the body says
+# not-ok; the session_expired .catch behavior is unchanged. Driven under node
+# vm (test 79 pattern). FAILS against the pre-fix migration.js.
+# ----------------------------------------------------------------------------
+test_doqueue_okcheck_v310() {
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary\n' >&2; return 1; }
+
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/migration.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+function fail(msg) { console.error("ui FAIL: " + msg); process.exit(1); }
+const fixture = {
+  indexes: [{ index: "os", legacy_db: 3, legacy_colddb: 0, migrated: 0, pending_bytes: 500, migrated_bytes: 0 }],
+  buckets: [], guard: { mode: "clustered", detail: "stub" }, runs: [], audit: [],
+};
+const win = {
+  BRData: { api: () => Promise.resolve(fixture), post: null,
+            gb: (b) => ((Number(b) || 0) / 1e9).toFixed(1) },
+  BR: { esc: (s) => String(s) }, BRScreens: {},
+  BRShell: { poll() {}, stopPoll() {}, markKnownRun() {} },
+};
+function el(extra) {
+  return Object.assign({ innerHTML: "", textContent: "", disabled: false, checked: false,
+    className: "", dataset: {}, classList: { add() {}, remove() {} },
+    appendChild() {}, remove() {},
+    addEventListener(ev, fn) { this._h = fn; },
+    querySelector(sel) { this._kids = this._kids || {}; return (this._kids[sel] = this._kids[sel] || el()); },
+    querySelectorAll() { return []; } }, extra || {});
+}
+const document = { createElement() { return el(); } };
+vm.runInNewContext(src, { window: win, document, console, setTimeout });
+const mig = win.BRScreens.migration;
+let mode = "ok";
+win.BRData.post = function () {
+  if (mode === "okfalse") return Promise.resolve({ ok: false, error: "guard refused: standalone REAL run" });
+  if (mode === "expired") return Promise.reject(new Error("session_expired"));
+  return Promise.resolve({ ok: true, job_id: "j1", action: "queue" });
+};
+mig.load().then(function (s) {
+  const metaEl = el();
+  const handlers = {};
+  function btn(id) { const e = el(); e.addEventListener = (ev, fn) => { handlers[id] = fn; }; return e; }
+  const qbtn = btn("q"), drybtn = btn("d"), testbtn = btn("t");
+  const forcechk = el(); forcechk.checked = false;
+  const rows = el();
+  const cbs = s.indexes.map(function (row, i) { const c = el(); c.dataset.i = String(i); return c; });
+  rows.querySelectorAll = () => cbs;
+  const root = {
+    appendChild() {},
+    querySelector(sel) {
+      if (sel === "#qbtn") return qbtn; if (sel === "#drybtn") return drybtn;
+      if (sel === "#testbtn") return testbtn; if (sel === "#forcechk") return forcechk;
+      if (sel === ".act .meta") return metaEl; if (sel === "#idxrows") return rows;
+      return el();
+    },
+    querySelectorAll() { return []; },
+  };
+  mig.init(root, s);
+  cbs[0].checked = true; cbs[0]._h();
+  // (1) a 2xx body saying ok:false is a REFUSAL - never "queued (...)"
+  mode = "okfalse";
+  handlers.d();   // the dry-run button click
+  setTimeout(function () {
+    if (metaEl.innerHTML.indexOf("queued") >= 0) fail("ok:false body still showed 'queued': " + metaEl.innerHTML);
+    if (metaEl.innerHTML.indexOf("refused/failed") < 0) fail("ok:false body lacks the honest refusal: " + metaEl.innerHTML);
+    if (metaEl.innerHTML.indexOf("guard refused: standalone REAL run") < 0) fail("server error text not surfaced: " + metaEl.innerHTML);
+    // (2) ok:true body -> the queued message (unchanged)
+    mode = "ok";
+    handlers.d();   // the dry-run button click
+    setTimeout(function () {
+      if (metaEl.innerHTML.indexOf("queued") < 0 || metaEl.innerHTML.indexOf("j1") < 0) {
+        fail("ok:true body lost the queued message: " + metaEl.innerHTML);
+      }
+      // (3) session_expired .catch behavior AS-IS: bounce in flight, no error text
+      mode = "expired";
+      handlers.d();   // the dry-run button click
+      setTimeout(function () {
+        if (metaEl.innerHTML.indexOf("refused/failed") >= 0) {
+          fail("session_expired surfaced as an error (the login bounce must stay silent): " + metaEl.innerHTML);
+        }
+        console.log("doQueue ok-check OK");
+      }, 20);
+    }, 20);
+  }, 20);
+}).catch(function (e) { fail(e.message); });
+JSEOF
+}
+
+run_test "84. v3.1.0 F3 UI hardening: migration.js doQueue surfaces an honest refusal when the queue body says ok:false (never 'queued'); session_expired bounce unchanged" test_doqueue_okcheck_v310
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
