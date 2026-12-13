@@ -59,13 +59,24 @@
     env: function (s) { return s.records.length + " proof rows"; },
     render: function (s) {
       var k = s.kpis;
+      // v3.1.0 placement leg: on a MEMBER node the placement KPI is the
+      // cluster-ACKNOWLEDGMENT aggregate (k/n) - per-indexer replica counts
+      // are only measurable on the master node, so "N/total on >=2 indexers"
+      // would sit at 0 forever there and misread as failure. Master-mode /
+      // unknown-record states keep the original card untouched.
+      var kpiPl = k.ackTotal > 0
+        ? '<section class="panel kpi"><div class="n ' + (k.acked >= k.ackTotal ? "okv" : "warnv") + '">' +
+          k.acked + '<span class="of">/' + k.ackTotal + '</span></div>' +
+          '<div class="l">CLUSTER-ACKED (member node)</div>' +
+          '<div class="sub">cluster master acknowledged · replica counts are master-side (README)</div></section>'
+        : '<section class="panel kpi"><div class="n">' + k.n2 + '<span class="of">/' + k.total + '</span></div>' +
+          '<div class="l">buckets on ≥2 indexers</div><div class="sub">threshold measured per bucket · stanza or CLI pass</div></section>';
       return '<div class="hero"><h1>Proofs — replication &amp; count verification</h1>' +
         '<p>Every row below is an index record, not a claim. A bucket counts as migrated only when it is ' +
         'found on at least two indexers <i>and</i> its post-replication event count equals its pre-rename count. ' +
         'Unmeasured rows stay honestly pending until a live window measures them — nothing is ever faked.</p></div>' +
         '<div class="kpis">' +
-        '<section class="panel kpi"><div class="n">' + k.n2 + '<span class="of">/' + k.total + '</span></div>' +
-        '<div class="l">buckets on ≥2 indexers</div><div class="sub">threshold measured per bucket · stanza or CLI pass</div></section>' +
+        kpiPl +
         '<section class="panel kpi"><div class="n okv">' + k.match + '</div>' +
         '<div class="l">count match · Δ0</div><div class="sub">pre = post, per bucket</div></section>' +
         '<section class="panel kpi"><div class="n badv">' + k.mismatch + '</div>' +
@@ -164,7 +175,15 @@
 
   function proofsTable(s) {
     if (!s.records.length) {
-      return '<div class="hint" style="margin:6px 0">no verification targets yet — they register when a REAL run renames buckets (the §3.1 registry), and the scheduled verification pass measures them. A dry run or a clean box honestly shows nothing here.</div>';
+      // v3.1.0 placement leg: an honest "no cluster detected" note ONLY when
+      // the role probe KNOWS standalone (never a guess - unknown/member/master
+      // roles keep the pending/targets-yet wording).
+      var roleNote = s.nodeRole === "standalone"
+        ? '<div class="hint" style="margin:6px 0">no cluster detected on this node — placement proof is N/A here ' +
+          '(the counts leg still verifies post-replication event counts). See the README ' +
+          '"Placement proof &amp; cluster topology" section.</div>'
+        : "";
+      return roleNote + '<div class="hint" style="margin:6px 0">no verification targets yet — they register when a REAL run renames buckets (the §3.1 registry), and the scheduled verification pass measures them. A dry run or a clean box honestly shows nothing here.</div>';
     }
     var rows = s.records.filter(matches);
     if (!rows.length) {
@@ -175,14 +194,28 @@
       '<th>Pre events</th><th>Post events</th><th>Verdict</th><th>Verified · via</th><th></th>' +
       '</tr></thead><tbody>' +
       rows.map(function (r) {
-        var peers = (r.peers_found || []).map(function (p) {
-          return '<span class="peer mono">' + window.BR.esc(p) + '</span>';
-        }).join("");
-        var repl = peers
-          ? peers + '<div class="twoof mono">' + r.peers_found.length + ' peer(s) listed</div>'
-          : '<span class="dim">per-peer list: CLI pass only</span>';
-        if (r.indexers_count != null) {
-          repl += '<div class="twoof mono">' + r.indexers_count + ' indexer(s) found · need ≥ ' + (r.threshold == null ? 2 : r.threshold) + '</div>';
+        var repl;
+        if (r.indexers_count == null && r.cluster_ack != null) {
+          // v3.1.0 placement leg: MEMBER-mode record - the honest member-side
+          // proof is the cluster ACKNOWLEDGMENT (local peer/buckets map); the
+          // per-indexer replica count is only measurable on the master node,
+          // so indexers_count is null and NO placement-pending is claimed.
+          repl = (r.cluster_ack
+                ? '<span class="chip ok">CLUSTER-ACKED</span>'
+                : '<span class="chip err">NOT ACKED</span>') +
+            '<div class="twoof mono">' + (r.search_state ? window.BR.esc(r.search_state) : "—") +
+            " · " + (r.status ? window.BR.esc(r.status) : "—") + '</div>' +
+            '<div class="dim">member node · replica counts are master-side (README)</div>';
+        } else {
+          var peers = (r.peers_found || []).map(function (p) {
+            return '<span class="peer mono">' + window.BR.esc(p) + '</span>';
+          }).join("");
+          repl = peers
+            ? peers + '<div class="twoof mono">' + r.peers_found.length + ' peer(s) listed</div>'
+            : '<span class="dim">per-peer list: CLI pass only</span>';
+          if (r.indexers_count != null) {
+            repl += '<div class="twoof mono">' + r.indexers_count + ' indexer(s) found · need ≥ ' + (r.threshold == null ? 2 : r.threshold) + '</div>';
+          }
         }
         var pre = r.pre == null ? '<span class="dim">—</span>' : '<span class="mono">' + r.pre + '</span>';
         var post = r.post == null ? '<span class="dim">— not yet measured</span>' : '<span class="mono' + (r.verdict === "mismatch" ? " badv" : "") + '">' + r.post + '</span>';
@@ -212,9 +245,13 @@
   function map(d) {
     var v = d.verify || { records: [], source: "unavailable", error: "no verify payload" };
     var recs = v.records || [];
-    var k = { total: recs.length, n2: 0, match: 0, mismatch: 0, pending: 0 };
+    var k = { total: recs.length, n2: 0, match: 0, mismatch: 0, pending: 0,
+              // v3.1.0 placement leg: member-mode aggregate - acked buckets /
+              // records carrying a cluster-ack proof (indexers_count null).
+              acked: 0, ackTotal: 0 };
     recs.forEach(function (r) {
       if (r.indexers_count != null && r.indexers_count >= 2) k.n2++;
+      if (r.cluster_ack != null) { k.ackTotal++; if (r.cluster_ack) k.acked++; }
       if (r.verdict === "match") k.match++;
       else if (r.verdict === "mismatch") k.mismatch++;
       else k.pending++;   // pending + not-yet-measured both count as pending work
@@ -242,6 +279,7 @@
     notes.forEach(function (n) { if (uniqNotes.indexOf(n) < 0) uniqNotes.push(n); });
     return {
       records: recs, kpis: k, source: v.source || "unavailable",
+      nodeRole: v.node_role || "",
       runOptions: runOptions,
       indexOptions: Object.keys(indexes).sort(),
       notes: uniqNotes.slice(0, 3),

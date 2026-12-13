@@ -47,9 +47,11 @@ Read-only actions (status, detect, count) and rehearsal queueing
 (delivers the per-bucket inventory into bucket_roller_snapshot via the operator
 session) also needs any authenticated session - it writes app audit data only,
 never user indexes/buckets. v3.1.0 verify_now (§3.5 "Run verification now")
-dispatches the two verification stanzas immediately via the operator session -
-read-only scans + app-audit writes only, any authenticated session; a refused
-stanza defers to the */5 cron backstop, never loses the pass. The standalone guard
+dispatches the role-appropriate verification stanzas immediately via the
+operator session (v3.1.0 placement leg: counts always + the placement leg
+follows the node role - master measurement / member cluster-ack / standalone
+N/A) - read-only scans + app-audit writes only, any authenticated session; a
+refused stanza defers to the */5 cron backstop, never loses the pass. The standalone guard
 refusal is enforced HERE, not merely displayed: a REAL queue on a
 non-clustered instance is refused unless the operator sets force=true (v3.0.3
 audited bypass; the CLI's --force equivalent). Index names are re-validated
@@ -421,6 +423,43 @@ def _guard():
     return out
 
 
+_ROLE_CACHE = [0.0, None]   # [ts, {"role": ..., "note": ...}] - 30 s memo
+
+
+def _node_role(force=False):
+    """Node placement role via the shared guard lib (v3.1.0 placement leg):
+    master|member|standalone|unknown. ONE subprocess (br_role_self_configure -
+    the SAME function the CLI entry and the worker cycle call): it re-probes
+    localhost master/buckets + peer/buckets AND re-asserts the role-managed
+    conf overlay, so every UI verify-dispatch self-heals too. Decision: SHELL
+    OUT to the shared lib rather than reimplement the probe in Python - the
+    probe/overlay/auth discipline + test hooks are single-sourced in bash
+    (same precedent as _guard above); a Python copy would drift. Fail-safe:
+    any spawn/parse problem -> unknown (the lib itself never touches the
+    overlay on an inconclusive probe). force=True skips the 30 s memo -
+    verify_dispatch uses it so every user-initiated kick re-probes +
+    re-asserts (the spec's self-healing contract); the 10 s GET poll keeps
+    the memo (no subprocess per poll)."""
+    if not force and _ROLE_CACHE[1] and time.time() - _ROLE_CACHE[0] < 30:
+        return _ROLE_CACHE[1]
+    out = {"role": "unknown", "note": "role probe unavailable from the web UI"}
+    try:
+        env = dict(os.environ)
+        env["BUCKET_ROLLER_SPLUNK_HOME"] = _splunk_home()
+        proc = subprocess.run(
+            ["bash", "-c", 'source "$1"; br_role_self_configure', "bash", GUARD_LIB],
+            capture_output=True, text=True, timeout=15, env=env)
+        lines = [l.strip() for l in (proc.stdout or "").splitlines() if l.strip()]
+        if lines and lines[0] in ("master", "member", "standalone", "unknown"):
+            out = {"role": lines[0],
+                   "note": " | ".join(lines[1:]) if len(lines) > 1 else ""}
+    except (subprocess.SubprocessError, OSError):
+        pass
+    _ROLE_CACHE[0] = time.time()
+    _ROLE_CACHE[1] = out
+    return out
+
+
 def _read_log():
     """(state, lines) for <app>/log/bucket_roller.log.
 
@@ -548,6 +587,11 @@ def invalidate_scan_cache():
     _FS_DETAIL_CACHE[0] = 0.0
     _FS_DETAIL_CACHE[1] = None
     _FS_DETAIL_CACHE_ID[0] = None
+    # v3.1.0 placement leg: the role memo joins the write-action reset (a
+    # successful verify_now dispatch re-probes on the NEXT call - the memo
+    # never serves a pre-write role across a state change).
+    _ROLE_CACHE[0] = 0.0
+    _ROLE_CACHE[1] = None
     _cache_drop(("scan", "fsdetail", "verify", "lifecycle"))
 
 
@@ -672,18 +716,40 @@ def _idx_transport(session_key):
 
 
 # v3.1.0 §3 verification stanzas (savedsearches.conf): the UI "Run verification
-# now" button dispatches BOTH immediately instead of waiting for the */5 cron.
+# now" button dispatches them immediately instead of waiting for the */5 cron.
+# v3.1.0 placement leg: THREE stanzas - counts always; the placement leg is
+# ROLE-AWARE (master measures placement, member cluster-acks, standalone has no
+# cluster to prove; unknown defers to the cron backstop - see _verify_stanzas_
+# for_role). Both placement stanzas ship disabled=1 in the default conf; the
+# role probe's overlay enables exactly one.
 VERIFY_STANZAS = ("bucket_roller_verification_counts",
-                  "bucket_roller_verification_placement")
+                  "bucket_roller_verification_placement",
+                  "bucket_roller_verification_placement_ack")
+
+
+def _verify_stanzas_for_role(role):
+    """Role-aware stanza pick for the verify kick: counts always; placement
+    follows the node role. unknown/standalone kick counts ONLY - the overlay
+    was NOT re-asserted on an inconclusive probe (fail-safe, never a guess) and
+    a standalone node has no cluster placement to prove; the cron backstop
+    re-probes + re-asserts every cycle."""
+    stanzas = [VERIFY_STANZAS[0]]
+    if role == "master":
+        stanzas.append(VERIFY_STANZAS[1])
+    elif role == "member":
+        stanzas.append(VERIFY_STANZAS[2])
+    return stanzas
 
 
 def verify_dispatch(session_key):
     """POST /servicesNS/nobody/bucket_roller/saved/searches/<stanza>/dispatch
-    for each verification stanza via the operator session. HONEST state: a
-    stanza that refuses (auth wall, endpoint not served on this node) is
-    reported per-stanza - the */5 cron cycle still runs the full pass, so a
-    refusal defers, never loses, the verification. Returns
-    {ok, dispatched[], refused[{name, error}], note}."""
+    for the role-appropriate verification stanzas via the operator session.
+    HONEST state: a stanza that refuses (auth wall, endpoint not served on this
+    node) is reported per-stanza - the */5 cron cycle still runs the full
+    pass, so a refusal defers, never loses, the verification. v3.1.0 placement
+    leg: the node role is probed FIRST via the shared lib (which also
+    re-asserts the managed overlay - self-healing) and picks the stanzas.
+    Returns {ok, dispatched[], refused[{name, error}], note}."""
     import br_eventcount as ec
     try:
         tr = _idx_transport(session_key)
@@ -691,8 +757,12 @@ def verify_dispatch(session_key):
         return {"ok": False, "dispatched": [], "refused": [],
                 "error": "transport unavailable: %s" % e,
                 "note": "the */5 cron cycle still runs the verification pass"}
+    role_info = _node_role(force=True)   # every user-initiated kick re-probes +
+                                         # re-asserts the overlay (self-healing)
+    role = role_info["role"]
+    names = _verify_stanzas_for_role(role)
     dispatched, refused = [], []
-    for name in VERIFY_STANZAS:
+    for name in names:
         url = "%s/servicesNS/nobody/bucket_roller/saved/searches/%s/dispatch" % (tr.mgmt, name)
         try:
             # dispatch answers 200/201 with an empty-ish body; _request parses
@@ -702,10 +772,20 @@ def verify_dispatch(session_key):
         except Exception as e:   # noqa: BLE001 - any refusal is reported per-stanza
             refused.append({"name": name, "error": str(e)})
     ok = bool(dispatched)
-    note = ("both verification stanzas dispatched now (cron cycle is the backstop)"
+    role_note = {
+        "master": "node role=master: counts + placement measurement",
+        "member": "node role=member: counts + cluster-ack (per-indexer replica "
+                  "counts are master-side only)",
+        "standalone": "no cluster detected on this node (role=standalone): "
+                      "counts dispatched; placement is N/A here",
+        "unknown": "node role inconclusive: counts dispatched; the placement "
+                   "leg defers to the cron backstop (overlay untouched until "
+                   "a probe succeeds)",
+    }.get(role, "")
+    note = ("%s dispatched now (cron cycle is the backstop)" % role_note
             if not refused else
-            "%d stanza(s) refused: %s - the */5 cron cycle still runs the full pass"
-            % (len(refused), ", ".join(r["name"] for r in refused)))
+            "%s; %d stanza(s) refused: %s - the */5 cron cycle still runs the full pass"
+            % (role_note, len(refused), ", ".join(r["name"] for r in refused)))
     return {"ok": ok, "dispatched": dispatched, "refused": refused, "note": note}
 
 
@@ -1055,6 +1135,14 @@ def _join_verify(reg_rows, ver_rows):
                 verified_at = _parse_evt_time(row)
                 break
         event_key = _pick(pl, "event_key") or _pick(ct, "event_key") or _pick(vd, "event_key")
+        # v3.1.0 placement leg: member-mode records carry the cluster-ack
+        # proof (cluster_ack true/false + search_state/status) with
+        # indexers_count=NULL (per-indexer replica counts are master-side
+        # only). Pass them through UNCHANGED - the Proofs screen renders the
+        # ack honestly instead of an endless placement-pending state. Master-
+        # mode records have no cluster_ack field -> None (not a false ack).
+        ack_raw = _pick(pl, "cluster_ack")
+        cluster_ack = None if ack_raw is None else str(ack_raw).lower() in ("true", "1", "yes")
         out.append({
             "bucket_old": g.get("bucket_old"),
             "bucket_new": bn,
@@ -1073,6 +1161,11 @@ def _join_verify(reg_rows, ver_rows):
             # raw field and normalize list/str/None explicitly.
             "peers_found": _mv(pl.get("peers_found")) if pl else None,
             "note": _pick(pl, "note") or _pick(ct, "note") or _pick(vd, "note"),
+            # member-mode placement fields (None on master-mode records -
+            # the UI branches on cluster_ack != null, never on a guess)
+            "cluster_ack": cluster_ack,
+            "search_state": _pick(pl, "search_state"),
+            "status": _pick(pl, "status"),
             "verified_at": verified_at.timestamp() if verified_at else None,
             "via": "cli" if event_key else ("scheduled" if (pl or ct or vd) else None),
         })
@@ -1390,8 +1483,11 @@ def build_payload(session_key=None):
         "sources": {"audit_stream": audit_src, "runs": audit_src,
                     "event_audit": audit_src, "bucket_state": bs_src},
         # ---- v3.1.0 §6/§6A additive keys ----
+        # v3.1.0 placement leg: node_role (master|member|standalone|unknown) via
+        # the shared guard lib - the Proofs screen renders "no cluster detected -
+        # placement N/A" only when the role is KNOWN standalone (never a guess).
         "verify": {"records": verify_recs, "source": verify_src,
-                   "error": verify_err},
+                   "error": verify_err, "node_role": _node_role()["role"]},
         "lifecycle": lifecycle,
     }
 
@@ -1511,8 +1607,11 @@ class BrApiHandler(BaseRestHandler):
                     invalidate_scan_cache()
                 self._reply(200 if res.get("ok") else 500, res)
             elif action == "verify_now":
-                # v3.1.0 §3.5 "Run verification now": dispatch BOTH verification
+                # v3.1.0 §3.5 "Run verification now": dispatch the verification
                 # stanzas immediately (instead of waiting for the */5 cron).
+                # v3.1.0 placement leg: role-aware - counts always, the
+                # placement leg follows the node role (master measurement /
+                # member cluster-ack / standalone N-A).
                 # READ-ONLY scans + app-audit writes only - non-destructive, so
                 # any authenticated session suffices (same class as count/
                 # publish_snapshot). HONEST per-stanza state: refusals defer to

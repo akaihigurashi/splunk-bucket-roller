@@ -157,6 +157,47 @@ Management Record per run, and restart-lifecycle visibility.
   real migration.js under node vm (ok:false -> refusal, ok:true -> queued,
   session_expired -> silent bounce). Mirrored to the app statics + release
   trees.
+* **Placement leg: role-aware verification modes (live p1 evidence
+  2026-12-13, ack-shape probes A1/A2)**: the placement leg used to run ONE
+  stanza everywhere - and on a cluster MEMBER that stanza's
+  `| rest /services/cluster/master/buckets` subsearch answers 503, which
+  kills the WHOLE search every */5 cycle (the master rejects member queries;
+  lab-proved dead even with identical passwords). The app now probes the
+  node's role and self-configures instead: a new role probe in the shared
+  `bin/br-cluster-guard.sh` (single-sourced - CLI entry, every worker drain
+  round and the UI "Run verification now" call the SAME functions) reads
+  localhost `cluster/master/buckets` (200 = **master**: the app measures hard
+  `peers_total` placement numbers) then falls back to
+  `cluster/peer/buckets` (200 = **member**: the new
+  `bucket_roller_verification_placement_ack` stanza proves the cluster
+  ACKNOWLEDGMENT - registrations join the local peer-view map, records carry
+  `cluster_ack` + `search_state`/`status`, and `indexers_count`/`ok` are
+  honestly NULL because per-indexer replica counts are only measurable on the
+  master); neither endpoint serving = **standalone** (placement N/A, counts
+  leg unaffected); an inconclusive probe (auth wall without a threaded key,
+  splunkd down) is **unknown** - it logs WARN, never guesses, and NEVER
+  touches the overlay (guard precedent: 401 is not "not clustered"). Both
+  placement stanzas ship `disabled = 1` in the default conf; the probe
+  enables exactly the right variant through a managed marker block in
+  `local/savedsearches.conf` (foreign content preserved byte-for-byte,
+  idempotent re-assert = no churn, self-healing across bundle
+  redistribution - the mechanism is btool-proved on a bundle-receiving peer).
+  The ack record deliberately carries NO replication_factor field: the only
+  source is a second `| rest /services/cluster/config` subsearch and a
+  failing subsearch kills the whole search - the exact failure mode this leg
+  removes; rf honesty lives in the note text + README (local
+  `/services/cluster/config` is zero-cred readable on every cluster node).
+  Proofs UI: member-mode records render per-bucket CLUSTER-ACKED / NOT ACKED
+  chips with the peer-view state, the placement KPI switches to a
+  CLUSTER-ACKED k/n aggregate (okv when all acked, warnv otherwise) instead
+  of a forever-zero ">= 2 indexers" card, and a KNOWN-standalone node with no
+  records gets an honest "no cluster detected - placement N/A here" note
+  (unknown role keeps the pending wording - never a guess). The immediate
+  post-run verification kick follows the same role. Tests 85-88 (probe
+  matrix via fake-curl endpoint stubs, overlay writer create/mapping/
+  idempotency/foreign-preservation/fail-safe, conf shape incl. the one-`rest`
+  rf pin, member/standalone UI rendering + br_api pass-through; all fail
+  against the pre-change code).
 
 ## v3.0.9
 

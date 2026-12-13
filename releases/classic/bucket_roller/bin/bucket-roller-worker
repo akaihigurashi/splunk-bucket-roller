@@ -146,6 +146,12 @@ source "$(dirname "$SCRIPT_PATH")/br-splunk-home.sh"
 validate_splunk_home() { br_validate_splunk_home "$@"; }
 resolve_splunk_home() { br_resolve_splunk_home "$@"; }
 
+# v3.1.0 placement leg: the SAME shared cluster-role lib the CLI sources
+# (br-cluster-guard.sh) - worker cycle + CLI + br_api can never disagree on
+# the node role or the overlay writer. Sourced, never executed directly.
+# shellcheck disable=SC1091
+source "$(dirname "$SCRIPT_PATH")/br-cluster-guard.sh"
+
 WORKER_LOG="$APP_ROOT/log/worker.log"   # log/ is tool-dir-local (v2.4.0)
 LOCK_HELD=0
 LOCK_FD=""
@@ -857,10 +863,41 @@ QUIET_SECS="${BUCKET_ROLLER_QUIET_SECS:-5}"
 # enqueue or a manual --once run drains them). Nothing stays resident.
 LOCK_WAIT_MAX="${BUCKET_ROLLER_LOCK_WAIT_MAX:-12}"
 
+# v3.1.0 placement leg: worker-side role cycle - the SAME shared-lib functions
+# the CLI entry calls (br_role_self_configure: detect + re-assert the managed
+# overlay; unknown = overlay untouched). worker_log instead of log; NEVER
+# fatal (a drain round proceeds regardless of the probe outcome).
+placement_role_cycle_worker() {
+    local out="" role="" summary="" rc=0
+    if [[ -z "$SPLUNK_HOME" ]]; then
+        worker_log WARN "placement role cycle skipped: no splunk home resolved (worker); role-managed overlay untouched"
+        return 0
+    fi
+    if ! out="$(br_role_self_configure)"; then rc=1; fi
+    role="${out%%$'\n'*}"
+    summary="${out#*$'\n'}"
+    summary="${summary//$'\n'/; }"
+    case "$role" in
+        unknown)
+            worker_log WARN "node role UNKNOWN (${summary:-no evidence}) - role-managed stanza overlay UNTOUCHED (fail-safe); placement stanzas keep their conf defaults (disabled=1)" ;;
+        *)
+            if [[ $rc -eq 0 ]]; then
+                worker_log INFO "node role=${role}; ${summary}"
+            else
+                worker_log WARN "node role=${role}; overlay write FAILED (${summary}) - placement stanzas keep their conf defaults (disabled=1)"
+            fi ;;
+    esac
+    return 0
+}
+
 drain_once() {
     local job job_rc n=0
     DRAINED_COUNT=0
     LOCK_BLOCKED=0
+    # v3.1.0 placement leg: EVERY drain round re-probes + re-asserts the
+    # overlay (covers the --once product path AND the daemon periodic cycle;
+    # self-healing - survives bundle redistribution).
+    placement_role_cycle_worker
     while job="$(next_job)"; do
         JOB_VIA_CUR="$(json_field "$job" requested_via)"
         # NOTE the "|| job_rc=$?" form: process_job re-enables errexit after

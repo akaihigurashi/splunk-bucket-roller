@@ -600,6 +600,35 @@ verify_run() {
 # <=5-min cron cycle still runs the pass - the kick is an accelerator, never
 # a dependency. The app namespace rides SPLUNK_USER (same idiom as the
 # keyed-REST namespaced receivers variant).
+# v3.1.0 placement leg: role-aware self-configuration - EVERY top-level CLI
+# command re-probes the node role (master / member / standalone) and re-asserts
+# the role-managed stanza block in local/savedsearches.conf (self-healing:
+# survives bundle redistribution - the peer apps/ copy is writable; the
+# overlay mechanism is btool-proved). The probe + writer are single-sourced in
+# br-cluster-guard.sh (the worker and br_api call the SAME functions - no path
+# can drift). Fail-safe: an inconclusive probe logs WARN and leaves the
+# overlay UNTOUCHED; this cycle is NEVER fatal (the run continues regardless).
+BR_NODE_ROLE_LAST=""
+placement_role_cycle() {
+    local out="" role="" summary="" rc=0
+    if ! out="$(br_role_self_configure)"; then rc=1; fi
+    role="${out%%$'\n'*}"
+    summary="${out#*$'\n'}"
+    summary="${summary//$'\n'/; }"
+    BR_NODE_ROLE_LAST="$role"
+    case "$role" in
+        unknown)
+            log WARN placement_role "node role UNKNOWN (${summary:-no evidence}) - role-managed stanza overlay UNTOUCHED (fail-safe); both placement stanzas keep their conf defaults (disabled=1)" ;;
+        *)
+            if [[ $rc -eq 0 ]]; then
+                log INFO placement_role "node role=${role}; ${summary}"
+            else
+                log WARN placement_role "node role=${role}; overlay write FAILED (${summary}) - placement stanzas keep their conf defaults (disabled=1)"
+            fi ;;
+    esac
+    return 0
+}
+
 verify_dispatch_one() {   # verify_dispatch_one <stanza-name> -> http code ("")
     local name="$1" code=""
     command -v curl >/dev/null 2>&1 || { printf ''; return; }
@@ -623,8 +652,26 @@ verify_dispatch_one() {   # verify_dispatch_one <stanza-name> -> http code ("")
 }
 
 verify_dispatch_trigger() {
-    local name code ok_names="" fail_names=""
-    for name in bucket_roller_verification_counts bucket_roller_verification_placement; do
+    local name code ok_names="" fail_names="" placement_stanza="" role_note=""
+    # v3.1.0 placement leg: the kick's placement stanza FOLLOWS THE NODE ROLE
+    # (same source as the entry cycle: BR_NODE_ROLE_LAST; re-probe when empty -
+    # defensive: sourced-function callers that never ran main()). Master
+    # measures placement; member cluster-acks; standalone/unknown kick counts
+    # only (the cron backstop re-probes + re-asserts the overlay).
+    if [[ -z "$BR_NODE_ROLE_LAST" ]]; then
+        placement_role_cycle >/dev/null 2>&1 || true
+    fi
+    case "$BR_NODE_ROLE_LAST" in
+        master)     placement_stanza="bucket_roller_verification_placement" ;;
+        member)     placement_stanza="bucket_roller_verification_placement_ack" ;;
+    esac
+    case "$BR_NODE_ROLE_LAST" in
+        master)     role_note=" (role=master: placement measurement)" ;;
+        member)     role_note=" (role=member: cluster-ack)" ;;
+        standalone) role_note=" (role=standalone: no cluster detected - placement N/A; counts only)" ;;
+        *)          role_note=" (role unknown/inconclusive: placement leg deferred to the cron backstop - overlay untouched; counts only)" ;;
+    esac
+    for name in bucket_roller_verification_counts ${placement_stanza:+"$placement_stanza"}; do
         code="$(verify_dispatch_one "$name")" || code=""
         if [[ "$code" =~ ^2 ]]; then
             ok_names="${ok_names:+${ok_names} }${name}"
@@ -633,13 +680,13 @@ verify_dispatch_trigger() {
         fi
     done
     if [[ -n "$fail_names" ]]; then
-        log INFO verify_dispatch "immediate verification kick PARTIAL: dispatched [${ok_names:-none}]; refused [${fail_names}]. The <=5-min cron cycle (*/5 * * * *) still runs the full pass - honest state, nothing lost."
+        log INFO verify_dispatch "immediate verification kick PARTIAL: dispatched [${ok_names:-none}]; refused [${fail_names}]. The <=5-min cron cycle (*/5 * * * *) still runs the full pass - honest state, nothing lost.${role_note}"
     else
-        log INFO verify_dispatch "immediate verification kick: dispatched [${ok_names}] right after run_end (cron cycle is the backstop)."
+        log INFO verify_dispatch "immediate verification kick: dispatched [${ok_names}] right after run_end (cron cycle is the backstop).${role_note}"
     fi
     # v3.1.0 §6A.2 anchor: the kick itself is audited (verify_cycle) so the UI
     # stepper shows the verification hand-off - honest partial state included.
-    lifecycle_transition verifying "verification kick: dispatched [${ok_names:-none}] refused [${fail_names:-none}]; cron <=5 min is the backstop" verify_cycle
+    lifecycle_transition verifying "verification kick: dispatched [${ok_names:-none}] refused [${fail_names:-none}] role=${BR_NODE_ROLE_LAST:-unknown}; cron <=5 min is the backstop" verify_cycle
 }
 
 # rest_deliver_attempt PAYLOAD TIDX ST -> rc 0 when the keyed receivers/simple
@@ -4113,6 +4160,10 @@ main() {
         echo "ERROR: cannot write to log file: $LOG_FILE" >&2
         exit 1
     fi
+
+    # v3.1.0 placement leg: role probe + conf-overlay re-assert BEFORE any
+    # command body (every top-level command self-configures; never fatal).
+    placement_role_cycle
 
     # RUN_ID: uuidgen if available, else fallback hex-ish token.
     if command -v uuidgen >/dev/null 2>&1; then

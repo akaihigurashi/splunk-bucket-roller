@@ -13,8 +13,10 @@
 #   SC2153 - sourced-CLI globals (LOCK_FILE_DEFAULT, ...) shellcheck cannot see
 #   SC2030 - subshell-scoped modifications are the ISOLATION mechanism here
 #   SC2031 - same: subshell re-reads after scoped modification (by design)
+#   SC2119/SC2120 - test 85's run_role helper takes FAKE_CURL env assignments
+#            as its "$@" by design (the env-prefix-per-case matrix pattern)
 
-# shellcheck disable=SC2317,SC2034,SC1091,SC2016,SC2153,SC2030,SC2031
+# shellcheck disable=SC2317,SC2034,SC1091,SC2016,SC2153,SC2030,SC2031,SC2119,SC2120
 
 set -uo pipefail
 
@@ -40,6 +42,20 @@ BUCKET_ROLLER_CLUSTER_PROBE_FILE="$TMPDIR_TEST/cluster-stub.json"
 printf '{"cluster_name":"harness-stub","master_guid":"00000000-0000-0000-0000-000000000001"}' \
     > "$BUCKET_ROLLER_CLUSTER_PROBE_FILE"
 export BUCKET_ROLLER_CLUSTER_PROBE_FILE
+
+# v3.1.0 placement leg: DEFAULT node-role probe stub, harness-wide. The role
+# probe (br_detect_node_role) reads two localhost cluster endpoints; on a dev
+# box WITHOUT Splunk that is inconclusive and every self-configuring call
+# (CLI entry / worker drain / br_api dispatch) would pay real curl timeouts.
+# Two EMPTY canned files => transport failure => role unknown everywhere =>
+# the managed overlay is NEVER touched (zero drift for existing tests). Tests
+# exercising the probe/overlay (85/86) override these locally - or use the
+# fake-curl PATH pattern for the full endpoint matrix.
+BUCKET_ROLLER_ROLE_MASTER_FILE="$TMPDIR_TEST/role-master-stub"
+BUCKET_ROLLER_ROLE_PEER_FILE="$TMPDIR_TEST/role-peer-stub"
+: > "$BUCKET_ROLLER_ROLE_MASTER_FILE"
+: > "$BUCKET_ROLLER_ROLE_PEER_FILE"
+export BUCKET_ROLLER_ROLE_MASTER_FILE BUCKET_ROLLER_ROLE_PEER_FILE
 
 # v2.6.0 fast-ship: VALID fake Splunk base dir harness-wide - the worker
 # omits --splunk-home for empty job options (CLI auto-detects on-instance),
@@ -6307,9 +6323,10 @@ assert not bad, "non-allowlisted SPL command(s): %r" % (bad,)
 assert "dedupe" not in text, "'dedupe' is not an SPL command (Splunk 9.4.16: Unknown search command 'dedupe') - use 'dedup'"
 print("verify-stanza SPL allowlist OK (%d search lines)" % len(lines))
 PYEOF
-    # structural pin: both stanzas carry the corrected command exactly once
+    # structural pin: all three verify stanzas carry the corrected command
+    # exactly once (v3.1.0 placement leg: counts + placement + placement_ack)
     n="$(grep -c '| dedup vbucket' "$conf")"
-    [[ "$n" == "2" ]] || { printf '  want 2 "| dedup vbucket" occurrences, found %s\n' "$n" >&2; return 1; }
+    [[ "$n" == "3" ]] || { printf '  want 3 "| dedup vbucket" occurrences (counts + placement + placement_ack), found %s\n' "$n" >&2; return 1; }
     return 0
 }
 
@@ -6472,6 +6489,466 @@ JSEOF
 }
 
 run_test "84. v3.1.0 F3 UI hardening: migration.js doQueue surfaces an honest refusal when the queue body says ok:false (never 'queued'); session_expired bounce unchanged" test_doqueue_okcheck_v310
+
+# ----------------------------------------------------------------------------
+# Test 85: v3.1.0 placement leg - NODE ROLE probe matrix (spec T1).
+# Full fake-curl endpoint matrix (the REAL br_role_probe code path: URL choice,
+# -w code parsing, keyed retry): master 200 / 503+peer 200 / 404+404 /
+# transport failure / auth wall / license gate. Probe-failure => UNKNOWN +
+# overlay UNTOUCHED (fail-safe). FAILS against pre-change code (no such fn).
+# ----------------------------------------------------------------------------
+test_role_probe_v310() {
+    local lib="$APP_DIR/bin/br-cluster-guard.sh" fakebin url_log fx role home
+    [[ -f "$lib" ]] || { printf '  %s missing\n' "$lib" >&2; return 1; }
+    grep -q 'br_detect_node_role()' "$lib" \
+        || { printf '  br_detect_node_role missing from the shared lib\n' >&2; return 1; }
+    # the harness exports GLOBAL empty role-stub files (zero-drift for other
+    # tests); this matrix drives the REAL curl path via fakebin, so drop the
+    # file hooks here (run_test executes this function in a subshell - the
+    # unset cannot leak into any other test).
+    unset BUCKET_ROLLER_ROLE_MASTER_FILE BUCKET_ROLLER_ROLE_PEER_FILE
+    fakebin="$TMPDIR_TEST/role-probe-bin"
+    mkdir -p "$fakebin"
+    cat > "$fakebin/curl" <<'FAKEEOF'
+#!/usr/bin/env bash
+# Fake role-probe curl: answers per URL + keyed/unkeyed state; logs URLs.
+# Env: FAKE_ROLE_MASTER_CODE/_KEYED_CODE/_BODY, FAKE_ROLE_PEER_* likewise,
+# FAKE_ROLE_TRANSPORT_FAIL=1 => exit 28 (timeout shape), FAKE_CURL_URL_LOG.
+keyed=0; url=""; i=0; args=("$@")
+while [[ $i -lt ${#args[@]} ]]; do
+    a="${args[$i]}"
+    case "$a" in
+        --config) i=$((i+1)); if [[ "${args[$i]:-}" == "-" ]]; then keyed=1; cat >/dev/null; fi ;;
+        -m|-w)    i=$((i+1)) ;;
+        http*)    url="$a" ;;
+    esac
+    i=$((i+1))
+done
+[[ -n "${FAKE_CURL_URL_LOG:-}" ]] && printf '%s keyed=%s\n' "$url" "$keyed" >> "$FAKE_CURL_URL_LOG"
+[[ "${FAKE_ROLE_TRANSPORT_FAIL:-0}" == "1" ]] && exit 28
+if [[ "$url" == */services/cluster/master/buckets* ]]; then
+    code="${FAKE_ROLE_MASTER_CODE:-200}"
+    [[ $keyed -eq 1 ]] && code="${FAKE_ROLE_MASTER_KEYED_CODE:-$code}"
+    body='{}'
+    [[ -n "${FAKE_ROLE_MASTER_BODY:-}" ]] && body="$FAKE_ROLE_MASTER_BODY"
+else
+    code="${FAKE_ROLE_PEER_CODE:-404}"
+    [[ $keyed -eq 1 ]] && code="${FAKE_ROLE_PEER_KEYED_CODE:-$code}"
+    body='{}'
+    [[ -n "${FAKE_ROLE_PEER_BODY:-}" ]] && body="$FAKE_ROLE_PEER_BODY"
+fi
+printf '%s\n%s' "$body" "$code"
+FAKEEOF
+    chmod +x "$fakebin/curl"
+    url_log="$TMPDIR_TEST/role-probe-urls.log"
+
+    run_role() {   # env for the fake curl -> echoes the role word (subshell)
+        env PATH="$fakebin:$PATH" FAKE_CURL_URL_LOG="$url_log" "$@" \
+            bash -c "source '$lib'; br_detect_node_role" 2>/dev/null
+    }
+
+    # 1. master: localhost master/buckets serves 200 (app on the CM). The
+    #    spec chain is "200 = master; ELSE probe peer" - a positive master
+    #    verdict must NOT pay the peer probe.
+    : > "$url_log"
+    role="$(FAKE_ROLE_MASTER_CODE=200 FAKE_ROLE_PEER_CODE=404 run_role)"
+    assert_eq "$role" "master" "master/buckets 200 => master" || return 1
+    grep -q 'cluster/master/buckets' "$url_log" || { printf '  master endpoint never probed\n' >&2; return 1; }
+    grep -q 'cluster/peer/buckets' "$url_log" && { printf '  peer probe ran despite a positive master verdict (spec chain: else-probe)\n' >&2; return 1; }
+
+    # 2. member: master 503 (the live p1 evidence) + peer/buckets 200.
+    : > "$url_log"
+    role="$(FAKE_ROLE_MASTER_CODE=503 FAKE_ROLE_MASTER_BODY='{"messages":[{"type":"ERROR","text":"Cluster manager is not enabled on this node"}]}' \
+        FAKE_ROLE_PEER_CODE=200 FAKE_ROLE_PEER_BODY='{"entry":[]}' run_role)"
+    assert_eq "$role" "member" "master 503 + peer 200 => member" || return 1
+    grep -q 'cluster/peer/buckets' "$url_log" || { printf '  peer endpoint never probed on the fallback path\n' >&2; return 1; }
+
+    # 3. standalone: neither endpoint serves (definitive non-200 answers).
+    role="$(FAKE_ROLE_MASTER_CODE=404 FAKE_ROLE_PEER_CODE=404 run_role)"
+    assert_eq "$role" "standalone" "master 404 + peer 404 => standalone" || return 1
+
+    # 3b. license gate is NEVER a positive role signal (definitive standalone).
+    role="$(FAKE_ROLE_MASTER_CODE=200 FAKE_ROLE_MASTER_BODY='{"messages":[{"type":"ERROR","text":"Requires one of the following license features: UnisiteClustering."}]}' \
+        FAKE_ROLE_PEER_CODE=200 FAKE_ROLE_PEER_BODY='{"messages":[{"type":"ERROR","text":"Requires license features: UnisiteClustering."}]}' run_role)"
+    assert_eq "$role" "standalone" "license-gate 200 bodies => standalone (never master/member)" || return 1
+
+    # 4. probe failure (transport): UNKNOWN + overlay UNTOUCHED (fail-safe).
+    fx="$TMPDIR_TEST/role-probe-home"; rm -rf "$fx"; mkdir -p "$fx"
+    role="$(FAKE_ROLE_TRANSPORT_FAIL=1 BUCKET_ROLLER_SPLUNK_HOME="$fx" run_role)"
+    assert_eq "$role" "unknown" "transport failure => unknown" || return 1
+    # the self-configure call with the same stubs must NOT create the overlay
+    env PATH="$fakebin:$PATH" FAKE_ROLE_TRANSPORT_FAIL=1 BUCKET_ROLLER_SPLUNK_HOME="$fx" \
+        bash -c "source '$lib'; br_role_self_configure" >/dev/null 2>&1
+    [[ ! -e "$fx/etc/apps/bucket_roller/local/savedsearches.conf" ]] \
+        || { printf '  inconclusive probe TOUCHED the overlay (must stay fail-safe)\n' >&2; return 1; }
+
+    # 5. auth wall without a threaded key: UNKNOWN (401 is NOT standalone).
+    #    (Keys explicitly blanked: a stray BUCKET_ROLLER_AUTH/SESSION_KEY in the
+    #    dev environment must not silently change the matrix.)
+    role="$(FAKE_ROLE_MASTER_CODE=401 FAKE_ROLE_MASTER_BODY='Not authorized' \
+        FAKE_ROLE_PEER_CODE=401 FAKE_ROLE_PEER_BODY='Not authorized' \
+        BR_ROLE_SESSION_KEY='' SESSION_KEY='' BUCKET_ROLLER_AUTH='' run_role)"
+    assert_eq "$role" "unknown" "auth wall (no key) => unknown, never standalone" || return 1
+
+    # 6. auth wall WITH a threaded key (existing channel: BUCKET_ROLLER_AUTH):
+    #    ONE keyed retry per the roll-hot-buckets convention => 200 wins.
+    role="$(FAKE_ROLE_MASTER_CODE=401 FAKE_ROLE_MASTER_BODY='Not authorized' \
+        FAKE_ROLE_MASTER_KEYED_CODE=200 FAKE_ROLE_PEER_CODE=404 \
+        BR_ROLE_SESSION_KEY='' SESSION_KEY='' BUCKET_ROLLER_AUTH=testkey123 run_role)"
+    assert_eq "$role" "master" "auth wall + threaded key => keyed retry 200 => master" || return 1
+
+    # 7. evidence lines are CSV-safe (no commas - brsetup/NDJSON consumers).
+    local ev
+    ev="$(env PATH="$fakebin:$PATH" FAKE_ROLE_MASTER_CODE=200 bash -c \
+        "source '$lib'; br_detect_node_role >/dev/null; printf '%s\n' \"\${BR_ROLE_EVIDENCE[@]}\"")"
+    [[ "$ev" == *,* ]] && { printf '  role evidence contains a comma (CSV-unsafe)\n' >&2; return 1; }
+    [[ -n "$ev" ]] || { printf '  role probe emitted no evidence lines\n' >&2; return 1; }
+    return 0
+}
+
+run_test "85. v3.1.0 placement leg: node-role probe matrix (master 200 / member 503+peer200 / standalone 404+404 / license-gate / transport-fail UNKNOWN + overlay untouched / auth-wall keyed retry) via fake-curl endpoint stubs" test_role_probe_v310
+
+# ----------------------------------------------------------------------------
+# Test 86: v3.1.0 placement leg - managed-block overlay WRITER (spec T2).
+# File-hook stubs (no curl): create/update/idempotency/foreign-content
+# preservation + the role->disabled mapping for ALL THREE roles + fail-safe
+# edges (unknown role, no home). FAILS against pre-change code.
+# ----------------------------------------------------------------------------
+test_role_overlay_v310() {
+    local lib="$APP_DIR/bin/br-cluster-guard.sh" home overlay sum
+    [[ -f "$lib" ]] || { printf '  %s missing\n' "$lib" >&2; return 1; }
+    grep -q 'br_apply_role_overlay()' "$lib" \
+        || { printf '  br_apply_role_overlay missing from the shared lib\n' >&2; return 1; }
+
+    apply() {   # role [home] -> summary line on stdout; rc propagated (APPLY_RC mirrors it)
+        local r="$1" h="${2:-$home}" rc=0
+        BUCKET_ROLLER_SPLUNK_HOME="$h" bash -c "source '$lib'; br_apply_role_overlay '$r'" || rc=$?
+        APPLY_RC=$rc
+        return "$rc"
+    }
+
+    # 1. create (no local dir/file at all): member => placement=1 ack=0.
+    home="$TMPDIR_TEST/overlay-create"; rm -rf "$home"; mkdir -p "$home"
+    overlay="$home/etc/apps/bucket_roller/local/savedsearches.conf"
+    sum="$(apply member)" || { printf '  create apply failed: %s\n' "$sum" >&2; return 1; }
+    [[ -f "$overlay" ]] || { printf '  overlay file was not created\n' >&2; return 1; }
+    grep -qF '# >>> bucket_roller:role-managed (do not edit; rewritten by role probe) <<<' "$overlay" \
+        || { printf '  begin marker missing/malformed\n' >&2; return 1; }
+    grep -qF '# >>> end bucket_roller:role-managed >>>' "$overlay" \
+        || { printf '  end marker missing/malformed\n' >&2; return 1; }
+    python3 - "$overlay" <<'PYEOF' || return 1
+import sys, re
+text = open(sys.argv[1]).read()
+m = re.search(r"\[bucket_roller_verification_placement\]\ndisabled = (\d)", text)
+assert m and m.group(1) == "1", "member role must set placement disabled=1, got %r" % (m and m.group(1),)
+m = re.search(r"\[bucket_roller_verification_placement_ack\]\ndisabled = (\d)", text)
+assert m and m.group(1) == "0", "member role must set ack disabled=0, got %r" % (m and m.group(1),)
+PYEOF
+
+    # 2. role->disabled mapping for ALL THREE roles (locked: master=(0,1),
+    #    member=(1,0), standalone=(1,1)).
+    local role pl ack want_pl want_ack
+    while read -r role want_pl want_ack; do
+        [[ -n "$role" ]] || continue
+        sum="$(apply "$role")" || { printf '  apply %s failed: %s\n' "$role" "$sum" >&2; return 1; }
+        pl="$(python3 -c "import re,sys; print(re.search(r'\[bucket_roller_verification_placement\]\ndisabled = (\d)', open(sys.argv[1]).read()).group(1))" "$overlay")"
+        ack="$(python3 -c "import re,sys; print(re.search(r'\[bucket_roller_verification_placement_ack\]\ndisabled = (\d)', open(sys.argv[1]).read()).group(1))" "$overlay")"
+        [[ "$pl" == "$want_pl" && "$ack" == "$want_ack" ]] \
+            || { printf '  role %s: want placement=%s ack=%s, got placement=%s ack=%s\n' "$role" "$want_pl" "$want_ack" "$pl" "$ack" >&2; return 1; }
+    done <<'ROLEMAP'
+master 0 1
+member 1 0
+standalone 1 1
+ROLEMAP
+
+    # 3. idempotency: re-applying the SAME role must NOT rewrite (no churn).
+    local before after
+    before="$(cat "$overlay")"
+    sum="$(apply standalone)"
+    [[ "$sum" == unchanged* ]] || { printf '  second apply did not report unchanged: %s\n' "$sum" >&2; return 1; }
+    after="$(cat "$overlay")"
+    assert_eq "$after" "$before" "idempotent re-apply changed the file content" || return 1
+
+    # 4. foreign content preservation (read-modify-write): operator stanzas +
+    #    comments OUTSIDE the markers survive every rewrite, byte-for-byte.
+    printf '# operator note - keep me\n[bucket_roller_verification_counts]\nenabled_something = 1\n\n' > "$overlay"
+    apply member >/dev/null || { printf '  apply after foreign content failed\n' >&2; return 1; }
+    grep -qF '# operator note - keep me' "$overlay" || { printf '  foreign comment lost\n' >&2; return 1; }
+    grep -qF '[bucket_roller_verification_counts]' "$overlay" || { printf '  foreign stanza lost\n' >&2; return 1; }
+    grep -qF 'enabled_something = 1' "$overlay" || { printf '  foreign key lost\n' >&2; return 1; }
+    # ...and the managed block is still exactly ONE (no accumulation)
+    [[ "$(grep -cF '# >>> bucket_roller:role-managed' "$overlay")" == "1" ]] \
+        || { printf '  managed block accumulated (markers > 1)\n' >&2; return 1; }
+
+    # 5. fail-safe edges: unknown role => rc 1; no home => rc 1.
+    apply bogus >/dev/null 2>&1
+    [[ $APPLY_RC -ne 0 ]] || { printf '  unknown role must fail (rc!=0)\n' >&2; return 1; }
+    sum="$(BUCKET_ROLLER_SPLUNK_HOME="" SPLUNK_HOME="" bash -c "source '$lib'; br_apply_role_overlay member"; echo "RC=$?")"
+    [[ "$sum" == *"RC=1"* ]] || { printf '  missing home must fail rc=1, got: %s\n' "$sum" >&2; return 1; }
+
+    # 6. self_configure on unknown (empty file-hook stubs): role line + overlay
+    #    untouched + rc 0 (the WARN-and-continue contract every consumer logs).
+    home="$TMPDIR_TEST/overlay-selfconf"; rm -rf "$home"; mkdir -p "$home"
+    : > "$TMPDIR_TEST/sc-master"; : > "$TMPDIR_TEST/sc-peer"
+    sum="$(BUCKET_ROLLER_SPLUNK_HOME="$home" BUCKET_ROLLER_ROLE_MASTER_FILE="$TMPDIR_TEST/sc-master" \
+        BUCKET_ROLLER_ROLE_PEER_FILE="$TMPDIR_TEST/sc-peer" \
+        bash -c "source '$lib'; br_role_self_configure")"
+    [[ "${sum%%$'\n'*}" == "unknown" ]] || { printf '  self_configure first line must be the role: %s\n' "$sum" >&2; return 1; }
+    [[ ! -e "$home/etc/apps/bucket_roller/local/savedsearches.conf" ]] \
+        || { printf '  unknown role created/touched the overlay\n' >&2; return 1; }
+    # ...and a KNOWN role through self_configure writes it (member mapping)
+    printf '200\n{"entry":[]}' > "$TMPDIR_TEST/sc-peer"
+    sum="$(BUCKET_ROLLER_SPLUNK_HOME="$home" BUCKET_ROLLER_ROLE_MASTER_FILE="$TMPDIR_TEST/sc-master" \
+        BUCKET_ROLLER_ROLE_PEER_FILE="$TMPDIR_TEST/sc-peer" \
+        bash -c "source '$lib'; br_role_self_configure")"
+    [[ "${sum%%$'\n'*}" == "member" ]] || { printf '  self_configure must detect member: %s\n' "$sum" >&2; return 1; }
+    [[ -f "$home/etc/apps/bucket_roller/local/savedsearches.conf" ]] \
+        || { printf '  known role did not write the overlay\n' >&2; return 1; }
+    return 0
+}
+
+run_test "86. v3.1.0 placement leg: managed-block overlay writer (create / all-three-role mapping / idempotent no-churn / foreign-content preservation / unknown-role + no-home fail-safe / self_configure untouched-on-unknown)" test_role_overlay_v310
+
+# ----------------------------------------------------------------------------
+# Test 87: v3.1.0 placement leg - stanza conf shape (spec T3). BOTH placement
+# stanzas exist in the DEFAULT conf and ship disabled=1 (the role probe enables
+# exactly one); the ack stanza carries the member-mode contract (peer/buckets
+# join, honest null fields, same sourcetype as the master variant). The SPL
+# allowlist coverage for the ack stanza rides test 82 (it checks EVERY
+# search = line) - this is the sibling shape gate. FAILS pre-change (no ack
+# stanza; placement stanza enabled by default).
+# ----------------------------------------------------------------------------
+test_placement_stanza_conf_v310() {
+    local conf="$APP_DIR/default/savedsearches.conf"
+    [[ -f "$conf" ]] || { printf '  %s missing\n' "$conf" >&2; return 1; }
+    python3 - "$conf" <<'PYEOF' || return 1
+import sys, re
+
+def parse(path):
+    stanzas, current = {}, None
+    for line in open(path):
+        s = line.strip()
+        if not s or s.startswith('#') or s.startswith(';'):
+            continue
+        if s.startswith('[') and s.endswith(']'):
+            current = s[1:-1]
+            stanzas.setdefault(current, {})
+            continue
+        if current is None or '=' not in s:
+            raise SystemExit('malformed line: %s' % line)
+        k, v = s.split('=', 1)
+        stanzas[current][k.strip()] = v.strip()
+    return stanzas
+
+ss = parse(sys.argv[1])
+for name in ("bucket_roller_verification_counts",
+             "bucket_roller_verification_placement",
+             "bucket_roller_verification_placement_ack"):
+    if name not in ss:
+        raise SystemExit('missing stanza [%s]' % name)
+
+# BOTH placement variants ship DISABLED in the default conf (the role probe
+# owns enablement via the local overlay - a member must never run the master
+# stanza, a standalone neither).
+for name in ("bucket_roller_verification_placement",
+             "bucket_roller_verification_placement_ack"):
+    if ss[name].get("disabled") != "1":
+        raise SystemExit('%s must ship disabled = 1 in the default conf' % name)
+
+# ack stanza: the */5 schedule shape + the honest member-mode record contract.
+ack = ss["bucket_roller_verification_placement_ack"]
+for key in ("enableSched", "cron_schedule", "dispatch.earliest_time",
+            "dispatch.latest_time", "search"):
+    if key not in ack:
+        raise SystemExit('ack stanza missing ' + key)
+if ack["cron_schedule"] != "*/5 * * * *":
+    raise SystemExit('ack stanza cron must be */5 (same window as its siblings)')
+s = ack["search"]
+# the proven peer-side shape (ack-shape-probe A2, live p1 2026-12-13)
+if "| rest /services/cluster/peer/buckets" not in s:
+    raise SystemExit('ack stanza must read /services/cluster/peer/buckets (zero-cred member endpoint)')
+if "join type=left vindex vguid vgen" not in s:
+    raise SystemExit('ack stanza must join on vindex vguid vgen (component-wise title match)')
+if "mvindex(split(title, \"~\"), 0)" not in s or "upper(mvindex(split(title, \"~\"), 2))" not in s:
+    raise SystemExit('ack stanza title parsing must mirror the proven shape (index / GUID components)')
+# registered-target scope (never a guessed window) + dedup + explicit _time
+if "search isnotnull(vbucket)" not in s or "| dedup vbucket" not in s:
+    raise SystemExit('ack stanza lacks the registered-target scope (isnotnull/dedup)')
+if "eval _time=now() | collect index=bucket_roller_snapshot sourcetype=bucket_roller:verify_placement" not in s:
+    raise SystemExit('ack stanza must stamp _time=now() and collect with sourcetype bucket_roller:verify_placement (SAME as the master variant - the UI reads both uniformly)')
+# honest member-mode fields: ack boolean + pass-through state + NULL placement
+if "cluster_ack=if(isnull(match), false(), true())" not in s:
+    raise SystemExit('ack stanza must compute cluster_ack from the join marker')
+if "search_state" not in s or "status" not in s:
+    raise SystemExit('ack stanza must pass through search_state/status')
+if "indexers_count=null()" not in s or "ok=null()" not in s or "threshold=2" not in s:
+    raise SystemExit('ack stanza placement fields must be honestly NULL (not measurable on a member) with threshold=2')
+if "only measurable on the master node" not in s:
+    raise SystemExit('ack stanza note must carry the master-side honesty statement')
+# rf decision pin: NO second rest subsearch in the ack stanza (a failing
+# subsearch kills the whole search - the exact failure mode this leg removes).
+if s.count("| rest ") != 1:
+    raise SystemExit('ack stanza must carry EXACTLY ONE | rest (peer/buckets); rf stays out of the stanza by design')
+# master variant untouched apart from disabled=1: still the master endpoint.
+pl = ss["bucket_roller_verification_placement"]["search"]
+if "| rest /services/cluster/master/buckets" not in pl:
+    raise SystemExit('placement stanza must keep the master/buckets measurement leg')
+print('ok')
+PYEOF
+    return 0
+}
+
+run_test "87. v3.1.0 placement leg: conf shape - both placement stanzas ship disabled=1 in the default conf; ack stanza = proven peer/buckets join shape + honest NULL placement fields + ONE rest only (rf-out decision); master variant keeps its measurement leg" test_placement_stanza_conf_v310
+
+# ----------------------------------------------------------------------------
+# Test 88: v3.1.0 placement leg - HONEST UI rendering (spec T4) + the br_api
+# record pass-through. A) node-vm proofs sandbox (test-73 pattern): member-mode
+# records render CLUSTER-ACKED k/n + per-bucket Searchable/Complete (NO endless
+# placement-pending for acked buckets); master-mode records keep the >=2
+# indexers card; standalone + no records says "no cluster detected - placement
+# N/A" ONLY when the role is known. B) _join_verify passes cluster_ack /
+# search_state / status through (None on master-mode records - never a guess).
+# FAILS against pre-change code (no ack rendering; no pass-through fields).
+# ----------------------------------------------------------------------------
+test_proofs_member_render_v310() {
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary for UI fixtures\n' >&2; return 1; }
+
+    # ---- A. webapp seams under node vm ------------------------------------
+    "$node_bin" - "$REPO_ROOT/webapp/js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const jsDir = process.argv[2];
+function fail(m) { console.error("  " + m); process.exit(1); }
+function count(h, sub) { let n = 0, i = 0; while ((i = h.indexOf(sub, i)) >= 0) { n++; i += sub.length; } return n; }
+function syn(res) {
+  const p = { v: undefined, then(f) { p.v = f(res); return p; }, catch() { return p; } };
+  return p;
+}
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function proofsSandbox(payload) {
+  const s2 = { console, location: { hash: "#/proofs" } };
+  s2.window = s2;
+  s2.document = { querySelectorAll: () => [], getElementById: () => null };
+  s2.BR = { esc };
+  s2.BRShell = { poll() {}, stopPoll() {} };
+  s2.BRData = { api: () => syn(payload), post: () => syn({}), gb: (b) => (Number(b) / 1e9).toFixed(1),
+    sums: () => ({}), endpoint: "/x" };
+  s2.BRScreens = {};
+  vm.runInNewContext(fs.readFileSync(jsDir + "/screens/proofs.js", "utf8"), s2);
+  return s2;
+}
+
+// (1) MEMBER-mode records: cluster_ack present, indexers_count null.
+const memberPayload = { runs: [], lifecycle: {}, guard: {},
+  verify: { source: "index", error: null, node_role: "member", records: [
+    { bucket_old: "db_1", bucket_new: "db_1_G", index: "main", run_id: "r88", pre: 10, post: 10,
+      delta: 0, verdict: "match", indexers_count: null, threshold: 2, ok: null, peers_found: null,
+      cluster_ack: true, search_state: "Searchable", status: "Complete",
+      verified_at: 1797000000, via: "scheduled", note: null },
+    { bucket_old: "db_2", bucket_new: "db_2_G", index: "main", run_id: "r88", pre: 10, post: 10,
+      delta: 0, verdict: "match", indexers_count: null, threshold: 2, ok: null, peers_found: null,
+      cluster_ack: true, search_state: "Searchable", status: "Complete",
+      verified_at: 1797000000, via: "scheduled", note: null },
+    { bucket_old: "db_3", bucket_new: "db_3_G", index: "main", run_id: "r88", pre: 10, post: null,
+      delta: null, verdict: "pending", indexers_count: null, threshold: 2, ok: null, peers_found: null,
+      cluster_ack: false, search_state: null, status: null,
+      verified_at: 1797000000, via: "scheduled", note: null } ] } };
+let html = proofsSandbox(memberPayload).BRScreens.proofs.render(
+  proofsSandbox(memberPayload).BRScreens.proofs.load().v);
+if (!html.includes("CLUSTER-ACKED (member node)")) fail("member KPI card missing: " + html.slice(0, 400));
+// mixed ack state (2 of 3 acked) => warnv card, honest k/n aggregate
+if (!html.includes('<div class="n warnv">2<span class="of">/3</span></div>')) fail("acked k/n aggregate wrong (want warnv 2/3)");
+// all-acked => okv card (the "everything the master acknowledged" state)
+const memberAll = JSON.parse(JSON.stringify(memberPayload));
+memberAll.verify.records[2].cluster_ack = true;
+const htmlAll = proofsSandbox(memberAll).BRScreens.proofs.render(
+  proofsSandbox(memberAll).BRScreens.proofs.load().v);
+if (!htmlAll.includes('<div class="n okv">3<span class="of">/3</span></div>')) fail("all-acked KPI must be okv 3/3");
+if (html.includes("buckets on ≥2 indexers")) fail("member node must NOT show the >=2-indexers KPI card");
+if (count(html, ">CLUSTER-ACKED</span>") !== 2) fail("per-row CLUSTER-ACKED chips: " + count(html, ">CLUSTER-ACKED</span>"));
+if (count(html, ">NOT ACKED</span>") !== 1) fail("per-row NOT ACKED chip missing");
+if (!html.includes("Searchable · Complete")) fail("per-bucket search_state/status missing");
+if (!html.includes("replica counts are master-side")) fail("honest master-side note missing");
+// the OLD misleading state: acked+matched buckets must never read as placement-pending
+// (count the verdict CHIP exactly - the filter pill row also contains ">pending</span>")
+if (count(html, '<span class="chip warn">pending</span>') !== 1) fail("only the un-acked pending row may show the pending chip: " + count(html, '<span class="chip warn">pending</span>'));
+
+// (2) MASTER-mode records (indexers_count present): the original card stays.
+const masterPayload = { runs: [], lifecycle: {}, guard: {},
+  verify: { source: "index", error: null, node_role: "master", records: [
+    { bucket_old: "db_1", bucket_new: "db_1_G", index: "main", run_id: "r88", pre: 10, post: 10,
+      delta: 0, verdict: "match", indexers_count: 2, threshold: 2, ok: true, peers_found: ["p1", "p2"],
+      cluster_ack: null, search_state: null, status: null,
+      verified_at: 1797000000, via: "scheduled", note: null } ] } };
+html = proofsSandbox(masterPayload).BRScreens.proofs.render(
+  proofsSandbox(masterPayload).BRScreens.proofs.load().v);
+if (!html.includes("buckets on ≥2 indexers")) fail("master-mode KPI card regressed");
+if (html.includes("CLUSTER-ACKED (member node)")) fail("master-mode records must not render the member card");
+
+// (3) STANDALONE + no records: honest "no cluster detected" (role KNOWN).
+const saPayload = { runs: [], lifecycle: {}, guard: {},
+  verify: { source: "index", error: null, node_role: "standalone", records: [] } };
+html = proofsSandbox(saPayload).BRScreens.proofs.render(
+  proofsSandbox(saPayload).BRScreens.proofs.load().v);
+if (!html.includes("no cluster detected")) fail("standalone empty state missing");
+if (!html.includes("placement proof is N/A")) fail("standalone N/A wording missing");
+
+// (4) role UNKNOWN + no records: keep the pending/targets-yet wording (never guess).
+const unkPayload = { runs: [], lifecycle: {}, guard: {},
+  verify: { source: "index", error: null, node_role: "unknown", records: [] } };
+html = proofsSandbox(unkPayload).BRScreens.proofs.render(
+  proofsSandbox(unkPayload).BRScreens.proofs.load().v);
+if (html.includes("no cluster detected")) fail("unknown role must NOT claim 'no cluster detected'");
+if (!html.includes("no verification targets yet")) fail("unknown role keeps the honest targets-yet wording");
+console.log("proofs member-render OK");
+JSEOF
+
+    # ---- B. br_api _join_verify pass-through (member fields, no guessing) --
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+
+reg = [{"run_id": "r88", "index": "main", "bucket_old": "db_100_50_1",
+        "bucket_new": "db_100_50_1_GUID1", "earliest": "50", "latest": "100",
+        "pre_count": "30", "guid": "guid1", "_time": "1"}]
+# member-mode placement record (ack stanza shape: SAME sourcetype as master)
+pl_ack = [{"bucket_new": "db_100_50_1_GUID1", "index": "main", "run_id": "r88",
+           "sourcetype": "bucket_roller:verify_placement",
+           "cluster_ack": "true", "search_state": "Searchable", "status": "Complete",
+           "indexers_count": None, "threshold": "2", "ok": None, "_time": "2"}]
+rows = ba._join_verify(reg, pl_ack)
+assert len(rows) == 1, rows
+r = rows[0]
+assert r["cluster_ack"] is True, r
+assert r["search_state"] == "Searchable" and r["status"] == "Complete", r
+assert r["indexers_count"] is None, r
+
+# master-mode placement record: NO cluster_ack field -> None (never a false ack)
+pl_master = [{"bucket_new": "db_100_50_1_GUID1", "index": "main", "run_id": "r88",
+              "sourcetype": "bucket_roller:verify_placement",
+              "indexers_count": "2", "threshold": "2", "ok": "true", "_time": "2"}]
+rows = ba._join_verify(reg, pl_master)
+assert rows[0]["cluster_ack"] is None, rows[0]
+assert rows[0]["indexers_count"] == 2, rows[0]
+
+# cluster_ack=false stays False (not None - the member DID measure: not acked)
+pl_no = [{"bucket_new": "db_100_50_1_GUID1", "index": "main",
+          "sourcetype": "bucket_roller:verify_placement",
+          "cluster_ack": "false", "indexers_count": None, "_time": "2"}]
+rows = ba._join_verify(reg, pl_no)
+assert rows[0]["cluster_ack"] is False, rows[0]
+print("br_api member pass-through OK")
+PYEOF
+    return 0
+}
+
+run_test "88. v3.1.0 placement leg: honest Proofs rendering (member CLUSTER-ACKED k/n + per-bucket Searchable/Complete + no endless placement-pending; master card unchanged; standalone-known N/A note; unknown keeps pending) + br_api cluster_ack/search_state/status pass-through (None on master records)" test_proofs_member_render_v310
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

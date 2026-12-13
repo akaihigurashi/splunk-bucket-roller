@@ -206,6 +206,55 @@ persistence) — what survives what, retention/replication considerations, and
 SPL to query audit + bucket state + run history from the indexes alone:
 **[docs/cluster-durability.md](docs/cluster-durability.md)**.
 
+### Placement proof & cluster topology (v3.1.0)
+
+Verification has two legs: **counts** (post-replication event count == pre-rename
+count, via dbinspect) and **placement** (where the replica copies live). The counts
+leg runs identically everywhere. The placement leg is **role-aware**: only the cluster
+MASTER can answer "which indexers hold copies" (`/services/cluster/master/buckets`), and
+a member node querying it gets 503 — so the app probes the node's role and self-configures
+instead of running a stanza that can only fail:
+
+| Node role (probe verdict) | Placement evidence | How it is produced |
+|---|---|---|
+| **master** (app on the CM: localhost `cluster/master/buckets` serves 200) | hard `peers_total` per bucket ("found on N indexer replica(s)") + `ok` threshold ≥2 | the `bucket_roller_verification_placement` stanza |
+| **member** (localhost `cluster/peer/buckets` serves 200) | **cluster-ack**: the local peer view lists the bucket (`cluster_ack`, `search_state`, `status`); `indexers_count`/`ok` are honestly NULL | the `bucket_roller_verification_placement_ack` stanza (registrations JOIN the local peer/buckets map) |
+| **standalone** (neither endpoint serves) | placement N/A — the UI says "no cluster detected"; the counts leg is unaffected | both placement stanzas stay disabled |
+
+Both placement stanzas ship **disabled** in the default conf; a role probe
+(`bin/br-cluster-guard.sh`, called by every CLI command, every worker drain round and
+the UI's "Run verification now") enables exactly the right variant through a managed
+block in `local/savedsearches.conf`. The probe re-runs on every call (self-healing —
+it survives bundle redistribution) and an inconclusive probe (auth wall, splunkd down)
+never touches the overlay and never guesses.
+
+What a **member-node install** shows in the Proofs screen: counts-match verdicts,
+per-bucket CLUSTER-ACKED state with the peer-view `search_state`/`status`, and the
+honest note that per-indexer replica counts are master-side only. The local
+replication factor is readable on every cluster node with ZERO credentials —
+`/services/cluster/config` (`replication_factor`, `search_factor`, `master_uri`);
+the ack record deliberately carries no rf field because attaching a second REST
+subsearch would reintroduce the very failure mode this design removes (a failing
+subsearch kills the whole search).
+
+**Optional CM install** for hard `peers_total` numbers: install the app under the
+manager's `etc/apps/` (or `manager-apps/` + bundle) as well. The placement records
+then land in the CM's own `bucket_roller_snapshot` — a CM-side audit trail. Splunk
+search topology means peer UIs do **not** see CM-local records; query them from the
+CM (`index=bucket_roller_snapshot sourcetype=bucket_roller:verify_placement`).
+
+**Zero-credential statement:** the member-side probe and the ack stanza read only
+localhost cluster endpoints that peers serve without authentication (lab-proved
+2026-12-13); the app stores no credentials. Cross-node master queries are dead even
+with identical passwords (lab-proved) — that is a Splunk topology fact, not a product
+limitation you can configure around.
+
+**Cluster-wide index definitions (TM6):** as everywhere in this app, the operator
+creates `bucket_roller` + `bucket_roller_snapshot` CLUSTER-WIDE (manager app / your
+cluster process) before the first run — a peer-local definition is invisible to the
+rest of the cluster, and the snapshot stanzas error until the index exists (expected,
+harmless; see the savedsearches.conf header).
+
 ## Usage
 
 **Start it from the app:** Bucket Roller → **Start Migration** (index

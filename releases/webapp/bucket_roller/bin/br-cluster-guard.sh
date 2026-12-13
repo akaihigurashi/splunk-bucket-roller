@@ -226,3 +226,259 @@ br_cluster_refusal() {
         done
     fi
 }
+
+# ----------------------------------------------------------------------------
+# v3.1.0 placement leg: NODE ROLE probe + role-managed conf overlay.
+#
+# Problem (live p1 evidence 2026-12-13, findings §F-PLACEMENT): the placement
+# verify stanza's `| rest /services/cluster/master/buckets` subsearch gets
+# HTTP 503 ("Cluster manager is not enabled on this node") on cluster MEMBER
+# nodes and KILLS THE ENTIRE SEARCH - every */5 cycle leaves splunkd.log
+# error noise and ZERO verify_placement records. Only the CM serves that
+# endpoint; peers cannot pull master data cross-node (proven dead even with
+# identical passwords). Peers CAN read their local /services/cluster/peer/
+# buckets (zero-credential; rows carry title=<index>~<localid>~<GUID> +
+# search_state/status) - the honest member-side evidence is the cluster
+# ACKNOWLEDGMENT, not per-indexer placement.
+#
+# Locked design: 3 modes, the app self-configures per node:
+#   master     (localhost master/buckets -> 200): full placement measurement
+#   member     (localhost peer/buckets   -> 200): cluster-ack records only
+#   standalone (neither endpoint serves):         both placement variants off
+# The DEFAULT conf ships BOTH placement stanzas disabled=1; this probe +
+# br_apply_role_overlay enable exactly the right one via a managed block in
+# local/savedsearches.conf (btool-proved: the local overlay wins over the
+# default; mechanism proven on a bundle-receiving peer). EVERY call re-probes
+# + re-asserts (self-healing - survives bundle redistribution; the peer
+# apps/ copy is writable).
+#
+# Fail-safe (SAME discipline as the membership guard above): an inconclusive
+# probe (transport failure, auth wall without a threaded session key) is
+# NEVER read as standalone - the role stays "unknown" and the overlay is left
+# UNTOUCHED (both placement stanzas keep their disabled=1 defaults; a later
+# call re-probes).
+#
+# Auth convention: local management probes may stay unauth/-sk (documented
+# policy - they only READ state; same as br_cluster_probe above and the
+# roll-hot-buckets attempt 1). When an operator session key IS threaded
+# (SESSION_KEY / BUCKET_ROLLER_AUTH - the CLI's EXISTING channels; NO new
+# credential storage) an auth-walled probe retries ONCE with the key via curl
+# --config stdin (key never in argv - same discipline as hec_curl_post).
+#
+# Test/stub hooks (harness tests 85/86; same pattern as the membership hook):
+#   BUCKET_ROLLER_ROLE_MASTER_FILE / BUCKET_ROLLER_ROLE_PEER_FILE
+#       canned probe answer: line 1 = HTTP code ("" = transport failure),
+#       remainder = body. Unset = real curl. The harness exports both as
+#       EMPTY files => role unknown everywhere => overlay untouched.
+# ----------------------------------------------------------------------------
+
+BR_ROLE_MARK_BEGIN="# >>> bucket_roller:role-managed (do not edit; rewritten by role probe) <<<"
+BR_ROLE_MARK_END="# >>> end bucket_roller:role-managed >>>"
+
+# br_role_cfg_escape S -> escape backslash/quote for a curl --config quoted
+# string (same discipline as the CLI's hec_cfg_escape; inlined here because
+# the guard lib is sourced by consumers that do NOT define it).
+br_role_cfg_escape() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    printf '%s' "$s"
+}
+
+# br_role_probe URL [KEY] -> echoes "CODE<TAB>body(200 chars)"; "" code =
+# transport failure (curl missing / no answer / timeout). Unauth first; ONE
+# keyed retry (curl --config stdin, key never argv) when the answer is an
+# auth wall AND a key was threaded. Never fails the caller.
+br_role_probe() {
+    local url="$1" key="${2:-}" resp="" code="" body="" class=""
+    command -v curl >/dev/null 2>&1 || { printf '\t'; return 0; }
+    resp="$(curl -sk -m 5 -w $'\n%{http_code}' "$url" 2>/dev/null)" || resp=""
+    if [[ -z "$resp" ]]; then
+        printf '\t'
+        return 0
+    fi
+    code="${resp##*$'\n'}"
+    body="${resp%$'\n'*}"
+    class="$(br_classify_probe_body "$body")"
+    if [[ ( "$code" == "401" || "$code" == "403" || "$class" == "auth-denied" \
+         || "$class" == "html-auth-wall" ) && -n "$key" ]]; then
+        resp="$(
+            {
+                printf 'header = "Authorization: Splunk %s"\n' "$(br_role_cfg_escape "$key")"
+            } | curl -sk -m 5 --config - -w $'\n%{http_code}' "$url" 2>/dev/null
+        )" || resp=""
+        if [[ -n "$resp" ]]; then
+            code="${resp##*$'\n'}"
+            body="${resp%$'\n'*}"
+        fi
+    fi
+    printf '%s\t%s\n' "$code" "${body:0:200}"
+}
+
+# br_role_hook ANSWER_FILE -> echoes "CODE<TAB>body" from the canned file.
+# Empty/unreadable file = transport failure ("" code).
+br_role_hook() {
+    local f="$1" code="" body=""
+    if [[ -r "$f" ]]; then
+        code="$(head -n1 "$f" 2>/dev/null)" || code=""
+        body="$(tail -n +2 "$f" 2>/dev/null | head -c 200)" || body=""
+    fi
+    printf '%s\t%s\n' "$code" "$body"
+}
+
+# br_detect_node_role -> echoes master|member|standalone|unknown (exactly one
+# word); sets BR_ROLE_EVIDENCE (CSV-safe lines). Probe chain per the locked
+# design: master/buckets FIRST (200 = CM => done, the peer endpoint is not
+# probed); otherwise peer/buckets (200 = member). A license-gate body is NEVER
+# a positive role signal (definitive standalone evidence, same read as
+# br_cluster_probe). Auth wall / transport failure are inconclusive - unknown,
+# never standalone (guard precedent: 401 is NOT "not clustered").
+br_detect_node_role() {
+    local base="${BUCKET_ROLLER_CLUSTER_REST_BASE:-https://127.0.0.1:8089}"
+    local key="${BR_ROLE_SESSION_KEY:-${SESSION_KEY:-${BUCKET_ROLLER_AUTH:-}}}"
+    local m_ans="" p_ans="" m_code="" m_body="" p_code="" p_body=""
+    local m_pos=0 p_pos=0 m_wall=0 p_wall=0 role="" e
+    BR_ROLE_EVIDENCE=()
+
+    # -- probe 1: master/buckets (the CM endpoint) ---------------------------
+    if [[ -n "${BUCKET_ROLLER_ROLE_MASTER_FILE:-}" ]]; then
+        m_ans="$(br_role_hook "${BUCKET_ROLLER_ROLE_MASTER_FILE}")"
+        BR_ROLE_EVIDENCE+=("$(br_csv_safe "master probe: file-hook ${BUCKET_ROLLER_ROLE_MASTER_FILE}")")
+    else
+        m_ans="$(br_role_probe "$base/services/cluster/master/buckets?output_mode=json&count=1" "$key")"
+    fi
+    m_code="${m_ans%%$'\t'*}"; m_body="${m_ans#*$'\t'}"
+    [[ "$m_code" == "200" && "$(br_classify_probe_body "$m_body")" != "license-standalone" ]] && m_pos=1
+    [[ "$m_code" == "401" || "$m_code" == "403" ]] && m_wall=1
+    BR_ROLE_EVIDENCE+=("$(br_csv_safe "master/buckets: http=${m_code:-<no answer>} body=${m_body:0:120}")")
+
+    # -- probe 2: peer/buckets - ONLY on the fallback chain (master not 200) --
+    if [[ $m_pos -eq 1 ]]; then
+        p_code="skipped"; p_body=""
+        BR_ROLE_EVIDENCE+=("$(br_csv_safe "peer probe: skipped (master/buckets served 200)")")
+    elif [[ -n "${BUCKET_ROLLER_ROLE_PEER_FILE:-}" ]]; then
+        p_ans="$(br_role_hook "${BUCKET_ROLLER_ROLE_PEER_FILE}")"
+        p_code="${p_ans%%$'\t'*}"; p_body="${p_ans#*$'\t'}"
+        BR_ROLE_EVIDENCE+=("$(br_csv_safe "peer probe: file-hook ${BUCKET_ROLLER_ROLE_PEER_FILE}")")
+    else
+        p_ans="$(br_role_probe "$base/services/cluster/peer/buckets?output_mode=json&count=1" "$key")"
+        p_code="${p_ans%%$'\t'*}"; p_body="${p_ans#*$'\t'}"
+    fi
+    BR_ROLE_EVIDENCE+=("$(br_csv_safe "peer/buckets: http=${p_code:-<no answer>} body=${p_body:0:120}")")
+    if [[ $m_pos -eq 0 ]]; then
+        [[ "$p_code" == "200" && "$(br_classify_probe_body "$p_body")" != "license-standalone" ]] && p_pos=1
+        [[ "$p_code" == "401" || "$p_code" == "403" ]] && p_wall=1
+    fi
+
+    if [[ $m_pos -eq 1 ]]; then
+        role="master"
+    elif [[ $p_pos -eq 1 ]]; then
+        role="member"
+    elif [[ $m_wall -eq 1 || $p_wall -eq 1 ]]; then
+        role="unknown"
+    elif [[ -z "$m_code" || -z "$p_code" ]]; then
+        role="unknown"
+    else
+        role="standalone"
+    fi
+    BR_ROLE_EVIDENCE+=("$(br_csv_safe "verdict: master=${m_code:-none} peer=${p_code:-none} => ${role}")")
+    printf '%s\n' "$role"
+    return 0
+}
+
+# br_apply_role_overlay ROLE -> writes/refreshes the role-managed block in
+# $home/etc/apps/bucket_roller/local/savedsearches.conf (home = the SAME env
+# chain as br_cluster_probe). Echoes ONE summary line; rc 0 = written or
+# unchanged, rc 1 = failure (the summary line says why). Read-modify-write:
+# foreign content OUTSIDE a complete begin->end marker pair is preserved
+# byte-for-byte; the block is rewritten ONLY when the content differs (no
+# conf churn). An orphan begin marker without an end is inert (everything
+# stays foreign; the fresh block appends cleanly). Role -> disabled mapping
+# (locked): master=(placement 0, ack 1); member=(placement 1, ack 0);
+# standalone=(1, 1).
+br_apply_role_overlay() {
+    local role="${1:-}" home="" dir="" overlay="" tmp="" old="" foreign="" new="" block=""
+    local pl=0 ack=0
+    case "$role" in
+        master)     pl=0; ack=1 ;;
+        member)     pl=1; ack=0 ;;
+        standalone) pl=1; ack=1 ;;
+        *) printf 'apply failed: unknown role "%s"\n' "$role"; return 1 ;;
+    esac
+    home="${BUCKET_ROLLER_SPLUNK_HOME:-${SPLUNK_HOME:-}}"
+    if [[ -z "$home" ]]; then
+        printf 'apply failed: no splunk home resolved (BUCKET_ROLLER_SPLUNK_HOME/SPLUNK_HOME empty)\n'
+        return 1
+    fi
+    dir="$home/etc/apps/bucket_roller/local"
+    overlay="$dir/savedsearches.conf"
+    if ! mkdir -p "$dir" 2>/dev/null; then
+        printf 'apply failed: cannot create %s\n' "$dir"
+        return 1
+    fi
+    old=""
+    [[ -f "$overlay" ]] && old="$(cat "$overlay" 2>/dev/null)" || old=""
+    # foreign content: every line OUTSIDE a complete marker pair
+    foreign="$(printf '%s' "$old" | awk -v b="$BR_ROLE_MARK_BEGIN" -v e="$BR_ROLE_MARK_END" '
+        index($0, b) { inb=1; next }
+        inb { if (index($0, e)) inb=0; next }
+        { print }')"
+    block="$(printf '%s\n[bucket_roller_verification_placement]\ndisabled = %s\n[bucket_roller_verification_placement_ack]\ndisabled = %s\n%s\n' \
+        "$BR_ROLE_MARK_BEGIN" "$pl" "$ack" "$BR_ROLE_MARK_END")"
+    new="$block"
+    if [[ -n "$foreign" ]]; then
+        new="${foreign%$'\n'}"$'\n'"$block"
+    fi
+    # idempotency: compare with trailing-newline normalization ($() strips the
+    # file's trailing \n; the block always ends with one - a raw compare would
+    # rewrite on every call = conf churn, which this writer must never cause).
+    if [[ "${old%$'\n'}" == "${new%$'\n'}" ]]; then
+        printf 'unchanged (role-managed block already current for role=%s)\n' "$role"
+        return 0
+    fi
+    tmp="$(mktemp "$dir/.savedsearches.conf.role.XXXXXX" 2>/dev/null)" || {
+        printf 'apply failed: cannot create temp file in %s\n' "$dir"
+        return 1
+    }
+    if ! printf '%s' "$new" > "$tmp" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || true
+        printf 'apply failed: cannot write %s\n' "$tmp"
+        return 1
+    fi
+    chmod 0644 "$tmp" 2>/dev/null || true
+    # root-run discipline (v2.4.0 auto-chown mirror, best effort): the app runs
+    # as the splunk user; a root-created overlay must stay readable/writable
+    # for it. Never fatal.
+    if [[ "$(id -u)" -eq 0 ]] && command -v chown >/dev/null 2>&1; then
+        chown "${SPLUNK_USER:-splunk}" "$tmp" 2>/dev/null || true
+    fi
+    if ! mv -f "$tmp" "$overlay" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || true
+        printf 'apply failed: cannot move temp file onto %s\n' "$overlay"
+        return 1
+    fi
+    printf 'wrote role-managed block (placement disabled=%s; ack disabled=%s) for role=%s\n' "$pl" "$ack" "$role"
+    return 0
+}
+
+# br_role_self_configure -> the ONE call every consumer uses (CLI entry,
+# worker cycle, br_api dispatch): detect + apply. Stdout: line 1 = the role
+# word; line 2 = ONE summary/evidence line. rc 0 = ok (INCLUDING the
+# unknown fail-safe: overlay untouched), rc 1 = overlay-write failure (the
+# summary line says why; consumers WARN, never abort).
+br_role_self_configure() {
+    local role="" summary="" rc=0 e out=""
+    role="$(br_detect_node_role)"
+    if [[ "$role" == "unknown" ]]; then
+        out=""
+        for e in "${BR_ROLE_EVIDENCE[@]}"; do
+            out="${out:+$out; }$e"
+        done
+        printf 'unknown\n'
+        printf 'probe inconclusive (%s) - role-managed overlay UNTOUCHED (fail-safe); placement stanzas keep their conf defaults (disabled=1)\n' "${out:-no evidence}"
+        return 0
+    fi
+    summary="$(br_apply_role_overlay "$role")" || rc=1
+    printf '%s\n%s\n' "$role" "$summary"
+    return "$rc"
+}

@@ -228,6 +228,12 @@ webapp — or query the indexes directly
    by dbinspect copy counts / the manager, not by the rename itself.
 3. **Durable trail:** run history + renames are queryable from
    `index=bucket_roller` alone — verify once after any app replacement.
+4. **Placement proof (v3.1.0):** the placement leg is role-aware — the cluster
+   master node measures hard `peers_total` numbers; a member node proves the
+   cluster ACKNOWLEDGMENT (per-indexer replica counts are only measurable on
+   the master); a standalone node shows placement N/A and the counts leg still
+   runs. The node role is probed + re-asserted on every CLI call / worker drain /
+   UI verification dispatch. Details: README "Placement proof & cluster topology".
 
 ---
 
