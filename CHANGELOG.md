@@ -241,6 +241,29 @@ Management Record per run, and restart-lifecycle visibility.
   spacings, the '{'-collapse impossibility, per-record sourcetype landing
   (verify_count/verify_placement/verify_verdict) and the honest pending
   count.
+* **Verification proof engine: four defects that kept the counts leg from EVER
+  emitting a "match" verdict (live p1 diagnostics 2026-12-13; the fixed SPL was
+  validated END-TO-END on p1 - post_count=2, verdict=match on a real renamed
+  bucket)**: (E) the registered-target filter used `search isnotnull(vbucket)`
+  - INVALID in the search-command context on Splunk 9.4 (silently a literal
+  text term that filters EVERY row with zero errors, the SAME trap the app
+  already documents in overview.xml); all THREE stanzas (counts, placement,
+  placement_ack) now use the valid `where isnotnull(vbucket)`. (C) the counts
+  join compared dbinspect's FULL filesystem `path` against the registry's
+  basename `bucket_new` - it never matched, so post_count was always null; the
+  subsearch now extracts the dir basename (`mvindex(split(path,"/"),-1)`) and
+  br_verify.py compares the last "/"-segment (index filter + replica dedup
+  kept). (D) pre_count registers the SUM over all dirs sharing the bucket's
+  (startEpoch, endEpoch) range (br_eventcount.py by_range), but post was a
+  per-dir count - a real match flipped to a FALSE mismatch after the 30-min
+  settle grace; the subsearch is now range-symmetric (max per dir for replica
+  dedup, then `eventstats sum` over distinct dirs sharing the range) and
+  br_verify.py mirrors it. (F) a bare `dbinspect` covers the DEFAULT index
+  (main) only (official SearchReference default) - registered indexes beyond
+  main were invisible to the join; the counts subsearch AND the replication-
+  snapshot schedule now scan `index=*` (internal indexes appear; dashboards
+  can filter). Test 74 gates flipped to pin the valid forms + the validated
+  subsearch shape (and FAIL against the pre-fix text); test 87's ack gate too.
 
 ## v3.0.9
 

@@ -5057,8 +5057,11 @@ run_test "73. v3.1.0 §6/§6A seams: lifecycle NDJSON (CLI+enqueue+dry silence+a
 #      registration wins).
 #   B. STANZA text gates on savedsearches.conf: G-scope (dbinspect ONLY inside
 #      the registry-join subsearch; the placement stanza has none - it reads
-#      the master buckets REST), explicit _time before every collect, and the
-#      registered-target scope (isnotnull(vbucket) - never a guessed window).
+#      the master buckets REST), explicit _time before every collect, the
+#      VALID registered-target scope (where-isnotnull in all three stanzas,
+#      the search-isnotnull form absent everywhere - DEFECT E) and the
+#      validated counts-subsearch shape (index=* / basename join / co-range
+#      eventstats SUM - DEFECTS C/D/F).
 # ----------------------------------------------------------------------------
 test_v310_verify_logic() {
     local py="$APP_DIR/bin/br_verify.py" conf="$APP_DIR/default/savedsearches.conf"
@@ -5130,17 +5133,46 @@ exact = [{"title": BNEW, "peers": {"p": {"server_name": "idx-1"}, "q": {"server_
 if bv.placement_for_target(t, exact)["indexers_count"] != 2:
     fail("no-'~' title must fall back to exact bucket_new match")
 
-# ---- A3. post-count: max(), never sum(); path+index matched (§3.2b) --------
-dbi = [{"path": BNEW, "index": "os", "eventCount": "12"},
-       {"path": BNEW, "index": "os", "eventCount": "10"},
-       {"path": BNEW, "index": "other", "eventCount": "99"}]
+# ---- A3. post-count: basename join (C) + replica dedup max + co-range SUM
+#      (D) + index filter + honest None (§3.2b; live p1 DEFECT C/D evidence
+#      2026-12-13 - FAILS against the pre-fix full-path equality / per-dir max) --
+FULL = "/opt/splunk/var/lib/splunk/os/db/" + BNEW   # dbinspect path = FULL filesystem path
+dbi = [{"path": FULL, "index": "os", "eventCount": "12", "startEpoch": 100, "endEpoch": 200},
+       {"path": FULL, "index": "os", "eventCount": "10", "startEpoch": 100, "endEpoch": 200},
+       {"path": FULL, "index": "other", "eventCount": "99", "startEpoch": 100, "endEpoch": 200}]
 c, note = bv.post_count_for_target(t, dbi)
 if c != 12 or note is not None:
-    fail("post_count must be max() over matching rows, never sum(): got %r" % c)
-c, note = bv.post_count_for_target({"bucket_new": "db_1796922611_1600000200_2_" + GUID,
-                                    "index": "nope"}, dbi)
+    fail("replica dup rows must dedup via max() (never sum copies) + index filter: got %r" % c)
+# basename match BOTH ways: a FULL-path row matches the basename registry key (C fix)
+c, _ = bv.post_count_for_target(t, [{"path": BNEW, "index": "os", "eventCount": "7",
+                                     "startEpoch": 1, "endEpoch": 2}])
+if c != 7:
+    fail("basename-only row must match too: %r" % c)
+# co-range SUM (D fix): distinct dirs sharing (index, range) SUM - pre_count is
+# registered as the co-range sum, so a per-dir post flips match -> FALSE mismatch
+dbi2 = [
+    {"path": "/x/db/a_GUID", "index": "os", "eventCount": "3", "startEpoch": 10, "endEpoch": 20},
+    {"path": "/x/db/a_GUID", "index": "os", "eventCount": "5", "startEpoch": 10, "endEpoch": 20},   # replica
+    {"path": "/y/db/b_GUID", "index": "os", "eventCount": "4", "startEpoch": 10, "endEpoch": 20},   # co-range
+    {"path": "/z/db/c_GUID", "index": "os", "eventCount": "50", "startEpoch": 90, "endEpoch": 99},  # other range
+    {"path": "/w/db/a_GUID", "index": "other", "eventCount": "77", "startEpoch": 10, "endEpoch": 20},  # other index
+]
+c, note = bv.post_count_for_target({"bucket_new": "a_GUID", "index": "os"}, dbi2)
+if c != 9 or note is not None:
+    fail("co-range sum must be max-per-dir (5) + co-range dir (4) = 9 (other ranges/indexes excluded): got %r" % c)
+# missing dir -> honest None + note
+c, note = bv.post_count_for_target({"bucket_new": "gone_GUID", "index": "os"}, dbi2)
 if c is not None or not note:
     fail("invisible bucket must be honest None + note: %r %r" % (c, note))
+# index filter respected: the same basename in ANOTHER index is not own
+c, note = bv.post_count_for_target({"bucket_new": "a_GUID", "index": "nope"}, dbi2)
+if c is not None or not note:
+    fail("index filter must exclude other-index rows: %r %r" % (c, note))
+# legacy fixture shape (no range fields) keeps the dedup-max semantics
+c, note = bv.post_count_for_target(t, [{"path": BNEW, "index": "os", "eventCount": "12"},
+                                       {"path": BNEW, "index": "os", "eventCount": "10"}])
+if c != 12 or note is not None:
+    fail("range-less rows must still dedup via max: got %r" % c)
 
 # ---- A4. registry: audit-envelope NDJSON, verify_target only, latest wins --
 reg = NOW - 120
@@ -5194,18 +5226,45 @@ if "| dbinspect" in stripped:
     fail("counts stanza: dbinspect OUTSIDE the join subsearch (G-scope violation)")
 if "join type=left vindex vbucket [ | dbinspect" not in counts:
     fail("counts stanza: dbinspect must sit inside the registry-join subsearch")
-# registered-target scope: both stanzas check REGISTERED verify_target records
-# (isnotnull(vbucket) after the spath extraction) - never a guessed window.
-for name, st in (("counts", counts), ("placement", placement)):
-    if "search isnotnull(vbucket)" not in st:
-        fail("%s stanza lacks the registered-target scope (isnotnull(vbucket))" % name)
+# registered-target scope: ALL THREE stanzas check REGISTERED verify_target
+# records (where-isnotnull(vbucket) after the spath extraction) - never a
+# guessed window. DEFECT E (live p1 2026-12-13): 'search isnotnull(f)' is
+# INVALID in the search-command context on Splunk 9.4 - silently a literal
+# text term that filters EVERY row with zero errors (the SAME trap is
+# documented in default/data/ui/views/overview.xml); the VALID form is
+# 'where isnotnull(f)'. FAILS against the pre-fix stanza text.
+for name, st in (("counts", counts), ("placement", placement),
+                 ("placement_ack", stanzas.get("bucket_roller_verification_placement_ack", ""))):
+    if "where isnotnull(vbucket)" not in st:
+        fail("%s stanza lacks the VALID registered-target scope (where isnotnull(vbucket) - search isnotnull is a dead literal on 9.4)" % name)
+if "search isnotnull(" in text:
+    fail("savedsearches.conf still carries the INVALID 'search isnotnull(' form somewhere")
+# DEFECT C/D/F (live p1 2026-12-13): the counts subsearch must (C) extract the
+# dir BASENAME (dbinspect path is a FULL filesystem path), (D) be range-
+# symmetric with pre_count (max per dir [replica dedup] then eventstats SUM
+# over distinct dirs sharing (index, startEpoch, endEpoch)), and (F) scan
+# index=* (a BARE dbinspect covers the DEFAULT index main only). The exact
+# shape was validated end-to-end on p1 (post_count=2, verdict=match).
+for pin in ('dbinspect index=*',
+            'eval vbucket=mvindex(split(path,"/"),-1)',
+            'stats max(db_count) as own_count by index, vbucket, startEpoch, endEpoch',
+            'eventstats sum(own_count) as post_count by index, startEpoch, endEpoch',
+            'stats max(post_count) as post_count by index, vbucket'):
+    if pin not in counts:
+        fail("counts subsearch missing the validated shape pin: %s" % pin)
+if "rename path as vbucket" in counts:
+    fail("counts subsearch still joins on the FULL dbinspect path (DEFECT C regression)")
+# DEFECT F on the snapshot stanza too: per-index intent => index=* scope
+m = re.search(r"^\[bucket_roller_replication_snapshot\]\n((?:[^\n]+\n?)*)", text, re.M)
+if not m or "| dbinspect index=*" not in m.group(1):
+    fail("replication_snapshot stanza must scan dbinspect index=* (bare = main only, DEFECT F)")
 if "threshold=2" not in placement:
     fail("placement stanza must carry the >= 2 indexers threshold")
 print("ok")
 PYEOF
 }
 
-run_test "74. v3.1.0 §7.3 verification logic: verdict math (match/mismatch/pending/grace/in-flight) + master-REST placement parse (spike shape) + post-count max-never-sum + registry envelope NDJSON + stanza G-scope/explicit-_time/registered-target gates" test_v310_verify_logic
+run_test "74. v3.1.0 §7.3 verification logic: verdict math (match/mismatch/pending/grace/in-flight) + master-REST placement parse (spike shape) + post-count basename join (C) + replica dedup max + co-range SUM (D) + index filter + registry envelope NDJSON + stanza gates: where-isnotnull x3 / no search-isnotnull (E), counts subsearch index=*+basename+eventstats-SUM shape / snapshot index=* (F), G-scope/explicit-_time" test_v310_verify_logic
 
 # ----------------------------------------------------------------------------
 # Test 75: v3.1.0 §7.1/§7.2 delivery sub-suite (tests/test-delivery-v310.sh,
@@ -6298,9 +6357,15 @@ import re, sys
 conf = sys.argv[1]
 # Known-good SPL commands (the vocabulary these stanzas actually use + the
 # spec allowlist). First-token-of-segment check only: deterministic.
+# v3.1.0 round-2 verification fixes (live p1 2026-12-13): 'where' is the VALID
+# registered-target filter (search isnotnull is a dead literal on 9.4 - DEFECT E)
+# and 'eventstats' aggregates the co-range post_count sum (DEFECT D). Both are
+# real documented commands (SearchReference: where-command, eventstats-command);
+# the fixed stanza shape was validated end-to-end on p1.
 ALLOW = {"search", "spath", "eval", "fields", "sort", "dedup", "join",
          "dbinspect", "stats", "rename", "tonumber", "case", "isnull", "now",
-         "collect", "rest", "mvindex", "split", "upper", "foreach"}
+         "collect", "rest", "mvindex", "split", "upper", "foreach",
+         "where", "eventstats"}
 text = open(conf).read()
 # all three verification stanzas must exist (counts + placement + placement_ack;
 # the */5 cron + UI dispatch run them)
@@ -6772,9 +6837,13 @@ if "join type=left vindex vguid vgen" not in s:
     raise SystemExit('ack stanza must join on vindex vguid vgen (component-wise title match)')
 if "mvindex(split(title, \"~\"), 0)" not in s or "upper(mvindex(split(title, \"~\"), 2))" not in s:
     raise SystemExit('ack stanza title parsing must mirror the proven shape (index / GUID components)')
-# registered-target scope (never a guessed window) + dedup + explicit _time
-if "search isnotnull(vbucket)" not in s or "| dedup vbucket" not in s:
-    raise SystemExit('ack stanza lacks the registered-target scope (isnotnull/dedup)')
+# registered-target scope (never a guessed window) + dedup + explicit _time.
+# DEFECT E (live p1 2026-12-13): the search-command isnotnull form is INVALID
+# on Splunk 9.4 (dead literal -> filters EVERY row); the VALID form is where.
+if "where isnotnull(vbucket)" not in s or "| dedup vbucket" not in s:
+    raise SystemExit('ack stanza lacks the VALID registered-target scope (where-isnotnull/dedup)')
+if "search isnotnull(" in s:
+    raise SystemExit('ack stanza carries the INVALID search-isnotnull form (DEFECT E regression)')
 if "eval _time=now() | collect index=bucket_roller_snapshot sourcetype=bucket_roller:verify_placement" not in s:
     raise SystemExit('ack stanza must stamp _time=now() and collect with sourcetype bucket_roller:verify_placement (SAME as the master variant - the UI reads both uniformly)')
 # honest member-mode fields: ack boolean + pass-through state + NULL placement

@@ -209,24 +209,59 @@ def placement_for_target(target, master_rows):
 
 
 def post_count_for_target(target, dbinspect_rows):
-    """verify_count leg: dbinspect rows of the REGISTERED index, matched by
-    path (the dir name). Replica copies carry the same eventCount - max(),
-    never sum() (same rule as the v2.2.0 snapshot stanza). None when the
-    bucket is not visible on this node (honest)."""
-    counts = []
-    for row in dbinspect_rows:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("path") or "") != target["bucket_new"]:
-            continue
-        if target.get("index") and str(row.get("index") or "") != str(target["index"]):
-            continue
-        c = _to_int(row.get("eventCount"))
-        if c is not None:
-            counts.append(c)
-    if not counts:
+    """verify_count leg (live p1 DEFECT C/D fix 2026-12-13 - mirrors the
+    stanza subsearch shape in savedsearches.conf):
+
+    * join key = dir BASENAME: dbinspect 'path' is the FULL filesystem path
+      while the registry bucket_new is a basename - compare the last "/"
+      segment (the old full-path equality never matched -> post_count was
+      always None -> verdicts stuck pending).
+    * RANGE-SYMMETRIC with pre_count: pre registers the SUM over all dirs
+      sharing the bucket's (startEpoch, endEpoch) range (br_eventcount.py
+      by_range), so post = max(eventCount) per dir [replica dedup - NEVER sum
+      copies, same rule as the v2.2.0 snapshot stanza] then SUM over the
+      DISTINCT dirs sharing (index, range); a per-dir post vs a co-range-sum
+      pre flipped real matches to FALSE mismatches after the settle grace.
+    * index filter kept: only rows of the REGISTERED index count.
+
+    None when the bucket is not visible on this node (honest)."""
+    idx = str(target.get("index")) if target.get("index") else None
+    bnew = str(target.get("bucket_new") or "")
+
+    def _basename(path):
+        p = str(path or "")
+        return p.rsplit("/", 1)[-1] if p else ""
+
+    def _in_scope(row):
+        return (isinstance(row, dict) and _basename(row.get("path"))
+                and (idx is None or str(row.get("index") or "") == idx))
+
+    own = [r for r in dbinspect_rows
+           if _in_scope(r) and _basename(r.get("path")) == bnew]
+    if not own:
         return None, "bucket dir not present in this node's dbinspect (not visible here)"
-    return max(counts), None
+    # stats max(db_count) by index, vbucket, startEpoch, endEpoch  (replica dedup)
+    dir_max = {}
+    for r in dbinspect_rows:
+        if not _in_scope(r):
+            continue
+        c = _to_int(r.get("eventCount"))
+        if c is None:
+            continue
+        key = (r.get("startEpoch"), r.get("endEpoch"), _basename(r.get("path")))
+        if key not in dir_max or c > dir_max[key]:
+            dir_max[key] = c
+    # eventstats sum(own_count) by index, startEpoch, endEpoch  (co-range SUM)
+    range_sums = {}
+    for (se, ee, _dir), c in dir_max.items():
+        range_sums[(se, ee)] = range_sums.get((se, ee), 0) + c
+    # stats max(post_count) by index, vbucket  (max over the dir's own ranges)
+    sums = [range_sums[(r.get("startEpoch"), r.get("endEpoch"))]
+            for r in own
+            if (r.get("startEpoch"), r.get("endEpoch")) in range_sums]
+    if not sums:
+        return None, "bucket dir not present in this node's dbinspect (not visible here)"
+    return max(sums), None
 
 
 def target_age_min(target, now=None):
