@@ -380,6 +380,7 @@ Management base override: `BUCKET_ROLLER_MGMT_REST_BASE` (default
 | `--test-buckets N` | `BUCKET_ROLLER_TEST_BUCKETS` | `test_buckets` | `3` | Warm-bucket cycles to produce in test mode |
 | `--test-events M` | `BUCKET_ROLLER_TEST_EVENTS` | `test_events` | `200` | Synthetic events per cycle (`sourcetype=bucket_roller:testdata`) |
 | `--cleanup-fixtures` | `BUCKET_ROLLER_CLEANUP_FIXTURES` | `cleanup_fixtures` | off | Delete the recorded test-mode fixture dirs (local manifest) via a verified stop window; optional `-i` scoping; loud banner + `type yes`; never creates/removes indexes; mutually exclusive with `--test-mode` |
+| `--drain-spool` | — | — | off | v3.1.0 delivery-only maintenance path: re-deliver the records stuck in the durable spool (audit + snapshot streams) through the in-run drain chain (confirm-before-truncate; no migration, no splunkd restart, no renames); takes the migration lock (fails fast if a live run holds it); prints an honest delivered/kept tally. Recovery after a restart killed the cached session: `splunk login` as the service user, then this |
 | `-m, --multi` | `BUCKET_ROLLER_MULTI` | `multi` | off | Multi-select mode |
 | `--no-color` | — (`NO_COLOR` honored) | — | off | Disable colored console output |
 | `--print-app-dir` | — | — | — | Print the resolved app dir (APP_ROOT) and exit (`--print-tool-dir` alias kept; support/debug) |

@@ -198,6 +198,49 @@ Management Record per run, and restart-lifecycle visibility.
   idempotency/foreign-preservation/fail-safe, conf shape incl. the one-`rest`
   rf pin, member/standalone UI rendering + br_api pass-through; all fail
   against the pre-change code).
+* **Post-restart delivery gap: standalone `--drain-spool` maintenance path
+  (live p1 rehearsal 2, 2026-12-13)**: a REAL run's OWN splunkd restart kills
+  the cached CLI session token, so the run's post-restart drains hit the 401
+  auth wall - and stuck records had NO re-delivery trigger (the worker is
+  one-shot and drains only the job queue), which starved the whole proof
+  pipeline (zero verify_target registrations -> zero proof records -> empty
+  Proofs UI). The CLI grows `--drain-spool`: a one-shot DELIVERY-ONLY path
+  (no migration, no splunkd restart, no renames, no index selection) that
+  runs the exact in-run drain chain - confirm pass + HEC drain + BOTH oneshot
+  drains (audit + snapshot streams) - reusing their confirm-before-truncate
+  semantics, taking the migration lock (fails fast if a live run holds it)
+  and printing an honest tally (delivered/kept + spool paths). Recovery is
+  now: refresh the service user's session (`splunk login`), then
+  `bucket-roller --drain-spool` - no restart involved. The auth-wall WARN and
+  the run_end notes name the EXACT stuck count + that remedy (the old "re-run
+  later" guidance could not close the gap: a later run restarts splunkd again
+  and re-kills the session before its drain); `--auth` threading remains the
+  documented alternative. The Setup UI gains a "spool pending" row (br_api
+  additive `spool` key) naming the stuck count and the recovery. Test 89
+  pins flag existence, delivery-only, drain-chain reuse, tally honesty, lock
+  fail-fast and the WARN remedy; test 90 covers the UI visibility seam.
+* **F-SOURCETYPE fix: verify/snapshot records landed with `_sourcetype='{'`
+  (live p1 evidence 2026-12-13: 9 spaced-envelope records in
+  bucket_roller_snapshot)**: br_verify.py's envelope() emits SPACED
+  json.dumps (`"key": "value"`) while the CLI's envelope parsers assumed the
+  compact build_hec_json shape (`"key":"value"`). The compact-only prefix
+  strip failed on spaced lines and the `${v%%\"*}` follow-up then collapsed
+  the WHOLE line to `{` (the prefix before the first quote) - the equality
+  guard could no longer detect the failure, so records went out with
+  `_sourcetype='{'` (blinding every sourcetype-filtered Proofs query) and
+  their event_key/index/sourcetype parsed as `{` too (confirmations could
+  never succeed). All five parse sites (verify_run's sourcetype/event_key,
+  both spool drains' key extraction, confirm_spool_lines' group
+  index/sourcetype) now use one spacing-tolerant `json_field_first` helper
+  (first-occurrence semantics kept: the top-level `index` still wins over
+  `event{}`'s), and confirm_landed_keys matches the landed event_key in BOTH
+  JSON spacings. The envelope `_raw` shape is unchanged (spaced producers
+  stay valid); `/services/data/inputs/oneshot` (br_api publish_snapshot) was
+  verified against the Splunk REST input reference as a REAL endpoint with
+  correct form-encoding - not part of the defect. Test 90 pins both
+  spacings, the '{'-collapse impossibility, per-record sourcetype landing
+  (verify_count/verify_placement/verify_verdict) and the honest pending
+  count.
 
 ## v3.0.9
 

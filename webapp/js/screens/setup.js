@@ -136,6 +136,16 @@
         ["cluster guard", d.guard.mode + " — " + d.guard.detail, d.guard.mode === "standalone" ? "warnv" : ""],
         ["cadence", "normal · auto roll-wait 10 s (CLI default)", ""],
         ["event ingestion", "best-effort · spooled while Splunk is stopped", ""],
+        // v3.1.0 delivery-gap fix: stuck-spool visibility. A REAL run's own
+        // restart can kill the cached session -> post-restart drains hit the
+        // 401 wall and records wait here. Name the count + the restart-free
+        // recovery (refresh session + bucket-roller --drain-spool). "—" when
+        // the server predates the spool key (never a fabricated 0).
+        ["spool pending",
+          d.spool ? (d.spool.pending > 0
+            ? d.spool.pending + " records awaiting delivery (session expired after a restart?) — refresh session (splunk login) + run bucket-roller --drain-spool"
+            : "0 — nothing stuck") : "—",
+          (d.spool && d.spool.pending > 0) ? "warnv" : ""],
         ["splunk_home", (d.host.splunk_home || "-") + " — resolved via the shared chain (app-relative / env / splunkd; never assumed)", ""],
         ["snapshot index", "bucket_roller_snapshot · scheduled 10 min", ""]
       ]

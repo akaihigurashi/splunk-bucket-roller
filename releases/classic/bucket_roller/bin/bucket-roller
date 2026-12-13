@@ -307,9 +307,16 @@ on_exit() {
         # landings only; the trap path runs no confirmation pass (fast exit),
         # so every spooled record reports as index_unconfirmed= and stays in
         # the durable spool (a later run re-delivers + confirms).
-        local unconf=${#PENDING_KEYS[@]} unconf_tok=""
+        local unconf=${#PENDING_KEYS[@]} unconf_tok="" stuck stuck_tok=""
         (( unconf > 0 )) && unconf_tok=" index_unconfirmed=${unconf}"
-        log INFO run_end "run finished with exit status ${status}; run_id=${RUN_ID}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${unconf_tok}; spooled records stay in the durable spool and re-deliver on a later run"
+        # v3.1.0 delivery-gap fix: the old "re-deliver on a later run" note was
+        # misleading after a restart killed the session (a later run's OWN
+        # restart re-kills it before its drain). Name the restart-free remedy -
+        # but ONLY when records are actually stuck (same conditional shape as
+        # main's run_end tokens: a clean exit stays a clean line).
+        stuck="$(spool_pending_count)"
+        (( stuck > 0 )) && stuck_tok=" spool_pending=${stuck}; remedy: refresh the service user's session (splunk login) then run 'bucket-roller --drain-spool' to deliver WITHOUT another migration/restart"
+        log INFO run_end "run finished with exit status ${status}; run_id=${RUN_ID}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${unconf_tok}${stuck_tok}"
     fi
     if [[ -n "$RUN_ID" && "$DRY_RUN" -eq 1 && "${RUN_END_LOGGED:-0}" -eq 0 ]]; then
         # v2.6.0 tile fix: dry-run run_end MUST carry a legacy count too, or the
@@ -479,7 +486,14 @@ dispatch_payload() {
     # cached-session refresh; later runs auto-load it and the spool drains.
     if [[ "${ONESHOT_AUTH_WALL:-0}" -eq 1 && "$AUTH_WALL_WARNED" -eq 0 ]]; then
         AUTH_WALL_WARNED=1
-        log WARN oneshot_error "oneshot delivery refused (action=${action}): the keyed REST channel AND 'splunk add oneshot' both answer 401/403 (enterprise auth wall). Records spool to ${ONESHOT_SPOOL_DIR:-<spool disabled>} (they drain on a later successful run); the local log remains source of truth. Single remedy - refresh the service user's cached session once, then re-run (this spool drains; later runs auto-load the session, no further steps): su - ${SPLUNK_USER} -c '${SPLUNK_HOME:-<splunk-home>}/bin/splunk login'  (--auth KEY remains available for operators who prefer threading it.)"
+        # v3.1.0 delivery-gap fix (rehearsal 2, p1 2026-12-13): name the EXACT
+        # stuck count + the restart-free remedy. "Re-run" alone does NOT close
+        # the gap: a later migration run restarts splunkd AGAIN and re-kills
+        # the cached session before its own drain - the honest recovery is
+        # login + --drain-spool (a delivery-only path, no restart involved).
+        local stuck
+        stuck="$(spool_pending_count)"
+        log WARN oneshot_error "oneshot delivery refused (action=${action}): the keyed REST channel AND 'splunk add oneshot' both answer 401/403 (enterprise auth wall). ${stuck} record(s) are stuck in the durable spool at ${ONESHOT_SPOOL_DIR:-<spool disabled>}; the local log remains source of truth. Remedy - refresh the service user's cached session (su - ${SPLUNK_USER} -c '${SPLUNK_HOME:-<splunk-home>}/bin/splunk login') (--auth KEY remains available for operators who prefer threading it), then run 'bucket-roller --drain-spool' to deliver the ${stuck} stuck record(s) WITHOUT another migration/restart (re-running a migration would restart splunkd again and re-kill the session before its drain)."
     fi
 
     # (3) pending read-back confirmation (§1.2): confirm_pending_records turns
@@ -527,6 +541,26 @@ lifecycle_transition() {
     log INFO "$action" "lifecycle state=${state}${detail:+; ${detail}}"
 }
 
+# json_field_first LINE FIELD -> echo the value of the FIRST "FIELD": "value"
+# occurrence, tolerating BOTH JSON spacings: the compact build_hec_json/worker
+# envelopes ("field":"value") AND spaced json.dumps producers (br_verify.py's
+# envelope(), br_api.py's publish_snapshot lines: "field": "value"). v3.1.0
+# F-SOURCETYPE fix (live p1 evidence 2026-12-13): the old compact-only
+# prefix-strip FAILED on spaced lines and the follow-up ${v%%\"*} then
+# collapsed the WHOLE line to '{' (the prefix before the first quote) - an
+# equality guard could no longer detect the failure, so verify records landed
+# with _sourcetype='{' and their keys/index/sourcetype parsed as '{'. Empty
+# output = field absent (callers keep their documented defensive fallback).
+# Leftmost match = first occurrence, matching the old shortest-prefix
+# semantics (the envelope's top-level "index" wins over event{}'s).
+json_field_first() {
+    local line="$1" field="$2" re=""
+    [[ -n "$line" && -n "$field" ]] || return 0
+    re="\"${field}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\""
+    if [[ "$line" =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+    return 0
+}
+
 # v3.1.0 §3.6: ONE-SHOT VERIFICATION PASS (CLI `bucket-roller --verify [index=...]`).
 # Same logic as the scheduled stanzas, manual trigger, AUDITED LIKE EVERY ACTION:
 # br_verify.py computes the three record kinds from the registered verify_target
@@ -568,11 +602,13 @@ verify_run() {
     # complete envelope (time/host/index/source/sourcetype/event{...event_key}).
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
-        st="${line#*\"sourcetype\":\"}"; st="${st%%\"*}"
-        [[ "$st" == "$line" ]] && st="bucket_roller:verify"   # no marker (defensive)
+        # F-SOURCETYPE fix: spacing-tolerant parse - br_verify.py's envelopes
+        # are spaced json.dumps; the old compact-only strip collapsed them to
+        # '{' (see json_field_first). Defensive fallback unchanged.
+        st="$(json_field_first "$line" sourcetype)"
+        [[ -n "$st" ]] || st="bucket_roller:verify"   # no marker (defensive)
         tidx="$SNAPSHOT_INDEX"   # §3.2c documented choice: snapshot index family
-        key="${line#*\"event_key\":\"}"; key="${key%%\"*}"
-        [[ "$key" == "$line" ]] && key=""   # no event_key marker (defensive)
+        key="$(json_field_first "$line" event_key)"   # empty when absent (defensive)
         dispatch_payload "$line" "$tidx" "$st" "$key" "${st##*:}"
         verdicts_seen=$((verdicts_seen + 1))
     done < "$out"
@@ -591,6 +627,56 @@ verify_run() {
     record_dispatch INFO verify_run "" "" "" "one-shot verification pass complete; ${tally_line}; verdicts in ${SNAPSHOT_INDEX} (sourcetypes bucket_roller:verify_placement|verify_count|verify_verdict); unconfirmed records drain on a later run (durable spool)"
     echo "verification pass complete: ${tally_line}"
     echo "proofs land in index=${SNAPSHOT_INDEX}: verify_placement (>=2 indexers), verify_count + verify_verdict (pre vs post, match|mismatch|pending)"
+    return 0
+}
+
+# v3.1.0 POST-RESTART DELIVERY-GAP fix (rehearsal 2, p1 2026-12-13): standalone
+# spool-drain MAINTENANCE path (`bucket-roller --drain-spool`). A REAL run's
+# OWN splunkd restart kills the cached CLI session token, so the run's
+# post-restart drains hit the 401 auth wall - and there was NO standalone
+# re-delivery trigger (the worker is one-shot and drains only the JOB QUEUE;
+# its send_hec delivers worker events only). Recovery contract: refresh the
+# service user's session (`splunk login`), then run this - it executes the
+# EXACT in-run delivery chain (confirm pass + hec drain + BOTH oneshot drains)
+# with NO migration, NO splunkd restart, NO rename, NO index selection. It
+# reuses the drain functions and their confirm-before-truncate semantics
+# (durability and the at-least-once/event_key guarantee unchanged), RESPECTS
+# the migration lock (fail-fast, never races a live run) and prints an honest
+# tally: delivered N / kept M with the spool paths. The role-probe/overlay leg
+# already ran for this command like every top-level one (never fatal); the
+# drain itself changes NO conf.
+drain_spool_standalone() {
+    local pend_before pend_after kept_audit kept_snap kept_hec dir
+    dir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}"
+    echo "spool drain (one-shot maintenance path; DELIVERY ONLY - no migration, no splunkd restart, no renames)"
+    # Lock: acquire_lock fails fast (loud, honest) when a live run holds the
+    # migration lock - the drain must never race one.
+    acquire_lock
+    pend_before="$(spool_pending_count)"
+    echo "pending spool records before drain: ${pend_before}"
+    # The in-run chain verbatim: the confirm pass first (it also confirms any
+    # record THIS process spooled on the way here, e.g. the role-cycle audit
+    # line), then re-POST + confirm-before-truncate per spool file. The drain's
+    # own log actions are recursion-guarded (oneshot_spool/hec_spool), so a
+    # drain can never regenerate its own spool.
+    confirm_pending_records
+    hec_spool_drain
+    oneshot_spool_drain
+    oneshot_spool_drain "$dir/oneshot_snapshot.ndjson" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
+    # Honest tally: confirmed = delivered (§1.3); kept = what the spool still
+    # holds per file (the durable promise - never a fabricated 0).
+    pend_after="$(spool_pending_count)"
+    kept_audit="$(spool_file_lines "$dir/oneshot.ndjson")"
+    kept_snap="$(spool_file_lines "$dir/oneshot_snapshot.ndjson")"
+    kept_hec=0
+    if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" && -n "${HEC_SPOOL_DIR:-}" ]]; then
+        kept_hec="$(spool_file_lines "${HEC_SPOOL_DIR}/events.ndjson")"
+    fi
+    echo "spool drain tally: delivered=${DELIVERED_COUNT} (read-back confirmed this pass) kept=${pend_after} (audit=${kept_audit} snapshot=${kept_snap} hec=${kept_hec})"
+    echo "spool paths: ${dir}/oneshot.ndjson + ${dir}/oneshot_snapshot.ndjson"
+    if [[ "$pend_after" -gt 0 ]]; then
+        echo "${pend_after} record(s) stay durable: refresh the service user's session (splunk login) and re-run --drain-spool; a later migration run re-delivers them too."
+    fi
     return 0
 }
 
@@ -1000,8 +1086,7 @@ hec_spool_drain() {
         total=$((total + 1))
         if hec_curl_post "$line" "$url" 10; then
             reposted=$((reposted + 1))
-            key="${line#*\"event_key\":\"}"; key="${key%%\"*}"
-            [[ "$key" == "$line" ]] && key=""   # no event_key marker (legacy line)
+            key="$(json_field_first "$line" event_key)"   # spacing-tolerant (F-SOURCETYPE fix)
             [[ -n "$key" ]] && drained_keys+=("$key")
         fi
     done < "$file"
@@ -1091,10 +1176,15 @@ confirm_spool_lines() {
     # the group's index/sourcetype come from the FIRST spool line (the stream
     # is single-family by construction: one file per index/sourcetype target)
     line="$(grep -m1 '"event_key"' "$file" 2>/dev/null)" || line=""
-    idx="${line#*\"index\":\"}"; idx="${idx%%\"*}"
-    st="${line#*\"sourcetype\":\"}"; st="${st%%\"*}"
-    [[ "$idx" == "$line" ]] && idx="${HEC_INDEX:-bucket_roller}"
-    [[ "$st" == "$line" ]] && st="bucket_roller:cli"
+    # spacing-tolerant parse (F-SOURCETYPE fix): a SPACED json.dumps envelope
+    # collapsed the old compact-only strip to '{' - the group's index/
+    # sourcetype became '{', no confirmation could ever succeed and confirmed
+    # lines never left the spool. json_field_first keeps BOTH producers'
+    # envelopes parseable; empty -> the documented family defaults.
+    idx="$(json_field_first "$line" index)"
+    st="$(json_field_first "$line" sourcetype)"
+    [[ -n "$idx" ]] || idx="${HEC_INDEX:-bucket_roller}"
+    [[ -n "$st" ]] || st="bucket_roller:cli"
     landed="$(confirm_landed_keys "$idx" "$st" "${keys[@]}")" || return 1
     [[ -n "$landed" ]] || return 1
     while IFS= read -r key; do
@@ -1181,11 +1271,15 @@ confirm_landed_keys() {
         found_any=1
         for k in "${chunk_keys[@]}"; do
             # envelope-literal match ONLY: the landed record's _raw carries
-            # "event_key":"K" in every delivery shape (oneshot/receivers keep
+            # the event_key in every delivery shape (oneshot/receivers keep
             # the whole line; HEC may flatten - the event{} object still holds
             # the key). A bare substring match could false-positive on an
-            # error message echoing the search string.
-            if [[ "$resp" == *"\"event_key\":\"${k}\""* ]]; then
+            # error message echoing the search string. BOTH JSON spacings are
+            # matched (F-SOURCETYPE fix): compact build_hec_json/worker
+            # envelopes AND spaced json.dumps producers (br_verify.py) - a
+            # spaced record that DID land must still confirm, or confirm-
+            # before-truncate would keep it in the spool forever.
+            if [[ "$resp" == *"\"event_key\":\"${k}\""* || "$resp" == *"\"event_key\": \"${k}\""* ]]; then
                 printf '%s\n' "$k"
             fi
         done
@@ -1260,7 +1354,7 @@ confirm_window_end() {
     confirm_pending_records
     REC_UNCONFIRMED=${#PENDING_KEYS[@]}
     if [[ "$REC_UNCONFIRMED" -gt 0 ]]; then
-        log WARN oneshot_spool "window ended with ${REC_UNCONFIRMED} record(s) NOT read-back confirmed (they stay in the durable spool and re-deliver on a later run; the local log remains source of truth)"
+        log WARN oneshot_spool "window ended with ${REC_UNCONFIRMED} record(s) NOT read-back confirmed (they stay in the durable spool; if a restart killed the session, refresh it (splunk login) and run 'bucket-roller --drain-spool' to deliver WITHOUT another migration/restart - a later run re-delivers too; the local log remains source of truth)"
     fi
     printf '%d\n' "$REC_UNCONFIRMED"
 }
@@ -2698,6 +2792,18 @@ Options:
                             exclusive with --test-mode. Combine with --dry-run
                             to print the deletion plan only. NEVER creates
                             indexes.
+      --drain-spool        v3.1.0 delivery-only maintenance path: re-deliver
+                            the records stuck in the durable spool (audit +
+                            snapshot streams) through the exact in-run drain
+                            chain - confirm-before-truncate semantics, NO
+                            migration, NO splunkd restart, NO renames, NO
+                            index selection. Takes the migration lock (fails
+                            fast if a live run holds it) and prints an honest
+                            tally (delivered/kept + spool paths). Recovery
+                            after a run's restart killed the cached session:
+                            refresh the service user's session (splunk login)
+                            first, then this - delivers WITHOUT another
+                            migration/restart.
       --test-buckets N     Warm-bucket cycles to produce in test mode
                             (default: 3).
       --test-events M      Synthetic events per cycle in test mode
@@ -2773,6 +2879,7 @@ parse_args() {
     FLAG_CLEANUP_FIXTURES=""
     FLAG_I_KNOW_STANDALONE=""
     FLAG_VERIFY="" FLAG_VERIFY_INDEX=""
+    FLAG_DRAIN_SPOOL=""
     CONFIG_FILE_GIVEN=""
     declare -ga FLAG_INDEX_LIST=() FLAG_EXCLUDE_LIST=()
 
@@ -2817,6 +2924,9 @@ parse_args() {
                                    FLAG_VERIFY_INDEX="${2#index=}"; shift
                                fi ;;
             --verify=*)        FLAG_VERIFY=1; FLAG_VERIFY_INDEX="${1#--verify=}" ;;
+            # v3.1.0 delivery-gap fix: standalone spool-drain MAINTENANCE path
+            # (delivery only - no migration, no splunkd restart).
+            --drain-spool)     FLAG_DRAIN_SPOOL=1 ;;
             --i-know-standalone) FLAG_I_KNOW_STANDALONE=1 ;;
             --force)           FLAG_FORCE=1 ;;
             --test-mode)      FLAG_TEST_MODE=1 ;;
@@ -3051,6 +3161,33 @@ oneshot_ingest() {
     return 1
 }
 
+# spool_file_lines FILE -> echo the number of NON-EMPTY lines (0 when the file
+# is absent). The spool is line-based NDJSON; every producer writes one record
+# per line, so this is the honest pending-record count.
+spool_file_lines() {
+    local f="$1" n=""
+    [[ -f "$f" ]] || { printf '0\n'; return 0; }
+    n="$(grep -c '[^[:space:]]' "$f" 2>/dev/null)" || n=0   # grep rc=1 on zero matches
+    [[ "$n" =~ ^[0-9]+$ ]] || n=0
+    printf '%s\n' "$n"
+}
+
+# spool_pending_count -> echo the TOTAL pending (undelivered) record lines
+# across ALL durable spool files: the oneshot audit stream (oneshot.ndjson) +
+# the snapshot inventory (oneshot_snapshot.ndjson) - the zero-config delivery
+# path - plus the HEC spool (events.ndjson) when HEC is configured. This is
+# the honest "stuck records" count behind the recovery guidance (auth-wall
+# WARN, run_end note, --drain-spool tally, br_api/UI spool_pending).
+spool_pending_count() {
+    local dir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}" n=0
+    n=$((n + $(spool_file_lines "$dir/oneshot.ndjson")))
+    n=$((n + $(spool_file_lines "$dir/oneshot_snapshot.ndjson")))
+    if [[ -n "${HEC_URL:-}" && -n "${HEC_TOKEN:-}" && -n "${HEC_SPOOL_DIR:-}" ]]; then
+        n=$((n + $(spool_file_lines "${HEC_SPOOL_DIR}/events.ndjson")))
+    fi
+    printf '%d\n' "$n"
+}
+
 # oneshot_spool_append PAYLOAD [SPOOL_SUFFIX] -> append one event JSON line to
 # the oneshot spool (v3.0.6 default: the DURABLE $SPLUNK_HOME/var/lib/...
 # root - a cluster-bundle push overwrites the app dir, the spool must not die
@@ -3104,8 +3241,7 @@ oneshot_spool_drain() {
         printf '%s\n' "$line" > "$tmpfile" 2>/dev/null || true
         if oneshot_ingest "$tmpfile" "$idx" "$st"; then
             posted=$((posted + 1))
-            key="${line#*\"event_key\":\"}"; key="${key%%\"*}"
-            [[ "$key" == "$line" ]] && key=""   # legacy line without a key marker
+            key="$(json_field_first "$line" event_key)"   # spacing-tolerant (F-SOURCETYPE fix)
             [[ -n "$key" ]] && posted_keys+=("$key")
         fi
         rm -f "$tmpfile" 2>/dev/null || true
@@ -4180,6 +4316,17 @@ main() {
         exit 0
     fi
 
+    # v3.1.0 POST-RESTART DELIVERY-GAP fix: --drain-spool is a ONE-SHOT
+    # DELIVERY-ONLY maintenance pass - like --verify it runs before the
+    # migration announcement (no header/run_start/index selection, NO splunkd
+    # restart), but it takes the migration lock itself (never races a live
+    # run) and re-delivers the stuck spool. Recovery: `splunk login` first,
+    # then this - see drain_spool_standalone.
+    if [[ "${FLAG_DRAIN_SPOOL:-0}" -eq 1 ]]; then
+        drain_spool_standalone
+        exit 0
+    fi
+
     print_header
     echo "run id: ${RUN_ID}"
     # Audit-rich run_start (v2.2.0): ADDITIVE event keys - operator, hostname,
@@ -4551,14 +4698,20 @@ print(f(r.get("events_before")), f(r.get("events_after")), f(r.get("delta")), r.
     unconfirmed="$(confirm_window_end)"
     [[ "$unconfirmed" =~ ^[0-9]+$ ]] || unconfirmed=0
     (( unconfirmed > 0 )) && unconf_tok=" index_unconfirmed=${unconfirmed}"
+    # v3.1.0 delivery-gap fix: when records are STUCK in the durable spool
+    # (this run's own restart can kill the cached session -> the post-restart
+    # drains hit the 401 wall), name the exact count + the restart-free remedy.
+    local stuck stuck_tok=""
+    stuck="$(spool_pending_count)"
+    (( stuck > 0 )) && stuck_tok=" spool_pending=${stuck}; remedy: refresh the service user's session (splunk login) then run 'bucket-roller --drain-spool' to deliver WITHOUT another migration/restart"
     if [[ $DRY_RUN -eq 1 ]]; then
         # v3.0.4 UX-honesty fix: the dry-run run_end must be UNMISTAKABLE -
         # the old line read "migration complete ... outcome=success" which the
         # corporate auditor read as a completed REAL migration. Tokens kept:
         # total_legacy_buckets= (overview rex) and outcome= (run_history rex).
-        log INFO run_end "DRY RUN preview complete; NOTHING changed (0 renamed); indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=dry_run_preview; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${unconf_tok}; re-run WITHOUT --dry-run to perform the REAL migration"
+        log INFO run_end "DRY RUN preview complete; NOTHING changed (0 renamed); indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=dry_run_preview; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${unconf_tok}${ec_run_end_tail}${stuck_tok}; re-run WITHOUT --dry-run to perform the REAL migration"
     else
-        log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${unconf_tok}${ec_run_end_tail}"
+        log INFO run_end "migration complete; indexes=${SELECTED_INDEXES[*]}; total_legacy_buckets=${TOTAL_LEGACY}; outcome=success; renamed=${RENAMED_TOTAL}; skipped=${SKIPPED_TOTAL}; skipped_indexes=${SKIPPED_INDEXES_LIST}; replication tracking continues in the app - expected fully-replicated count = ${RENAMED_TOTAL}; index_delivered=${DELIVERED_COUNT} index_spooled=${SPOOLED_COUNT} index_drained=${DRAINED_COUNT}${unconf_tok}${ec_run_end_tail}${stuck_tok}"
     fi
     HEC_EVENT_EXTRA=""
     RUN_END_LOGGED=1

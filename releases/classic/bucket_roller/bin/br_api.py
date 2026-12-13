@@ -347,6 +347,39 @@ def _splunk_home():
     return ""
 
 
+def _spool_pending():
+    """v3.1.0 POST-RESTART DELIVERY-GAP fix (UI visibility, minimal): the
+    honest count of records STUCK in the durable spool awaiting delivery.
+    Cheapest source = the pending lines of the spool files themselves (the
+    same count the CLI's spool_pending_count reports): oneshot.ndjson (audit
+    stream) + oneshot_snapshot.ndjson (inventory), plus the HEC spool when it
+    exists. Why records get stuck: a REAL run's own splunkd restart kills the
+    cached CLI session, so the post-restart drains hit the 401 wall. Recovery
+    (name it in the UI): refresh the service user's session (splunk login) +
+    `bucket-roller --drain-spool` - delivery without another migration/
+    restart. Read-only fs; never raises (a missing/unreadable spool reads 0 -
+    the file log remains source of truth, never a fabricated alarm)."""
+    home = _splunk_home()
+    d = os.environ.get("BUCKET_ROLLER_ONESHOT_SPOOL_DIR")
+    if not d and home:
+        d = os.path.join(home, "var", "lib", "bucket_roller", "spool")
+    n = 0
+    files = []
+    if d:
+        files.append(os.path.join(d, "oneshot.ndjson"))
+        files.append(os.path.join(d, "oneshot_snapshot.ndjson"))
+        hec_dir = os.environ.get("BUCKET_ROLLER_HEC_SPOOL_DIR") or \
+            os.path.join(d, "hec")
+        files.append(os.path.join(hec_dir, "events.ndjson"))
+    for f in files:
+        try:
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                n += sum(1 for line in fh if line.strip())
+        except OSError:
+            continue   # absent/unreadable spool file contributes 0 (honest)
+    return {"pending": n, "dir": d or ""}
+
+
 def _guard_identity():
     """What the verdict depends on: the resolved home (passed to the guard
     subprocess) + the probe hooks the shared lib reads from the environment
@@ -1489,6 +1522,9 @@ def build_payload(session_key=None):
         "verify": {"records": verify_recs, "source": verify_src,
                    "error": verify_err, "node_role": _node_role()["role"]},
         "lifecycle": lifecycle,
+        # v3.1.0 delivery-gap fix (additive): stuck-spool visibility - the
+        # Setup screen names the count + the restart-free recovery when > 0.
+        "spool": _spool_pending(),
     }
 
 

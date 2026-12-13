@@ -6951,6 +6951,356 @@ PYEOF
 
 run_test "88. v3.1.0 placement leg: honest Proofs rendering (member CLUSTER-ACKED k/n + per-bucket Searchable/Complete + no endless placement-pending; master card unchanged; standalone-known N/A note; unknown keeps pending) + br_api cluster_ack/search_state/status pass-through (None on master records)" test_proofs_member_render_v310
 
+# ----------------------------------------------------------------------------
+# Test 89: v3.1.0 POST-RESTART DELIVERY-GAP fix - standalone --drain-spool
+# maintenance path (rehearsal 2, p1 2026-12-13: a REAL run's own restart kills
+# the cached session, the post-restart drains hit the 401 wall, and stuck
+# records had NO re-delivery trigger). Pins: (1) the flag EXISTS (usage +
+# parse_args case); (2) DELIVERY ONLY - the splunk stub never sees a lifecycle
+# verb (no start/stop/restart) and the function body calls no migration verbs;
+# (3) it REUSES the in-run drain chain - per-record oneshot deliveries with the
+# right per-stream index/sourcetype + confirm-before-truncate (confirmed ->
+# spool empties; unconfirmed -> lines KEPT, honest kept tally); (4) honest
+# tally (delivered/kept + spool paths on stdout); (5) LOCK respect - a held
+# migration lock fails fast, never races; (6) the auth-wall WARN names the
+# restart-free remedy (--drain-spool) + the exact stuck count. FAILS against
+# pre-fix code (no such flag/function; old WARN said "re-run").
+# ----------------------------------------------------------------------------
+test_drain_spool_v310() {
+    local W="$TMPDIR_TEST/drain-spool" rc=0
+    rm -rf "$W"; mkdir -p "$W/spool-a" "$W/spool-b"
+
+    # --- stubs: splunk lifecycle recorder + per-record oneshot logger -------
+    cat > "$W/splunk-stub" <<'STUB'
+#!/bin/sh
+# lifecycle verbs would prove a restart happened (forbidden on this path)
+case "$1" in
+    start|stop|restart|_internal) printf 'SPLUNKD-CALL %s\n' "$*" >> "${BR_TRANSPORT_LOG:-/dev/null}" ;;
+esac
+if [ "$1 $2" = "add oneshot" ] && [ -n "${BR_TRANSPORT_LOG:-}" ]; then
+    printf 'ONESHOT %s\n' "$*" >> "$BR_TRANSPORT_LOG"
+    [ -n "${ONESHOT_REFUSE:-}" ] && exit 1
+fi
+exit 0
+STUB
+    chmod +x "$W/splunk-stub"
+    printf '#!/bin/sh\nfor k in "$@"; do printf "%%s\\n" "$k"; done\n' > "$W/confirm-all"
+    printf '#!/bin/sh\nexit 0\n' > "$W/confirm-miss"
+    chmod +x "$W/confirm-all" "$W/confirm-miss"
+
+    # (1) the flag exists: usage text + parse_args case
+    bash "$REPO_ROOT/bucket_roller/bin/bucket-roller" --help 2>/dev/null | grep -q -- '--drain-spool' \
+        || { printf '  usage() does not document --drain-spool\n' >&2; return 1; }
+    grep -q -- '--drain-spool)' "$REPO_ROOT/bucket_roller/bin/bucket-roller" \
+        || { printf '  parse_args has no --drain-spool case\n' >&2; return 1; }
+
+    # (2) the function body is delivery-only: calls the three drain-chain
+    # functions and NO lifecycle/migration verb
+    local body
+    body="$(sed -n '/^drain_spool_standalone()/,/^}/p' "$REPO_ROOT/bucket_roller/bin/bucket-roller")"
+    [[ -n "$body" ]] || { printf '  drain_spool_standalone() missing\n' >&2; return 1; }
+    if ! { grep -q 'confirm_pending_records' <<< "$body" && grep -q 'hec_spool_drain' <<< "$body" \
+           && grep -q 'oneshot_spool_drain' <<< "$body"; }; then
+        printf '  drain body does not reuse the in-run drain chain\n' >&2; return 1
+    fi
+    grep -Eq '^[[:space:]]*(start_splunk|stop_splunk|splunk_start_now|append_guid_to_buckets|rename)' <<< "$body" \
+        && { printf '  drain body calls a lifecycle/migration verb (must be delivery-only)\n' >&2; return 1; }
+
+    # (3a)+(4) happy path: confirmed -> per-stream delivery + empty spool + tally
+    printf '{"time":1,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"dr-a","level":"INFO","action":"guid_append","index":"main","bucket":"","guid":"","event_key":"dr-a:1:guid_append","message":"audit one"}}\n{"time":1,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"dr-a","level":"INFO","action":"guid_append","index":"main","bucket":"","guid":"","event_key":"dr-a:2:guid_append","message":"audit two"}}\n' > "$W/spool-a/oneshot.ndjson"
+    printf '{"time": 1, "host": "h", "index": "bucket_roller_snapshot", "source": "bucket-roller", "sourcetype": "bucket_roller:snapshot", "event": {"run_id": "dr-a", "level": "INFO", "action": "snapshot_bucket", "event_key": "dr-a:3:snapshot_bucket", "message": "snap"}}\n' > "$W/spool-a/oneshot_snapshot.ndjson"
+    rc=0
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/bucket_roller/bin/bucket-roller"; trap - ERR EXIT; set +e
+        SPLUNK_USER="$(id -un)"
+        SPLUNK_BIN="$W/splunk-stub"
+        ONESHOT_SPOOL_DIR="$W/spool-a"
+        HEC_INDEX="bucket_roller"; SNAPSHOT_INDEX="bucket_roller_snapshot"
+        HEC_URL=""; HEC_TOKEN=""; HEC_SPOOL_DIR=""
+        LOG_FILE="$W/run-a.log"; : > "$LOG_FILE"
+        RUN_ID="dr-a"; REC_SEQ=0
+        DELIVERED_COUNT=0; SPOOLED_COUNT=0; DRAINED_COUNT=0
+        PENDING_KEYS=(); PENDING_GROUPS=()
+        SESSION_KEY=""
+        LOCK_FILE="$W/lock-a"
+        export BUCKET_ROLLER_CONFIRM_SEARCH_CMD="$W/confirm-all"
+        export BR_TRANSPORT_LOG="$W/transport-a.log"; : > "$BR_TRANSPORT_LOG"
+        drain_spool_standalone > "$W/tally-a.txt" 2>&1
+    ) || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  happy drain failed rc=%d\n  %s\n' "$rc" "$(tail -5 "$W/run-a.log" "$W/tally-a.txt" 2>/dev/null)" >&2; return 1; }
+    grep -q 'SPLUNKD-CALL' "$W/transport-a.log" \
+        && { printf '  drain touched the splunkd lifecycle (must be delivery-only)\n' >&2; return 1; }
+    [[ "$(grep -c '^ONESHOT ' "$W/transport-a.log")" == "3" ]] \
+        || { printf '  want 3 per-record deliveries, saw %s\n' "$(grep -c '^ONESHOT ' "$W/transport-a.log")" >&2; return 1; }
+    grep -q -- '-index bucket_roller -sourcetype bucket_roller:cli' "$W/transport-a.log" \
+        || { printf '  audit stream lost its index/sourcetype\n' >&2; return 1; }
+    grep -q -- '-index bucket_roller_snapshot -sourcetype bucket_roller:snapshot' "$W/transport-a.log" \
+        || { printf '  snapshot stream lost its index/sourcetype\n' >&2; return 1; }
+    if ! { grep -q 'delivered=3' "$W/tally-a.txt" && grep -q 'kept=0' "$W/tally-a.txt" \
+           && grep -q 'oneshot_snapshot.ndjson' "$W/tally-a.txt"; }; then
+        printf '  honest tally missing/wrong:\n%s\n' "$(cat "$W/tally-a.txt")" >&2; return 1
+    fi
+    [[ ! -s "$W/spool-a/oneshot.ndjson" && ! -s "$W/spool-a/oneshot_snapshot.ndjson" ]] \
+        || { printf '  confirmed lines left the spool (confirm-before-truncate broken)\n' >&2; return 1; }
+
+    # (3b) unconfirmed -> KEPT (durability) + honest kept tally
+    printf '{"time":1,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"dr-b","level":"INFO","action":"guid_append","index":"main","bucket":"","guid":"","event_key":"dr-b:1:guid_append","message":"stuck"}}\n' > "$W/spool-b/oneshot.ndjson"
+    rc=0
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/bucket_roller/bin/bucket-roller"; trap - ERR EXIT; set +e
+        SPLUNK_USER="$(id -un)"
+        SPLUNK_BIN="$W/splunk-stub"
+        ONESHOT_SPOOL_DIR="$W/spool-b"
+        HEC_INDEX="bucket_roller"; SNAPSHOT_INDEX="bucket_roller_snapshot"
+        HEC_URL=""; HEC_TOKEN=""; HEC_SPOOL_DIR=""
+        LOG_FILE="$W/run-b.log"; : > "$LOG_FILE"
+        RUN_ID="dr-b"; REC_SEQ=0
+        DELIVERED_COUNT=0; SPOOLED_COUNT=0; DRAINED_COUNT=0
+        PENDING_KEYS=(); PENDING_GROUPS=()
+        SESSION_KEY=""
+        LOCK_FILE="$W/lock-b"
+        export BUCKET_ROLLER_CONFIRM_SEARCH_CMD="$W/confirm-miss"
+        export BR_TRANSPORT_LOG="$W/transport-b.log"; : > "$BR_TRANSPORT_LOG"
+        drain_spool_standalone > "$W/tally-b.txt" 2>&1
+    ) || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  kept-drain failed rc=%d\n' "$rc" >&2; return 1; }
+    if ! { grep -q 'delivered=0' "$W/tally-b.txt" && grep -q 'kept=1' "$W/tally-b.txt"; }; then
+        printf '  unconfirmed tally not honest:\n%s\n' "$(cat "$W/tally-b.txt")" >&2; return 1
+    fi
+    [[ "$(grep -c 'event_key' "$W/spool-b/oneshot.ndjson")" == "1" ]] \
+        || { printf '  unconfirmed line was DROPPED (durability broken)\n' >&2; return 1; }
+
+    # (5) lock respect: a held migration lock fails fast, never races. The
+    # child INHERITS the held fd (same open file description -> flock -n in
+    # acquire_lock must fail). NB: the contention ERROR line itself flows
+    # through record_dispatch like every log line (spool + best-effort
+    # delivery) - that is pre-existing behavior, not a drain race; the
+    # assertions below pin the fail-fast verdict.
+    mkdir -p "$W/spool-c"
+    exec 9>"$W/lock-c"
+    flock -n 9 || { printf '  could not hold the test lock\n' >&2; exec 9>&-; return 1; }
+    rc=0
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/bucket_roller/bin/bucket-roller"; trap - ERR EXIT; set +e
+        SPLUNK_USER="$(id -un)"; SPLUNK_BIN="$W/splunk-stub"
+        ONESHOT_SPOOL_DIR="$W/spool-c"
+        HEC_INDEX="bucket_roller"; SNAPSHOT_INDEX="bucket_roller_snapshot"
+        HEC_URL=""; HEC_TOKEN=""; HEC_SPOOL_DIR=""
+        LOG_FILE="$W/run-c.log"; : > "$LOG_FILE"
+        RUN_ID="dr-c"; REC_SEQ=0
+        DELIVERED_COUNT=0; SPOOLED_COUNT=0; DRAINED_COUNT=0
+        PENDING_KEYS=(); PENDING_GROUPS=(); SESSION_KEY=""
+        LOCK_FILE="$W/lock-c"
+        export BUCKET_ROLLER_CONFIRM_SEARCH_CMD="$W/confirm-miss"
+        export BR_TRANSPORT_LOG="$W/transport-c.log"; : > "$BR_TRANSPORT_LOG"
+        drain_spool_standalone >> "$W/run-c.log" 2>&1
+    ) || rc=$?
+    exec 9>&-
+    [[ $rc -ne 0 ]] || { printf '  drain ran WHILE the migration lock was held (race)\n' >&2; return 1; }
+    grep -q 'holds the lock' "$W/run-c.log" \
+        || { printf '  lock contention not reported honestly\n' >&2; return 1; }
+    grep -q 'pending spool records before drain' "$W/run-c.log" \
+        && { printf '  contended drain got past the lock (must fail fast)\n' >&2; return 1; }
+    grep -q 'SPLUNKD-CALL' "$W/transport-c.log" 2>/dev/null \
+        && { printf '  contended drain touched the splunkd lifecycle\n' >&2; return 1; }
+
+    # (6) auth-wall WARN names the restart-free remedy + the exact stuck count
+    rc=0
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/bucket_roller/bin/bucket-roller"; trap - ERR EXIT; set +e
+        SPLUNK_USER="$(id -un)"
+        SPLUNK_BIN="$W/splunk-stub"
+        ONESHOT_SPOOL_DIR="$W/spool-d"; mkdir -p "$ONESHOT_SPOOL_DIR"
+        HEC_INDEX="bucket_roller"; SNAPSHOT_INDEX="bucket_roller_snapshot"
+        HEC_URL=""; HEC_TOKEN=""; HEC_SPOOL_DIR=""
+        LOG_FILE="$W/run-d.log"; : > "$LOG_FILE"
+        RUN_ID="dr-d"; REC_SEQ=0
+        DELIVERED_COUNT=0; SPOOLED_COUNT=0; DRAINED_COUNT=0
+        PENDING_KEYS=(); PENDING_GROUPS=()
+        SESSION_KEY=""
+        ONESHOT_AUTH_WALL=1   # the stub refuses delivery; the wall probe shape
+        export ONESHOT_REFUSE=1
+        record_dispatch INFO guid_append main db_1_2_3_GUID "" "stuck-record scenario"
+    ) || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  warn-scenario failed rc=%d\n' "$rc" >&2; return 1; }
+    grep -q -- '--drain-spool' "$W/run-d.log" \
+        || { printf '  auth-wall WARN lacks the --drain-spool remedy\n' >&2; return 1; }
+    grep -Eq '1 record\(s\) are stuck' "$W/run-d.log" \
+        || { printf '  auth-wall WARN lacks the exact stuck count\n' >&2; return 1; }
+    [[ "$(grep -c 'splunk login' "$W/run-d.log")" == "1" ]] \
+        || { printf '  remedy WARN is not once-per-run\n' >&2; return 1; }
+    return 0
+}
+
+run_test "89. v3.1.0 delivery-gap fix: --drain-spool standalone maintenance path (flag in usage+parse_args; delivery-only - no splunkd lifecycle/migration verbs; reuses the in-run drain chain per stream with confirm-before-truncate; honest delivered/kept tally + spool paths; held migration lock fails fast; auth-wall WARN names splunk login + --drain-spool + the exact stuck count, once per run)" test_drain_spool_v310
+
+# ----------------------------------------------------------------------------
+# Test 90: v3.1.0 F-SOURCETYPE fix (live p1 evidence 2026-12-13: 9 records in
+# bucket_roller_snapshot landed with _sourcetype='{' - the compact-only
+# envelope parse FAILED on br_verify.py's spaced json.dumps lines and the
+# ${v%%\"*} follow-up collapsed the whole line to '{', defeating the guard).
+# Pins: (1) json_field_first tolerates BOTH spacings, keeps first-occurrence
+# semantics (top-level index wins over event{}'s), empty on absent field;
+# (2) the verify record path lands per-record with the CORRECT sourcetype
+# (verify_count/verify_placement/verify_verdict) - never '{' - envelope _raw
+# shape intact; (3) A3 UI visibility: br_api._spool_pending counts the durable
+# spool lines (and reads 0 honestly when absent) + the Setup screen names the
+# stuck count and the restart-free recovery. FAILS against pre-fix code.
+# ----------------------------------------------------------------------------
+test_verify_sourcetype_v310() {
+    local W="$TMPDIR_TEST/vsourcetype" rc=0
+    rm -rf "$W"; mkdir -p "$W/spool"
+
+    # (1) the parse helper, both spacings + semantics
+    rc=0
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/bucket_roller/bin/bucket-roller"; trap - ERR EXIT; set +e
+        spaced='{"time": 1, "host": "splunk-p1", "index": "bucket_roller_snapshot", "source": "bucket-roller", "sourcetype": "bucket_roller:verify_count", "event": {"run_id": "r", "index": "main", "event_key": "r:1:verify_count"}}'
+        compact='{"time":1,"host":"h","index":"bucket_roller","source":"s","sourcetype":"bucket_roller:cli","event":{"run_id":"r","index":"main","event_key":"r:1:a"}}'
+        [[ "$(json_field_first "$spaced" sourcetype)" == "bucket_roller:verify_count" ]] || { echo "A1"; exit 1; }
+        [[ "$(json_field_first "$spaced" event_key)" == "r:1:verify_count" ]] || { echo "A2"; exit 1; }
+        [[ "$(json_field_first "$spaced" index)" == "bucket_roller_snapshot" ]] || { echo "A3: first-occurrence (top-level index) lost"; exit 1; }
+        [[ "$(json_field_first "$compact" sourcetype)" == "bucket_roller:cli" ]] || { echo "A4"; exit 1; }
+        [[ "$(json_field_first "$compact" index)" == "bucket_roller" ]] || { echo "A5"; exit 1; }
+        [[ -z "$(json_field_first "$spaced" nope)" ]] || { echo "A6"; exit 1; }
+        # the OLD collapse shape must be impossible: a spaced line never yields '{'
+        st="$(json_field_first "$spaced" sourcetype)"; [[ "$st" != "{" ]] || { echo "A7"; exit 1; }
+    ) > "$W/helper.log" 2>&1 || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  json_field_first assertions failed: %s\n' "$(tail -3 "$W/helper.log")" >&2; return 1; }
+
+    # (2) the verify record path end-to-end (stubbed transport): spaced
+    # br_verify.py-shaped envelopes -> per-record delivery with the CORRECT
+    # sourcetype. The stub answers `cmd python3` with the producer's exact
+    # json.dumps spacing; `add oneshot` records the wire args.
+    cat > "$W/splunk-stub" <<'STUB'
+#!/bin/sh
+if [ "$1 $2" = "add oneshot" ] && [ -n "${BR_TRANSPORT_LOG:-}" ]; then
+    printf 'ONESHOT %s\n' "$*" >> "$BR_TRANSPORT_LOG"
+fi
+if [ "$1" = "cmd" ] && [ "$2" = "python3" ]; then
+    cat <<'EOF'
+{"time": 1797168000, "host": "splunk-p1", "index": "bucket_roller_snapshot", "source": "bucket-roller", "sourcetype": "bucket_roller:verify_count", "event": {"run_id": "vst-run", "level": "INFO", "action": "verify_count", "bucket_new": "db_1_2_3_GUID", "event_key": "vst-run:1:verify_count", "message": "counts"}}
+{"time": 1797168000, "host": "splunk-p1", "index": "bucket_roller_snapshot", "source": "bucket-roller", "sourcetype": "bucket_roller:verify_placement", "event": {"run_id": "vst-run", "level": "INFO", "action": "verify_placement", "bucket_new": "db_1_2_3_GUID", "event_key": "vst-run:2:verify_placement", "message": "placement"}}
+{"time": 1797168000, "host": "splunk-p1", "index": "bucket_roller_snapshot", "source": "bucket-roller", "sourcetype": "bucket_roller:verify_verdict", "event": {"run_id": "vst-run", "level": "INFO", "action": "verify_verdict", "bucket_new": "db_1_2_3_GUID", "event_key": "vst-run:3:verify_verdict", "message": "verdict"}}
+EOF
+    exit 0
+fi
+exit 0
+STUB
+    chmod +x "$W/splunk-stub"
+    printf '#!/bin/sh\nexit 0\n' > "$W/confirm-miss"
+    chmod +x "$W/confirm-miss"
+    rc=0
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/bucket_roller/bin/bucket-roller"; trap - ERR EXIT; set +e
+        SPLUNK_USER="$(id -un)"
+        SPLUNK_BIN="$W/splunk-stub"
+        ONESHOT_SPOOL_DIR="$W/spool"
+        HEC_INDEX="bucket_roller"; SNAPSHOT_INDEX="bucket_roller_snapshot"
+        HEC_URL=""; HEC_TOKEN=""
+        LOG_FILE="$W/run.log"; : > "$LOG_FILE"
+        RUN_ID="vst-run"; REC_SEQ=0
+        DELIVERED_COUNT=0; SPOOLED_COUNT=0; DRAINED_COUNT=0
+        PENDING_KEYS=(); PENDING_GROUPS=()
+        SESSION_KEY=""
+        export BUCKET_ROLLER_CONFIRM_SEARCH_CMD="$W/confirm-miss"
+        export BR_TRANSPORT_LOG="$W/transport.log"; : > "$BR_TRANSPORT_LOG"
+        verify_run ""
+    ) > "$W/verify-run.log" 2>&1 || rc=$?
+    [[ $rc -eq 0 ]] || { printf '  verify_run simulation failed rc=%d\n  %s\n' "$rc" "$(tail -5 "$W/verify-run.log")" >&2; return 1; }
+    # 3 verify records go out per-record (PLUS the pass's own tally record on
+    # the audit stream - counted separately, never conflated with the proofs)
+    vcount="$(grep -c -- '-sourcetype bucket_roller:verify_' "$W/transport.log")"
+    [[ "$vcount" == "3" ]] \
+        || { printf '  want 3 per-record verify deliveries, saw %s\n%s\n' "$vcount" "$(cat "$W/transport.log")" >&2; return 1; }
+    for st in verify_count verify_placement verify_verdict; do
+        grep -q -- "-index bucket_roller_snapshot -sourcetype bucket_roller:${st}\$" "$W/transport.log" \
+            || { printf '  record lost its sourcetype (want bucket_roller:%s):\n%s\n' "$st" "$(cat "$W/transport.log")" >&2; return 1; }
+    done
+    grep -q -- '-sourcetype {' "$W/transport.log" \
+        && { printf '  F-SOURCETYPE REGRESSION: a record went out with sourcetype {\n' >&2; return 1; }
+    # envelope _raw shape intact: the spool carries the full spaced envelope lines
+    [[ "$(grep -c 'event_key' "$W/spool/oneshot_snapshot.ndjson")" == "3" ]] \
+        || { printf '  spool lost verify records\n' >&2; return 1; }
+    grep -q '"sourcetype": "bucket_roller:verify_count"' "$W/spool/oneshot_snapshot.ndjson" \
+        || { printf '  envelope _raw shape changed (spaced envelope not carried verbatim)\n' >&2; return 1; }
+
+    # (3a) br_api._spool_pending: honest count of the durable spool lines
+    python3 - "$REPO_ROOT/bucket_roller/bin/br_api.py" "$W" <<'PYEOF' || return 1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+w = sys.argv[2]
+sp = os.path.join(w, "api-spool"); os.makedirs(sp, exist_ok=True)
+with open(os.path.join(sp, "oneshot.ndjson"), "w") as fh:
+    fh.write('{"event_key":"a"}\n\n{"event_key":"b"}\n')   # blank line: not a record
+with open(os.path.join(sp, "oneshot_snapshot.ndjson"), "w") as fh:
+    fh.write('{"event_key":"c"}\n')
+os.environ["BUCKET_ROLLER_ONESHOT_SPOOL_DIR"] = sp
+r = ba._spool_pending()
+assert r["pending"] == 3, r
+assert r["dir"] == sp, r
+os.environ["BUCKET_ROLLER_ONESHOT_SPOOL_DIR"] = os.path.join(w, "no-such-dir")
+r2 = ba._spool_pending()
+assert r2["pending"] == 0, r2   # absent spool reads 0 (honest, never fabricated)
+print("br_api _spool_pending OK")
+PYEOF
+
+    # (3b) the Setup screen names the stuck count + the restart-free recovery
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary for UI fixture\n' >&2; return 1; }
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/setup.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+function fail(m) { console.error("ui FAIL: " + m); process.exit(1); }
+function sandbox(payload) {
+  const s = { console, location: { hash: "#/setup" } };
+  s.window = s;
+  s.document = { querySelectorAll: () => [], getElementById: () => null };
+  s.BR = { esc: (x) => String(x == null ? "" : x).replace(/[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])) };
+  s.BRShell = { poll() {}, stopPoll() {} };
+  s.brVersion = () => "3.1.0-test";
+  s.BRData = { api: () => ({ then(f) { this._v = f(payload); return this; }, catch() { return this; },
+    get v() { return this._v; } }), post: () => ({}), gb: (b) => b, sums: () => ({}), endpoint: "/x" };
+  s.BRScreens = {};
+  vm.runInNewContext(src, s);
+  return s;
+}
+const base = { guard: { mode: "clustered", detail: "stub" },
+  buckets: [{ index: "bucket_roller" }, { index: "bucket_roller_snapshot" }],
+  host: { splunk_home: "/opt/splunk" } };
+// stuck spool -> the count + the recovery are named, warnv class
+let s = sandbox(Object.assign({}, base, { spool: { pending: 3, dir: "/x" } }));
+let html = s.BRScreens.setup.render(s.BRScreens.setup.load().v);
+if (!html.includes("3 records awaiting delivery")) fail("stuck count missing: " + html.slice(0, 300));
+if (!html.includes("--drain-spool")) fail("recovery command missing");
+if (!html.includes("splunk login")) fail("session-refresh remedy missing");
+if (!html.includes('<span class="v warnv">3 records')) fail("stuck row must be warnv: " + html.slice(0, 600));
+// clean spool -> honest 0, no warning class
+s = sandbox(Object.assign({}, base, { spool: { pending: 0, dir: "/x" } }));
+html = s.BRScreens.setup.render(s.BRScreens.setup.load().v);
+if (!html.includes("0 — nothing stuck")) fail("clean-spool row missing");
+if (html.includes("warnv\">0")) fail("clean spool must not warn");
+// server predates the spool key -> honest "—", never a fabricated 0
+s = sandbox(base);
+html = s.BRScreens.setup.render(s.BRScreens.setup.load().v);
+if (!/>—<\/span>/.test(html)) fail("missing-spool-key row must render an honest em-dash");
+console.log("setup spool-pending row OK");
+JSEOF
+}
+
+run_test "90. v3.1.0 F-SOURCETYPE fix: json_field_first tolerates compact AND spaced json.dumps envelopes (first-occurrence index wins; '{' collapse impossible); the --verify record path lands per-record with sourcetype bucket_roller:verify_count|verify_placement|verify_verdict (never '{', envelope _raw intact); A3 UI visibility: br_api._spool_pending honest count + Setup screen names the stuck count and the splunk-login/--drain-spool recovery" test_verify_sourcetype_v310
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then
