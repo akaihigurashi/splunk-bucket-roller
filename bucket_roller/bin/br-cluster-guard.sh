@@ -392,8 +392,12 @@ br_detect_node_role() {
 # unchanged, rc 1 = failure (the summary line says why). Read-modify-write:
 # foreign content OUTSIDE a complete begin->end marker pair is preserved
 # byte-for-byte; the block is rewritten ONLY when the content differs (no
-# conf churn). An orphan begin marker without an end is inert (everything
-# stays foreign; the fresh block appends cleanly). Role -> disabled mapping
+# conf churn). An orphan begin marker (begin with no end) is NOT inert: the
+# extractor below opens the block ON the begin line and swallows EVERY line
+# after it until an end marker or EOF - swallowed lines are DISCARDED, not
+# preserved as foreign. The writer never emits orphan markers (its block
+# template is always a complete begin->end pair), so this is a pathological
+# manual-corruption edge only; deliberately left as-is. Role -> disabled mapping
 # (locked): master=(placement 0, ack 1); member=(placement 1, ack 0);
 # standalone=(1, 1).
 br_apply_role_overlay() {
@@ -418,7 +422,9 @@ br_apply_role_overlay() {
     fi
     old=""
     [[ -f "$overlay" ]] && old="$(cat "$overlay" 2>/dev/null)" || old=""
-    # foreign content: every line OUTSIDE a complete marker pair
+    # foreign content: every line OUTSIDE a complete marker pair. NB an orphan
+    # begin marker (no end) sets inb=1 and swallows/discards everything after
+    # it - see the contract comment above; writer never emits orphans.
     foreign="$(printf '%s' "$old" | awk -v b="$BR_ROLE_MARK_BEGIN" -v e="$BR_ROLE_MARK_END" '
         index($0, b) { inb=1; next }
         inb { if (index($0, e)) inb=0; next }

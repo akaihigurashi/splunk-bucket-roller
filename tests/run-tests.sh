@@ -6302,9 +6302,10 @@ ALLOW = {"search", "spath", "eval", "fields", "sort", "dedup", "join",
          "dbinspect", "stats", "rename", "tonumber", "case", "isnull", "now",
          "collect", "rest", "mvindex", "split", "upper", "foreach"}
 text = open(conf).read()
-# both verification stanzas must exist (the ones the */5 cron + UI dispatch)
-stanza_re = re.compile(r"^\[bucket_roller_verification_(?:counts|placement)\]", re.M)
-assert len(stanza_re.findall(text)) == 2, "want exactly the 2 verification stanzas"
+# all three verification stanzas must exist (counts + placement + placement_ack;
+# the */5 cron + UI dispatch run them)
+stanza_re = re.compile(r"^\[bucket_roller_verification_(?:counts|placement(?:_ack)?)\]", re.M)
+assert len(stanza_re.findall(text)) == 3, "want exactly the 3 verification stanzas (counts + placement + placement_ack)"
 lines = [l for l in text.splitlines() if l.startswith("search = ")]
 assert lines, "no search = lines found"
 bad = []
@@ -6319,7 +6320,7 @@ for l in lines:
         if tok not in ALLOW:
             bad.append((tok, seg[:60]))
 assert not bad, "non-allowlisted SPL command(s): %r" % (bad,)
-# the direct pin: `dedupe` is not SPL; both stanzas must use `dedup`
+# the direct pin: `dedupe` is not SPL; all three verify stanzas use `dedup`
 assert "dedupe" not in text, "'dedupe' is not an SPL command (Splunk 9.4.16: Unknown search command 'dedupe') - use 'dedup'"
 print("verify-stanza SPL allowlist OK (%d search lines)" % len(lines))
 PYEOF
@@ -6330,7 +6331,7 @@ PYEOF
     return 0
 }
 
-run_test "82. v3.1.0 rehearsal-blocker F-DEDUPE: every search = command in savedsearches.conf is real SPL (allowlist) - dedupe->dedup in both verify stanzas" test_verify_stanza_commands_v310
+run_test "82. v3.1.0 rehearsal-blocker F-DEDUPE: every search = command in savedsearches.conf is real SPL (allowlist) - dedupe->dedup in all three verify stanzas" test_verify_stanza_commands_v310
 
 # ----------------------------------------------------------------------------
 # Test 83: v3.1.0 F4 env-leak hardening (live p1 evidence 2026-12-13):
