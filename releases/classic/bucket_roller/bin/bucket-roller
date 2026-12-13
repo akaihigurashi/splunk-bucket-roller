@@ -107,8 +107,11 @@ TEST_COLD_BUCKETS=0   # v2.8.0 colddb parity (stage-d): synthetic legacy colddb 
 # in the local fixture manifest ($APP_ROOT/state/fixtures/manifest.ndjson) via a
 # verified stop window. Never creates indexes; standalone semantics unchanged.
 CLEANUP_FIXTURES=0
-TESTMODE_SEQ_TOTAL=0  # seed-cycle event counter (global: shared by run_test_mode
+TESTMODE_SEQ_TOTAL=0  # seed-cycle INTENDED event counter (global: shared by run_test_mode
                       # and the extracted test_mode_seed_cycles helper, §3A)
+TESTMODE_LANDED_TOTAL=0  # v3.1.0 defect fix: seed events ACTUALLY delivered (per-record
+                         # transport-accepted count) - the summary reports THIS, never the
+                         # intended counter; a shortfall is a loud WARN (honesty norms).
 HEC_URL=""
 HEC_TOKEN=""
 HEC_INDEX="bucket_roller"
@@ -2620,6 +2623,17 @@ Options:
                             (default: 3).
       --test-events M      Synthetic events per cycle in test mode
                             (default: 200; sourcetype bucket_roller:testdata).
+                            Each event lands INDIVIDUALLY (v3.1.0 defect fix:
+                            per-record delivery - one 'splunk add oneshot'
+                            call per event on the default path; a multi-line
+                            batch lands as ONE blob event). Cost is honest:
+                            one CLI invocation per event (~1-3 s each on lab
+                            hardware), so 3x200=600 events take minutes-to-
+                            tens-of-minutes and the max config (50 x 10000 =
+                            500k events) is a MULTI-DAY operation - keep N
+                            modest, or configure HEC for faster per-event
+                            POSTs. The summary reports what actually landed;
+                            a shortfall is a loud WARN.
       --test-cold-buckets N  TEST-ONLY: stage N synthetic legacy-format EMPTY
                             bucket dirs into each selected index's colddb/ so
                             rehearsal also exercises the promote_cold path
@@ -3386,41 +3400,69 @@ m3_free_localid() {
 }
 
 # test_mode_seed_cycles INDEX INGEST_MODE - the v2.4.0 online seeding cycles
-# (ingest + roll-hot-buckets per cycle), extracted VERBATIM from run_test_mode
-# for §3A reuse: on a member M3 seeds ONLY when no source bucket exists yet
-# (seeded buckets are GUID-suffixed - spike-tm TM3 - and become M3 copy
-# sources). Event counter rides the global TESTMODE_SEQ_TOTAL. Delivery
-# failures spool + WARN (v2.6.0 semantics unchanged).
+# (ingest + roll-hot-buckets per cycle), extracted from run_test_mode for §3A
+# reuse: on a member M3 seeds ONLY when no source bucket exists yet (seeded
+# buckets are GUID-suffixed - spike-tm TM3 - and become M3 copy sources).
+# Counters: TESTMODE_SEQ_TOTAL = INTENDED lines (payload seq generator);
+# TESTMODE_LANDED_TOTAL = what ACTUALLY landed (delivered records only - the
+# defect fix below). Delivery failures spool + WARN (v2.6.0 semantics).
+#
+# v3.1.0 defect fix (live p1 evidence 2026-12-12, spike-tm/10-testmode-p1.log:
+# 3 cycles x 200 events -> the index received exactly 3 BLOB events while the
+# log claimed events_posted=600): the v2.6.0 oneshot path batched a whole
+# cycle into ONE multi-line temp file and delivered it with a single `splunk
+# add oneshot` call - but oneshot does NOT split lines; a multi-line file
+# lands as ONE blob event (the SAME spike-proved finding that fixed the drain
+# path in v3.1.0 §2: single-line files land individually, cluster control
+# 5/5). Seeding therefore delivers PER RECORD now: ONE event = ONE
+# single-line file = ONE `splunk add oneshot` call (the proven per-record
+# pattern, identical to oneshot_spool_drain). Cost note (honesty): one CLI
+# invocation per event - lab evidence puts a `splunk add oneshot` call at
+# ~1-3 s (CLI startup dominates; delivery-attempt chains ran ~1.9 s each,
+# cli-cluster/02-real-run-no-force.log 21:15:33-21:16:04) - so the default
+# 3x200=600 events take minutes-to-tens-of-minutes, and the max config
+# (50 x 10000 = 500k events) is a MULTI-DAY operation: keep N modest or use
+# HEC (configured/discovered) for big seeds. Tradeoff documented in --help +
+# UI text; NEVER silently degraded back to blobs.
 test_mode_seed_cycles() {
     local idx="$1" ingest_mode="$2"
-    local cycle e aborted=0 batch_file="" bl payload
+    local cycle e aborted=0 payload cycle_landed failed_line=0 re spooled seq_start landed_start
+    seq_start=$TESTMODE_SEQ_TOTAL
+    landed_start=$TESTMODE_LANDED_TOTAL
     for (( cycle=1; cycle<=TEST_BUCKETS; cycle++ )); do
         if [[ "$ingest_mode" == "oneshot" ]]; then
-            # v2.6.0 DEFAULT: batch the whole cycle into ONE temp file and
-            # deliver with a single `splunk add oneshot` call (one event
-            # per line; index/sourcetype ride as call flags). On failure
-            # the lines are spooled (drained on a later run) - same
-            # spool-on-failure semantics as the HEC path.
-            local batch_dir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}"
-            mkdir -p "$batch_dir" 2>/dev/null || batch_dir="$(dirname "${LOG_FILE:-/tmp/br_seed}")"
-            batch_file="$(mktemp "$batch_dir/br_seed.XXXXXX" 2>/dev/null)" || batch_file=""
-            if [[ -z "$batch_file" ]]; then
-                log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} skipped (could not create a temp file); moving on to the next index" "$idx"
-                break
-            fi
-            : > "$batch_file"
+            # v3.1.0: PER-RECORD delivery - one single-line file per event,
+            # one `splunk add oneshot` call per event (multi-line batch = ONE
+            # blob event; see the defect-fix note above). Spool-on-failure
+            # keeps the v2.6.0 semantics: the failed line AND every undelivered
+            # line of the cycle spool to the durable drain queue (never lost),
+            # then move on to the next index.
+            cycle_landed=0 failed_line=0
             for (( e=1; e<=TEST_EVENTS; e++ )); do
-                printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}\n' \
-                    "$(date +%s)" "$TESTMODE_SEQ_TOTAL" "$cycle" >> "$batch_file"
+                payload="$(printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}' \
+                    "$(date +%s)" "$TESTMODE_SEQ_TOTAL" "$cycle")"
                 TESTMODE_SEQ_TOTAL=$((TESTMODE_SEQ_TOTAL + 1))
+                if oneshot_seed_deliver_line "$payload" "$idx"; then
+                    cycle_landed=$((cycle_landed + 1))
+                    TESTMODE_LANDED_TOTAL=$((TESTMODE_LANDED_TOTAL + 1))
+                    continue
+                fi
+                failed_line=$e    # payload still holds the FAILED line - spool it below
+                break
             done
-            if ! oneshot_ingest "$batch_file" "$idx" "bucket_roller:testdata"; then
-                while IFS= read -r bl; do oneshot_spool_append "$bl" || true; done < "$batch_file"
-                rm -f "$batch_file" 2>/dev/null || true
-                log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} could not be delivered via oneshot; lines spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>}; moving on to the next index" "$idx"
+            if [[ $failed_line -gt 0 ]]; then
+                spooled=1         # the failed line itself ($payload)
+                oneshot_spool_append "$payload" || true
+                for (( re=failed_line+1; re<=TEST_EVENTS; re++ )); do
+                    payload="$(printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}' \
+                        "$(date +%s)" "$TESTMODE_SEQ_TOTAL" "$cycle")"
+                    TESTMODE_SEQ_TOTAL=$((TESTMODE_SEQ_TOTAL + 1))
+                    oneshot_spool_append "$payload" || true
+                    spooled=$((spooled + 1))
+                done
+                log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} could not be delivered via oneshot (line ${failed_line}/${TEST_EVENTS}); ${spooled} line(s) spooled to ${ONESHOT_SPOOL_DIR:-<spool disabled>} (drained on a later run); moving on to the next index" "$idx"
                 break
             fi
-            rm -f "$batch_file" 2>/dev/null || true
         else
             for (( e=1; e<=TEST_EVENTS; e++ )); do
                 payload="$(printf '{"time":%d,"sourcetype":"bucket_roller:testdata","event":{"test_mode":true,"seq":%d,"cycle":%d}}' \
@@ -3430,11 +3472,13 @@ test_mode_seed_cycles() {
                     aborted=1
                     break
                 fi
+                TESTMODE_LANDED_TOTAL=$((TESTMODE_LANDED_TOTAL + 1))
             done
             if [[ $aborted -eq 1 ]]; then
                 log WARN test_seed "cycle ${cycle}/${TEST_BUCKETS} for index ${idx} aborted safely (see WARN above); moving on to the next index" "$idx"
                 break
             fi
+            cycle_landed=$TEST_EVENTS
         fi
         # v2.6.0 reliability: a failing roll POST must NOT abort the seed
         # loop (the ensure step retries with diagnostics); per-cycle roll is
@@ -3444,8 +3488,38 @@ test_mode_seed_cycles() {
         fi
         wait_for_roll "$idx" || true
         sleep 2                   # brief settle between cycles
-        log INFO test_seed "cycle ${cycle}/${TEST_BUCKETS} done for index ${idx}" "$idx"
+        log INFO test_seed "cycle ${cycle}/${TEST_BUCKETS} done for index ${idx} (${cycle_landed}/${TEST_EVENTS} event(s) delivered)" "$idx"
     done
+    # Honest count (defect fix): a shortfall is LOUD - never report the
+    # intended counter as delivered. Per-index numbers (this function's
+    # scope); the run-wide summary in run_test_mode repeats the totals.
+    local idx_landed=$((TESTMODE_LANDED_TOTAL - landed_start)) \
+          idx_intended=$((TESTMODE_SEQ_TOTAL - seq_start))
+    if [[ $idx_landed -lt $idx_intended ]]; then
+        log WARN test_seed "SEED SHORTFALL for index ${idx}: intended ${idx_intended} synthetic event(s) but ${idx_landed} were delivered; the undelivered lines are in the durable spool (drained on a later successful run)" "$idx"
+    fi
+}
+
+# oneshot_seed_deliver_line PAYLOAD INDEX -> rc 0 when ONE synthetic seed
+# record landed as an individual event: ONE single-line temp file = ONE
+# `splunk add oneshot` call (the v3.1.0 §2 per-record pattern, identical to
+# the drain path - a multi-line file lands as ONE blob event, spike-proved).
+# STRICT verdict for seeding honesty: a local failure (no temp file, CLI
+# missing) returns 1 so the caller spools the line - unlike the audit-event
+# helper oneshot_deliver_attempt, whose "no CLI => file log is the truth"
+# leniency must NOT inflate the seed's delivered count.
+oneshot_seed_deliver_line() {
+    local payload="$1" idx="$2" dir="${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}" file
+    [[ -x "${SPLUNK_BIN:-}" ]] || return 1
+    mkdir -p "$dir" 2>/dev/null || dir="$(dirname "${LOG_FILE:-/tmp/br_seed}")"
+    file="$(mktemp "$dir/br_seed_event.XXXXXX" 2>/dev/null)" || return 1
+    printf '%s\n' "$payload" > "$file" 2>/dev/null || { rm -f "$file" 2>/dev/null || true; return 1; }
+    if oneshot_ingest "$file" "$idx" "bucket_roller:testdata"; then
+        rm -f "$file" 2>/dev/null || true
+        return 0
+    fi
+    rm -f "$file" 2>/dev/null || true
+    return 1
 }
 
 # test_mode_member_fixtures INDEX - §3A TM1/TM2 M3 fixture generation on a
@@ -3776,6 +3850,7 @@ run_cleanup_fixtures() {
 run_test_mode() {
     local idx verify_failed=0
     TESTMODE_SEQ_TOTAL=0
+    TESTMODE_LANDED_TOTAL=0
     # v2.6.0: ingestion is mode-aware - HEC (configured/discovered) keeps
     # priority as the OPTIONAL remote path; the DEFAULT is on-instance
     # `splunk add oneshot` (zero config, splunk user, no auth needed).
@@ -3911,7 +3986,12 @@ run_test_mode() {
         echo "Next step: start the migration from the app (Bucket Roller -> Start Migration) or run the CLI."
     fi
     echo "(Test data is identifiable via sourcetype=bucket_roller:testdata; remove fixtures later with --cleanup-fixtures - it deletes only the dirs recorded in the fixture manifest.)"
-    log INFO test_seed "test seeding complete; indexes=${SELECTED_INDEXES[*]}; legacy_buckets=${summary% }; events_posted=${TESTMODE_SEQ_TOTAL}; dry_run=${DRY_RUN}; member_mode=${member_mode}"
+    # Honest summary (v3.1.0 defect fix): report what ACTUALLY landed
+    # (delivered records), never the intended counter; a shortfall is loud.
+    log INFO test_seed "test seeding complete; indexes=${SELECTED_INDEXES[*]}; legacy_buckets=${summary% }; events_delivered=${TESTMODE_LANDED_TOTAL}/${TESTMODE_SEQ_TOTAL} (delivered/intended); dry_run=${DRY_RUN}; member_mode=${member_mode}"
+    if [[ $DRY_RUN -eq 0 && $TESTMODE_LANDED_TOTAL -lt $TESTMODE_SEQ_TOTAL ]]; then
+        log WARN test_seed "SEED SHORTFALL: intended ${TESTMODE_SEQ_TOTAL} synthetic event(s) but only ${TESTMODE_LANDED_TOTAL} were delivered by the ingest transports; undelivered lines are in the durable spool (see the per-index WARN lines above)"
+    fi
     # v2.6.0 tile fix: emit a run_end WITH the seeded legacy total, so the
     # overview "Legacy buckets remaining" tile (latest run_end) reflects test
     # runs too - not just real migrations. summary is "idx=N idx2=M " pairs.

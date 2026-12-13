@@ -5849,6 +5849,209 @@ PYEOF
 
 run_test "79. v3.1.0 test-mode UI gap: 0-legacy rows selectable, dry/test enable on selection, O1 zero-selection disables all three, dry-on-empty honest, REAL guards unchanged" test_testmode_ui_gap_v310
 
+# ----------------------------------------------------------------------------
+# Test 80: v3.1.0 test-seed BLOB defect fix (live p1 evidence 2026-12-12,
+# spike-tm/10-testmode-p1.log + 12-oneshot-probe-p1.log: default test-mode run
+# 3 cycles x 200 events -> index br_fixtures received exactly 3 BLOB events -
+# one per cycle, source = the br_seed.XXXXXX batch file - while the log
+# claimed events_posted=600). Root cause: the v2.6.0 seed path batched a whole
+# cycle into ONE multi-line oneshot file, but oneshot does NOT split lines (the
+# SAME spike-proved finding that fixed the drain path in v3.1.0 §2: single-line
+# files land individually, cluster control 5/5). Pins:
+#   (A) per-record seed delivery: stub oneshot sees N SINGLE-LINE calls (one
+#       per event), never one multi-line blob - FAILS against v3.0.x code by
+#       design (2 batched calls x lines=3 there);
+#   (B) honest count logging: the summary reports events_delivered=landed/
+#       intended (the delivered counter, never the intended one) and a
+#       shortfall is a loud WARN;
+#   (C) spool-on-failure preserved (v2.6.0 semantics): undelivered lines land
+#       in the durable spool for the next drain.
+# Transport stubs only - no Splunk needed. Seed payloads carry the
+# "test_mode":true marker; audit records (every log() line spool-first
+# delivers too) are filtered out of the assertions by that marker, and
+# failure injection hits SEED calls only (audit call numbers must not shift
+# the scenario).
+# ----------------------------------------------------------------------------
+test_seed_perrecord_v310() {
+    local t80="$TMPDIR_TEST/t80" rcA=0 rcB=0 rcC=0
+    rm -rf "$t80"; mkdir -p "$t80/bin"
+
+    # Transport stub: `add oneshot <file>` records wire truth (line count +
+    # body) into BR_TRANSPORT_LOG. Failure injection: BR_FAIL_TD_FROM=N makes
+    # the Nth and later SEED delivery (body marker "test_mode":true) exit 1;
+    # audit-record deliveries always succeed.
+    cat > "$t80/splunk-stub" <<'STUB'
+#!/bin/sh
+if [ "$1 $2" = "add oneshot" ]; then
+    f="$3"
+    body="$(cat "$f" 2>/dev/null || true)"
+    case "$body" in
+        *'"test_mode":true'*)
+            n=$(cat "${BR_TD_CALL_FILE:-/dev/null}" 2>/dev/null || echo 0)
+            n=$((n + 1))
+            printf '%s' "$n" > "${BR_TD_CALL_FILE:-/dev/null}"
+            if [ -n "${BR_FAIL_TD_FROM:-}" ] && [ "$n" -ge "$BR_FAIL_TD_FROM" ]; then
+                exit 1
+            fi
+            ;;
+    esac
+    if [ -n "${BR_TRANSPORT_LOG:-}" ]; then
+        printf 'ONESHOT lines=%s\n' "$(wc -l < "$f" 2>/dev/null || echo 0)" >> "$BR_TRANSPORT_LOG"
+        printf '%s\n' "$body" >> "$BR_TRANSPORT_LOG"
+    fi
+fi
+exit 0
+STUB
+    chmod +x "$t80/splunk-stub"
+
+    # Fake curl: roll-hot-buckets POST -> 200 (+ materializes one legacy warm
+    # bucket dir when FAKE_ROLL_HOME is set - the v3.0.4 REST-first roll seam,
+    # same as test 30); everything else -> FAKE_HTTP_CODE (search probes find
+    # no sid -> honest -1, never fabricated).
+    cat > "$t80/bin/curl" <<'CURL'
+#!/usr/bin/env bash
+url=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --config) shift; [[ "${1:-}" == "-" ]] && cat >/dev/null ;;
+        -X|-o|-m|-w|-H|--data-urlencode) shift ;;
+        http*) url="$1" ;;
+    esac
+    shift
+done
+if [[ "$url" == *roll-hot-buckets* && -n "${FAKE_ROLL_HOME:-}" ]]; then
+    idx="$(printf '%s' "$url" | sed -E 's|.*/data/indexes/([^/]+)/.*|\1|')"
+    n=$(cat "${FAKE_ROLL_HOME}/.rollcount" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    printf '%s' "$n" > "${FAKE_ROLL_HOME}/.rollcount"
+    mkdir -p "${FAKE_ROLL_HOME}/var/lib/splunk/${idx}/db/db_170000000${n}_1700000000_${n}"
+fi
+printf '%s' "${FAKE_HTTP_CODE:-200}"
+CURL
+    chmod +x "$t80/bin/curl"
+    : > "$t80/probe-empty.json"    # inconclusive cluster probe -> standalone online seeding (TM5)
+
+    # ---- leg A: per-record delivery pinned (function level, all deliver) ----
+    local tlogA="$t80/transport-a.log" spoolA="$t80/spool-a" logA="$t80/run-a.log"
+    rm -f "$tlogA"; rm -rf "$spoolA"; mkdir -p "$spoolA"
+    (
+        # shellcheck source=/dev/null
+        source "$CLI"; trap - ERR EXIT; set +e
+        # shellcheck disable=SC2034  # globals consumed by the SOURCED CLI
+        SPLUNK_USER="$(id -un)"
+        # shellcheck disable=SC2034
+        SPLUNK_BIN="$t80/splunk-stub"
+        # shellcheck disable=SC2034
+        ONESHOT_SPOOL_DIR="$spoolA"
+        # shellcheck disable=SC2034
+        LOG_FILE="$logA"
+        # shellcheck disable=SC2034
+        RUN_ID="t80-a"; REC_SEQ=0; DELIVERED_COUNT=0; SPOOLED_COUNT=0; DRAINED_COUNT=0
+        # shellcheck disable=SC2034
+        PENDING_KEYS=(); PENDING_GROUPS=()
+        # shellcheck disable=SC2034
+        SESSION_KEY=""; HEC_URL=""; HEC_TOKEN=""
+        # shellcheck disable=SC2034
+        TEST_BUCKETS=2; TEST_EVENTS=3; ROLL_WAIT=1
+        # shellcheck disable=SC2034
+        SPLUNK_DB="$t80/home-a"
+        mkdir -p "$SPLUNK_DB/testidx/db"
+        export PATH="$t80/bin:$PATH"
+        export BR_TRANSPORT_LOG="$tlogA"
+        test_mode_seed_cycles testidx oneshot
+        # --- (A) N events -> N single-line deliveries, never one blob --------
+        calls="$(grep -c '^ONESHOT ' "$tlogA" 2>/dev/null || echo 0)"
+        td_blocks="$(awk '/^ONESHOT lines=/{n=$2; sub("lines=","",n); getline body; if (body ~ /"test_mode":true/) {c++; if (n != 1) bad++}} END{printf "%d %d", c+0, bad+0}' "$tlogA" 2>/dev/null || echo "0 0")"
+        td="${td_blocks%% *}"; tdbad="${td_blocks##* }"
+        [[ "$td" == "6" ]] || { echo "ASSERT-FAIL: seed deliveries seen: $td (want 6 single-line calls - one per event; the v2.6.0 batch landed ONE blob per cycle)"; exit 1; }
+        [[ "$tdbad" == "0" ]] || { echo "ASSERT-FAIL: $tdbad seed call(s) carried MORE than one line (BLOB defect, D1 family)"; exit 1; }
+        seqs_ok=1
+        for i in 0 1 2 3 4 5; do
+            n="$(grep -c "\"seq\":$i," "$tlogA" 2>/dev/null || echo 0)"
+            [[ "$n" == "1" ]] || { seqs_ok=0; echo "ASSERT-FAIL: seed seq $i delivered $n times (want exactly 1 - each event individually)"; }
+        done
+        [[ $seqs_ok -eq 1 ]] || exit 1
+        # --- counters: intended vs ACTUALLY delivered ------------------------
+        [[ "${TESTMODE_SEQ_TOTAL:-0}" == "6" && "${TESTMODE_LANDED_TOTAL:-0}" == "6" ]] || {
+            echo "ASSERT-FAIL: SEQ_TOTAL=${TESTMODE_SEQ_TOTAL:-?} LANDED_TOTAL=${TESTMODE_LANDED_TOTAL:-?} (want 6/6)"; exit 1; }
+        grep -q "(3/3 event(s) delivered)" "$logA" || { echo "ASSERT-FAIL: per-cycle line lacks the delivered count"; exit 1; }
+        if grep -q "SEED SHORTFALL" "$logA"; then echo "ASSERT-FAIL: shortfall WARN on a fully-delivered run"; exit 1; fi
+        exit 0
+    ) > "$t80/out-a.log" 2>&1 || rcA=$?
+    if [[ $rcA -ne 0 ]]; then
+        printf '  leg A (per-record seed delivery) FAILED:\n' >&2
+        sed 's/^/    /' "$t80/out-a.log" >&2
+        return 1
+    fi
+
+    # ---- leg B: e2e honest summary - all delivered (6/6, no shortfall) ------
+    local fxB tlogB="$t80/transport-b.log" logB="$t80/run-b.log" outB
+    rm -f "$tlogB" "$logB"
+    fxB="$(build_fixture)"
+    mkdir -p "$fxB/var/lib/splunk/testidx/db"
+    cp "$t80/splunk-stub" "$fxB/bin/splunk"; chmod +x "$fxB/bin/splunk"
+    rm -f "$fxB/.rollcount"
+    outB="$(PATH="$t80/bin:$PATH" \
+        BR_TRANSPORT_LOG="$tlogB" BR_TD_CALL_FILE="$t80/td-calls-b" \
+        FAKE_ROLL_HOME="$fxB" FAKE_HTTP_CODE=200 \
+        BUCKET_ROLLER_CLUSTER_PROBE_FILE="$t80/probe-empty.json" \
+        BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$t80/spool-b" \
+        BUCKET_ROLLER_TEST_RETRY_WAIT=1 \
+        BUCKET_ROLLER_SPLUNK_USER="$(id -un)" \
+        "$CLI" --test-mode --yes -i testidx --test-buckets 2 --test-events 3 --roll-wait 1 \
+        --splunk-home "$fxB" \
+        --log-file "$logB" --lock-file "$t80/lock-b" 2>&1)"
+    rcB=$?
+    [[ $rcB -eq 0 ]] || { printf '  leg B exit %d\noutput:\n%s\n' "$rcB" "$outB" >&2; return 1; }
+    td="$(awk '/^ONESHOT lines=/{n=$2; sub("lines=","",n); getline body; if (body ~ /"test_mode":true/) {c++; if (n != 1) bad++}} END{printf "%d %d", c+0, bad+0}' "$tlogB" 2>/dev/null || echo "0 0")"
+    [[ "${td%% *}" == "6" && "${td##* }" == "0" ]] || { printf '  leg B: seed deliveries %s (want 6 single-line)\n' "$td" >&2; return 1; }
+    grep -q 'events_delivered=6/6' "$logB" || { printf '  leg B: summary lacks events_delivered=6/6:\n%s\n' "$(grep test_seed "$logB" | tail -5)" >&2; return 1; }
+    if grep -q 'SEED SHORTFALL' "$logB"; then printf '  leg B: phantom shortfall WARN on a fully-delivered run\n' >&2; return 1; fi
+    printf '%s' "$outB" | grep -q 'Test seeding complete' || { printf '  leg B: completion banner missing\n' >&2; return 1; }
+
+    # ---- leg C: shortfall is LOUD + spool-on-failure preserved --------------
+    # seed delivery fails from the 2nd seed call on: event 1 (seq 0) lands,
+    # event 2 (seq 1) fails -> the failed line + the cycle remainder spool,
+    # the cycle loop moves on; the summary must report 1/3 (delivered, not
+    # intended) and WARN loudly.
+    local fx C tlogC="$t80/transport-c.log" logC="$t80/run-c.log" spoolC="$t80/spool-c" outC
+    rm -f "$tlogC" "$logC"; rm -rf "$spoolC"
+    fx="$(build_fixture)"
+    mkdir -p "$fx/var/lib/splunk/testidx/db"
+    cp "$t80/splunk-stub" "$fx/bin/splunk"; chmod +x "$fx/bin/splunk"
+    rm -f "$fx/.rollcount"
+    outC="$(PATH="$t80/bin:$PATH" \
+        BR_TRANSPORT_LOG="$tlogC" BR_TD_CALL_FILE="$t80/td-calls-c" BR_FAIL_TD_FROM=2 \
+        FAKE_ROLL_HOME="$fx" FAKE_HTTP_CODE=200 \
+        BUCKET_ROLLER_CLUSTER_PROBE_FILE="$t80/probe-empty.json" \
+        BUCKET_ROLLER_ONESHOT_SPOOL_DIR="$spoolC" \
+        BUCKET_ROLLER_TEST_RETRY_WAIT=1 \
+        BUCKET_ROLLER_SPLUNK_USER="$(id -un)" \
+        "$CLI" --test-mode --yes -i testidx --test-buckets 2 --test-events 3 --roll-wait 1 \
+        --splunk-home "$fx" \
+        --log-file "$logC" --lock-file "$t80/lock-c" 2>&1)"
+    rcC=$?
+    # rc=0 is legitimate here: the ensure step's roll retries materialize the
+    # legacy dir, so verification passes - the HONESTY is in the counts + WARNs.
+    [[ $rcC -eq 0 ]] || { printf '  leg C exit %d\noutput:\n%s\n' "$rcC" "$outC" >&2; return 1; }
+    # (C1) spool-on-failure: the undelivered seed lines are in the durable spool
+    grep -q '"seq":1,"cycle":1' "$spoolC/oneshot.ndjson" || { printf '  leg C: spool lacks the failed seed line (seq 1)\n' >&2; return 1; }
+    grep -q '"seq":2,"cycle":1' "$spoolC/oneshot.ndjson" || { printf '  leg C: spool lacks the cycle-remainder line (seq 2)\n' >&2; return 1; }
+    n_spooled="$(grep -c '"test_mode":true' "$spoolC/oneshot.ndjson" 2>/dev/null || echo 0)"
+    [[ "$n_spooled" == "2" ]] || { printf '  leg C: spooled seed lines=%s (want exactly 2 - failed line + remainder)\n' "$n_spooled" >&2; return 1; }
+    # (C2) only the first seed event reached the wire, as ONE single line
+    td="$(awk '/^ONESHOT lines=/{n=$2; sub("lines=","",n); getline body; if (body ~ /"test_mode":true/) {c++; if (n != 1) bad++}} END{printf "%d %d", c+0, bad+0}' "$tlogC" 2>/dev/null || echo "0 0")"
+    [[ "${td%% *}" == "1" && "${td##* }" == "0" ]] || { printf '  leg C: wire seed deliveries %s (want 1 single-line)\n' "$td" >&2; return 1; }
+    # (C3) honest counts: summary reports DELIVERED (1/3), never the intended 3
+    grep -q 'events_delivered=1/3' "$logC" || { printf '  leg C: summary lacks events_delivered=1/3:\n%s\n' "$(grep test_seed "$logC" | tail -6)" >&2; return 1; }
+    grep -q 'SEED SHORTFALL for index testidx: intended 3 synthetic event(s) but 1 were delivered' "$logC" || { printf '  leg C: per-index shortfall WARN missing\n' >&2; return 1; }
+    grep -q 'SEED SHORTFALL: intended 3 synthetic event(s) but only 1 were delivered' "$logC" || { printf '  leg C: summary shortfall WARN missing\n' >&2; return 1; }
+    grep -q 'could not be delivered via oneshot (line 2/3); 2 line(s) spooled' "$logC" || { printf '  leg C: delivery-failure WARN missing\n' >&2; return 1; }
+    return 0
+}
+
+run_test "80. v3.1.0 test-seed blob fix: per-record seed delivery (N single-line oneshot calls, never 1 blob - fails on v3.0.x by design) + honest events_delivered counting (shortfall LOUD WARN) + spool-on-failure preserved" test_seed_perrecord_v310
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

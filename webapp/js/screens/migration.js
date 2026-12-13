@@ -74,7 +74,7 @@
         '<li><code>-index &lt;name&gt;</code> — the index to migrate, repeat per index. Required.</li>' +
         '<li><code>-dry_run</code> — default <b>false: a REAL run</b>. Keep true until a backup exists.</li>' +
         '<li><code>-roll_wait 10</code> — max seconds for hot buckets to roll.</li></ul>' +
-        '<h4>rehearsal (test mode)</h4><ul><li><code>-test_buckets 3</code> warm-bucket cycles (1–50) · <code>-test_events 200</code> per cycle (1–10000)</li></ul></div></section>' +
+        '<h4>rehearsal (test mode)</h4><ul><li><code>-test_buckets 3</code> warm-bucket cycles (1–50) · <code>-test_events 200</code> events per cycle (1–10000) — each event lands <b>individually</b> (v3.1.0: per-record oneshot delivery, one CLI call per event; large N is slow — keep it modest, or configure HEC for faster per-event POSTs)</li></ul></div></section>' +
         '<section class="panel" style="animation-delay:.26s"><div class="ph"><h2>What a roll does</h2><span class="sub">per bucket</span></div>' +
         '<div class="opts"><ul><li>1 · scan candidate buckets in db/</li><li>2 · copy to colddb/ with checksum verify</li>' +
         '<li>3 · write audit row + run_id</li><li>4 · leave db/ entry for Splunk to drop</li></ul></div></section>' +

@@ -22,6 +22,19 @@ Management Record per run, and restart-lifecycle visibility.
 * **F-F per-record events (§2)**: spool batches drain as N separate
   single-line deliveries (no more multi-line blob events), each carrying its
   own deterministic key; drain confirms per record before truncate.
+* **F-F test-seed blob fix (defect, live p1 evidence 2026-12-12)**: the
+  test-mode seeding cycles had the SAME blob defect the drain fix addressed -
+  a whole cycle was batched into ONE multi-line `splunk add oneshot` file, so
+  3 cycles x 200 events landed as exactly 3 blob events while the log claimed
+  `events_posted=600` (the intended counter). Seeding now delivers PER RECORD
+  (one single-line file = one oneshot call per event, the §2 pattern); the
+  summary reports `events_delivered=landed/intended` (the ACTUAL delivered
+  count) and a shortfall is a loud WARN; spool-on-failure semantics unchanged
+  (undelivered lines drain later, never lost). Honest cost note in --help/UI:
+  one CLI call per event (~1-3 s lab-measured) - default 3x200 takes
+  minutes-to-tens-of-minutes, the max config (50 x 10000) is a multi-day
+  operation; never silently degraded back to blobs. Suite test 80 pins all
+  three (fails against pre-fix code by design).
 * **Verification pass (§3/§3A)**: every rename registers a `verify_target`
   record (audit index); two scheduled stanzas plus the `bucket-roller
   --verify` CLI engine (br_verify.py reference impl) emit
