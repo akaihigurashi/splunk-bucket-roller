@@ -264,6 +264,20 @@ Management Record per run, and restart-lifecycle visibility.
   snapshot schedule now scan `index=*` (internal indexes appear; dashboards
   can filter). Test 74 gates flipped to pin the valid forms + the validated
   subsearch shape (and FAIL against the pre-fix text); test 87's ack gate too.
+* **Confirm read-back TLS on the keyed export branch (DEFECT H, live p1
+  evidence 2026-12-13)**: `br_search_export`'s keyed branch curled
+  `/services/search/jobs/export` WITHOUT `-k` - against the self-signed LOCAL
+  management cert TLS verification failed the request (curl HTTP 000, rc 1)
+  while the SAME request with `-k` answers 200 (auth matrix live-proved:
+  `Authorization: Splunk <key>` header -> 200; unauth -> 401; basic admin ->
+  200 = forbidden by the zero-credentials promise). The unauth branch always
+  carried `-sk` (the product-wide stance for localhost mgmt REST), so with a
+  session key present the confirm read-back could NEVER succeed:
+  `--drain-spool` kept every record and re-delivered DUPLICATES each run (the
+  same event_key indexed twice; the spool grew 237 -> 247 lines over two
+  drains). The keyed branch now carries `-k`; header format and unauth branch
+  UNCHANGED. Test 91 pins the flag + both branches + the unchanged shapes (and
+  FAILS against the pre-fix code).
 
 ## v3.0.9
 

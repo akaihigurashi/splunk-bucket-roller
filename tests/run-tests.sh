@@ -7370,6 +7370,42 @@ JSEOF
 
 run_test "90. v3.1.0 F-SOURCETYPE fix: json_field_first tolerates compact AND spaced json.dumps envelopes (first-occurrence index wins; '{' collapse impossible); the --verify record path lands per-record with sourcetype bucket_roller:verify_count|verify_placement|verify_verdict (never '{', envelope _raw intact); A3 UI visibility: br_api._spool_pending honest count + Setup screen names the stuck count and the splunk-login/--drain-spool recovery" test_verify_sourcetype_v310
 
+# ----------------------------------------------------------------------------
+# Test 91: v3.1.0 DEFECT H fix (live p1 evidence 2026-12-13, Splunk 9.4.x):
+# br_search_export's KEYED branch curled /services/search/jobs/export WITHOUT
+# -k - against the self-signed LOCAL management cert TLS verification failed
+# the request (curl HTTP 000, rc 1) while the SAME request with -k answers 200
+# (auth matrix live-proved: 'Authorization: Splunk <key>' header -> 200;
+# unauth -> 401; basic admin -> 200 = FORBIDDEN zero-credentials violation).
+# Consequence: confirm read-back could NEVER succeed -> --drain-spool kept
+# every record and re-delivered DUPLICATES each run (same event_key indexed
+# twice; spool grew 237 -> 247 lines over two drains). The unauth branch
+# ALWAYS carried -sk (product-wide stance for localhost mgmt REST). Pins:
+# the keyed-branch curl carries -k, BOTH branches remain, the header format
+# and the unauth -sk shape are UNCHANGED. FAILS against the pre-fix code.
+# ----------------------------------------------------------------------------
+test_confirm_export_tls_v310() {
+    local body keyed
+    [[ -f "$CLI" ]] || { printf '  %s missing\n' "$CLI" >&2; return 1; }
+    body="$(sed -n '/^br_search_export()/,/^}/p' "$CLI")"
+    [[ -n "$body" ]] || { printf '  br_search_export() missing\n' >&2; return 1; }
+    # both branches intact: keyed (SESSION_KEY non-empty) + the unauth else
+    grep -q 'SESSION_KEY:-' <<< "$body" \
+        || { printf '  keyed branch missing from br_search_export\n' >&2; return 1; }
+    grep -q 'curl -sk -m 20' <<< "$body" \
+        || { printf '  unauth branch curl shape changed (must stay -sk)\n' >&2; return 1; }
+    grep -q 'Authorization: Splunk %s' <<< "$body" \
+        || { printf '  keyed header format changed (must stay Authorization: Splunk <key>)\n' >&2; return 1; }
+    # DEFECT H pin: the KEYED branch's curl invocation carries a standalone -k
+    keyed="$(sed -n '/SESSION_KEY:-.*then/,/^[[:space:]]*else$/p' <<< "$body")"
+    [[ "$keyed" == *curl* ]] || { printf '  keyed branch has no curl invocation\n' >&2; return 1; }
+    grep -q 'curl -sSk -m 20 --config' <<< "$keyed" \
+        || { printf '  keyed-branch curl lacks -k (DEFECT H regression: HTTP 000 on self-signed local cert -> confirm read-back never succeeds -> duplicates + unbounded spool growth)\n' >&2; return 1; }
+    return 0
+}
+
+run_test "91. v3.1.0 DEFECT H fix: br_search_export KEYED branch carries -k (live p1: without it the keyed export returns HTTP 000 on the self-signed local mgmt cert -> confirm read-back can never succeed -> --drain-spool re-delivers DUPLICATES + spool grows unboundedly); both branches intact, 'Authorization: Splunk <key>' header format + unauth -sk shape UNCHANGED" test_confirm_export_tls_v310
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

@@ -1210,9 +1210,20 @@ br_search_export() {
     command -v curl >/dev/null 2>&1 || return 1
     body_file="$(mktemp 2>/dev/null)" || return 1
     if [[ -n "${SESSION_KEY:-}" ]]; then
+        # v3.1.0 DEFECT H fix (live p1 2026-12-13): the keyed export MUST carry
+        # -k like the unauth branch below - against the self-signed LOCAL mgmt
+        # cert, TLS failure made the keyed export return HTTP 000 (rc 1) while
+        # the SAME request with -k answers 200: confirm read-back could never
+        # succeed, so --drain-spool kept every record and re-delivered
+        # DUPLICATES each run (same event_key indexed twice; spool grew
+        # 237 -> 247 lines over two drains). Auth matrix (with -k,
+        # /services/search/jobs/export): 'Authorization: Splunk <key>' header
+        # -> 200 (the format below - correct); unauth -> 401; basic admin -> 200
+        # (FORBIDDEN: zero-credentials promise). Header format + unauth branch
+        # UNCHANGED; localhost mgmt REST stance product-wide is -k.
         code="$(
             printf 'header = "Authorization: Splunk %s"\n' "$(hec_cfg_escape "$SESSION_KEY")" \
-                | curl -sS -m 20 --config - -o "$body_file" -w '%{http_code}' \
+                | curl -sSk -m 20 --config - -o "$body_file" -w '%{http_code}' \
                     --data-urlencode "search=${spl}" \
                     --data-urlencode "output_mode=json" \
                     --data-urlencode "earliest_time=0" \
