@@ -657,9 +657,11 @@ def _tail_error(out):
     return lines[-1][:300] if lines else "action exited non-zero"
 
 
-def _run(cmd, timeout):
-    """Run a CLI code path; (returncode, combined output)."""
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def _run(cmd, timeout, env=None):
+    """Run a CLI code path; (returncode, combined output). env=None inherits
+    the parent environment; pass an explicit dict for env-only secrets."""
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                          env=env)
     out = proc.stdout or ""
     if proc.stderr:
         out += ("\n" if out else "") + proc.stderr
@@ -722,11 +724,13 @@ def roles_ok(roles, destructive):
     return bool(roles) and "admin" in roles
 
 
-def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=False,
-                  session_key=None):
+def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=False):
     # requested-via 'app': the CLI's audit vocabulary knows exactly two origins
     # ('app' = via the Splunk Web app surface - dashboards AND the SPA - 'cli');
     # lab-proved v3.0.0: anything else exits 2 before the queue file exists.
+    # v3.1.1 argv hygiene: the OPERATOR's session key NEVER rides this argv
+    # (ps-visible) - it goes ENV-only via queue_env() below; the worker still
+    # passes it to the CLI via ENV and blanks it before terminal job moves.
     cmd = ["bash", ENQUEUE_BIN, "--requested-via", "app"]
     for name in idxs:
         cmd += ["--index", name]
@@ -734,12 +738,6 @@ def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=Fal
         cmd.append("--dry-run")
     if force:
         cmd.append("--force")  # v3.0.3 operator bypass (job spec records it)
-    # v3.0.4 enterprise auth-wall fix: thread the OPERATOR's session key so the
-    # CLI can do authenticated local management REST (roll-hot-buckets on
-    # enterprise). Short-lived argv of the enqueue spawn only; the worker
-    # passes it to the CLI via ENV and blanks it before terminal job moves.
-    if session_key:
-        cmd += ["--session-key", str(session_key)]
     if test_mode:
         cmd.append("--test-mode")
         for knob, val, lo, hi in (("test_buckets", test_buckets, 1, 50),
@@ -754,6 +752,20 @@ def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=Fal
                 raise ValueError("--%s must be %d-%d" % (knob.replace("_", "-"), lo, hi))
             cmd += ["--" + knob.replace("_", "-"), str(n)]
     return cmd
+
+
+def queue_env(session_key=None):
+    """Environment for the enqueue spawn - v3.1.1 argv hygiene. The operator
+    session key rides ENV ONLY, via BUCKET_ROLLER_AUTH: the app's EXISTING
+    operator-session env channel (the CLI reads it, the worker threads it to
+    the CLI via env, the guard lib reads it - no new credential name). argv
+    is ps-visible, so the key NEVER goes there. None/empty => inherit the
+    parent environment untouched (the no-key path is byte-identical)."""
+    if not session_key:
+        return None
+    env = dict(os.environ)
+    env["BUCKET_ROLLER_AUTH"] = str(session_key)
+    return env
 
 
 # ---- v3.0.6 index-read helpers (operator-session search; labeled fallback) --
@@ -1700,8 +1712,8 @@ class BrApiHandler(BaseRestHandler):
                 rc, out = _run(queue_command(idxs, bool(body.get("dry_run")),
                                              bool(body.get("test_mode")),
                                              body.get("test_buckets"), body.get("test_events"),
-                                             force,
-                                             session_key=getattr(self, "sessionKey", None)), 300)
+                                             force), 300,
+                               env=queue_env(getattr(self, "sessionKey", None)))
                 m = JOB_ID_RE.search(out or "")
                 payload = {"ok": rc == 0, "action": "queue", "user": user,
                            "job_id": m.group(1) if m else None,

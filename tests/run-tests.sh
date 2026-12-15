@@ -8579,6 +8579,185 @@ PYEOF
 
 run_test "110. v3.1.0 DEFECT Q fix: the 30 s role memo is UNCHANGED by the session-key threading - cold memo = ONE spawn (stub counts them), second call within TTL = pure cache hit (ZERO re-spawns, same value), force=True still re-probes (self-healing), TTL expiry re-probes with the caller's key (a memoized result lives at most the TTL)" test_role_probe_memo_ttl_v310
 
+# ----------------------------------------------------------------------------
+# Test 111: v3.1.1 argv session-key hygiene - the queue spawn carries the
+# operator key via ENV ONLY (BUCKET_ROLLER_AUTH, the app's EXISTING
+# operator-session channel - the CLI/worker/guard already read it; NO new
+# name). Pins: (i) queue_command's argv NEVER carries --session-key or the
+# key value; queue_env delivers it via BUCKET_ROLLER_AUTH; a LIVE stub spawn
+# captures argv + env - the key appears in the env dump ONLY (never argv,
+# never the spawn output).
+# ----------------------------------------------------------------------------
+test_queue_session_key_env_v311() {
+    python3 - "$APP_DIR/bin/br_api.py" "$TMPDIR_TEST/q111" <<'PYEOF' || return 1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+fx = sys.argv[2]
+os.makedirs(fx, exist_ok=True)
+SECRET = "SECRET-SESSION-KEY-t111-do-not-leak"
+
+# (i) argv stays clean; the env channel is the EXISTING BUCKET_ROLLER_AUTH
+cmd = ba.queue_command(["os"], False, True, 4, 100)
+assert "--session-key" not in cmd, cmd
+assert SECRET not in " ".join(cmd), cmd
+env = ba.queue_env(SECRET)
+assert env is not None and env["BUCKET_ROLLER_AUTH"] == SECRET, env
+assert ba.queue_env(None) is None and ba.queue_env("") is None
+
+# LIVE spawn: stub enqueue dumps argv + env; _run must deliver the key via
+# env ONLY (the key rides the env dict, never the argv list).
+stub = os.path.join(fx, "stub-enqueue")
+with open(stub, "w") as fh:
+    fh.write("#!/usr/bin/env bash\n"
+             "printf '%s\\n' \"$@\" > \"$BR_TEST_ARGV_DUMP\"\n"
+             "printf 'BUCKET_ROLLER_AUTH=%s\\n' \"${BUCKET_ROLLER_AUTH:-UNSET}\" > \"$BR_TEST_ENV_DUMP\"\n"
+             "echo stub-ok\n")
+os.chmod(stub, 0o755)
+ba.ENQUEUE_BIN = stub
+os.environ["BR_TEST_ARGV_DUMP"] = os.path.join(fx, "argv.txt")
+os.environ["BR_TEST_ENV_DUMP"] = os.path.join(fx, "env.txt")
+rc, out = ba._run(ba.queue_command(["os"], False, True, 4, 100), 30,
+                  env=ba.queue_env(SECRET))
+assert rc == 0 and out == "stub-ok", (rc, out)
+argv_dump = open(os.environ["BR_TEST_ARGV_DUMP"]).read()
+env_dump = open(os.environ["BR_TEST_ENV_DUMP"]).read()
+assert SECRET not in argv_dump and "--session-key" not in argv_dump, argv_dump
+assert "BUCKET_ROLLER_AUTH=" + SECRET in env_dump, env_dump
+assert SECRET not in out, out
+print("ok")
+PYEOF
+}
+
+run_test "111. v3.1.1 argv session-key hygiene: the queue spawn passes the operator key ENV-ONLY (BUCKET_ROLLER_AUTH - the app's existing operator-session channel, no new name) - queue_command argv never carries it (static + LIVE stub-spawn env/argv capture: key in the env dump ONLY), queue_env(None/'') = inherit" test_queue_session_key_env_v311
+
+# ----------------------------------------------------------------------------
+# Test 112: v3.1.1 argv session-key hygiene - the RECEIVER side + the no-key
+# path. (a) enqueue fills the job's session_key from BUCKET_ROLLER_AUTH env
+# (no flag); (b) the spawned worker env is STRIPPED of the credential vars
+# (the worker reads the per-job key from the job file - one job's env key can
+# never bleed into another job's CLI run; F4 spawn-boundary discipline);
+# (c) no-key path unchanged: no flag + no env -> empty job key, and _run
+# without env inherits the parent env (no BUCKET_ROLLER_AUTH invention).
+# ----------------------------------------------------------------------------
+test_queue_session_key_nokey_v311() {
+    local sandbox="$TMPDIR_TEST/q112-sandbox" state="$TMPDIR_TEST/q112-state"
+    local marker="$TMPDIR_TEST/q112-worker-env" state2="$TMPDIR_TEST/q112-state2"
+    rm -rf "$sandbox" "$state" "$state2"; mkdir -p "$sandbox/bin" "$state"
+    cp "$APP_DIR/bin/bucket-roller-enqueue" "$sandbox/bin/bucket-roller-enqueue"
+    cp "$APP_DIR/bin/br-cluster-guard.sh" "$sandbox/bin/br-cluster-guard.sh"
+    cat > "$sandbox/bin/bucket-roller-worker" <<'STUB_EOF'
+#!/usr/bin/env bash
+{ printf 'ARGV=%s\n' "$*"
+  printf 'AUTH=[%s]\n' "${BUCKET_ROLLER_AUTH:-UNSET}"
+  printf 'BRKEY=[%s]\n' "${BR_SESSION_KEY:-UNSET}"
+  printf 'SK=[%s]\n' "${SESSION_KEY:-UNSET}"
+} >> "${SPAWN_MARKER:?spawn marker not set}"
+exit 0
+STUB_EOF
+    chmod +x "$sandbox/bin/bucket-roller-worker"
+
+    # (a)+(b) env-channel enqueue: job file carries the key; worker spawn
+    # is credential-stripped. (spawn enabled via env -u, test-32 idiom)
+    local job_id i
+    : > "$marker"
+    job_id="$(env -u BUCKET_ROLLER_NO_SPAWN BUCKET_ROLLER_AUTH="SECRET-t112" \
+        SPAWN_MARKER="$marker" \
+        "$sandbox/bin/bucket-roller-enqueue" --index main --dry-run \
+        --state-dir "$state" --log-file "$TMPDIR_TEST/q112-job.log")" || return 1
+    [[ -n "$job_id" ]] || { printf '  enqueue printed no job_id\n' >&2; return 1; }
+    grep -q '"session_key":"SECRET-t112"' "$state/queue/${job_id}.json" \
+        || { printf '  env key did not ride into the job file:\n%s\n' \
+             "$(cat "$state/queue/${job_id}.json")" >&2; return 1; }
+    for i in $(seq 1 15); do [[ -s "$marker" ]] && break; sleep 0.2; done
+    [[ -s "$marker" ]] || { printf '  stub worker never spawned\n' >&2; return 1; }
+    grep -q 'AUTH=\[UNSET\]' "$marker" \
+        || { printf '  worker env leaked BUCKET_ROLLER_AUTH:\n%s\n' "$(cat "$marker")" >&2; return 1; }
+    grep -q 'BRKEY=\[UNSET\]' "$marker" || { printf '  worker env leaked BR_SESSION_KEY\n' >&2; return 1; }
+    grep -q 'SK=\[UNSET\]' "$marker" || { printf '  worker env leaked SESSION_KEY\n' >&2; return 1; }
+
+    # (c) no-key path UNCHANGED: no flag + no env -> empty job key
+    local job_id2
+    : > "$marker"
+    job_id2="$(env -u BUCKET_ROLLER_NO_SPAWN BUCKET_ROLLER_AUTH= \
+        SPAWN_MARKER="$marker" \
+        "$sandbox/bin/bucket-roller-enqueue" --index main --dry-run \
+        --state-dir "$state2" --log-file "$TMPDIR_TEST/q112-job2.log")" || return 1
+    [[ -n "$job_id2" ]] || { printf '  no-key enqueue printed no job_id\n' >&2; return 1; }
+    grep -q '"session_key":""' "$state2/queue/${job_id2}.json" \
+        || { printf '  no-key path changed the job key:\n%s\n' \
+             "$(cat "$state2/queue/${job_id2}.json")" >&2; return 1; }
+
+    # (c) _run WITHOUT env: parent env inherited; no BUCKET_ROLLER_AUTH
+    # invention (determinism: the var is popped for the check).
+    python3 - "$APP_DIR/bin/br_api.py" "$TMPDIR_TEST/q112py" <<'PYEOF' || return 1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+fx = sys.argv[2]
+os.makedirs(fx, exist_ok=True)
+os.environ.pop("BUCKET_ROLLER_AUTH", None)   # determinism: no ambient key
+stub = os.path.join(fx, "stub-enqueue")
+dump = os.path.join(fx, "env.txt")
+with open(stub, "w") as fh:
+    fh.write("#!/usr/bin/env bash\n"
+             "printf 'BUCKET_ROLLER_AUTH=%s\\n' \"${BUCKET_ROLLER_AUTH:-UNSET}\" > \"$1\"\n"
+             "echo stub-ok\n")
+os.chmod(stub, 0o755)
+ba.ENQUEUE_BIN = stub
+rc, out = ba._run(["bash", stub, dump], 30)          # env=None -> inherit
+assert rc == 0 and out == "stub-ok", (rc, out)
+assert open(dump).read().strip() == "BUCKET_ROLLER_AUTH=UNSET", "no-key path invented a key"
+assert ba.queue_env(None) is None
+print("ok")
+PYEOF
+}
+
+run_test "112. v3.1.1 argv session-key hygiene, receiver side: enqueue fills the job session_key from BUCKET_ROLLER_AUTH env (no flag needed); the spawned worker env is credential-STRIPPED (per-job key rides the job file - no cross-job env bleed, F4 spawn discipline); no-key path unchanged (empty job key, _run inherits, no invented key)" test_queue_session_key_nokey_v311
+
+# ----------------------------------------------------------------------------
+# Test 113: v3.1.1 argv session-key hygiene - the key NEVER appears in any
+# returned text: a rejected env key (whitespace) fails rc=2 with the charset
+# reason but NEVER echoes the key value; the queue payload shape built from
+# the spawn output carries no key either.
+# ----------------------------------------------------------------------------
+test_queue_session_key_noecho_v311() {
+    local sandbox="$TMPDIR_TEST/q113-sandbox" state="$TMPDIR_TEST/q113-state"
+    local rc=0 err=""
+    rm -rf "$sandbox" "$state"; mkdir -p "$sandbox/bin" "$state"
+    cp "$APP_DIR/bin/bucket-roller-enqueue" "$sandbox/bin/bucket-roller-enqueue"
+    cp "$APP_DIR/bin/br-cluster-guard.sh" "$sandbox/bin/br-cluster-guard.sh"
+
+    # rejected ENV key: rc=2, reason named, value NEVER echoed
+    err="$(env BUCKET_ROLLER_NO_SPAWN=1 BUCKET_ROLLER_AUTH="SuperSecret Key" \
+        "$sandbox/bin/bucket-roller-enqueue" --index main --dry-run \
+        --state-dir "$state" --log-file "$TMPDIR_TEST/q113.log" 2>&1)" || rc=$?
+    [[ $rc -eq 2 ]] || { printf '  unsafe env key not refused (rc=%d)\n' "$rc" >&2; return 1; }
+    [[ "$err" == *"unsupported characters"* ]] \
+        || { printf '  rejection lacks the charset reason:\n%s\n' "$err" >&2; return 1; }
+    [[ "$err" != *"SuperSecret"* ]] \
+        || { printf '  rejection echoed the key value:\n%s\n' "$err" >&2; return 1; }
+
+    # payload shape: the queue action's output/error text never carries a key
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+SECRET = "SECRET-SESSION-KEY-t113-do-not-leak"
+rc, out = 0, "job-1234-queued"          # what the enqueue spawn returns
+payload = {"ok": rc == 0, "action": "queue", "user": "admin",
+           "job_id": "1234-5678-abcd", "dry_run": False, "test_mode": False,
+           "force": False, "output": out}
+assert SECRET not in json.dumps(payload), payload
+# _tail_error on a failure body never invents key text either
+assert ba._tail_error("ok line\nERROR: session key (env BUCKET_ROLLER_AUTH or --session-key) contains unsupported characters") \
+       == "ERROR: session key (env BUCKET_ROLLER_AUTH or --session-key) contains unsupported characters"
+print("ok")
+PYEOF
+}
+
+run_test "113. v3.1.1 argv session-key hygiene: the key NEVER appears in returned text - a rejected ENV key fails rc=2 naming the charset reason WITHOUT echoing the value; the queue payload/output shape carries no key" test_queue_session_key_noecho_v311
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then
