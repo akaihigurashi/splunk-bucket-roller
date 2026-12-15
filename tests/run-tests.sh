@@ -7701,8 +7701,9 @@ run_test "97. v3.1.0 DEFECT N fix: confirm read-back search text shape (captured
 # (fixture B, probe I 2d shape - matcher literals 3/3 live) and ALL keys
 # confirm. Also pins found_any honesty: transport rc 1 => rc 1 + no output
 # (valid search + zero rows => empty body => unconfirmed, never fake).
-# FAILS against pre-fix code (the unprojected body is the only one the
-# pre-fix search can produce, so fixture B alone would already prove it).
+# INVARIANT GUARD - holds BOTH pre-fix AND post-fix: the transport is stubbed
+# and the search string is never inspected; matcher + confirm caller are
+# byte-identical around the fix. Test 97 is the layer-reversion guard.
 # ----------------------------------------------------------------------------
 test_confirm_matcher_contract_v310() {
     local keys k landed rc
@@ -7739,8 +7740,9 @@ run_test "98. v3.1.0 DEFECT N fix: matcher-vs-real-body contract from the live p
 # file AND the pending list, unconfirmed keys stay (both), DELIVERED_COUNT
 # counts confirmed-only. Drives the real confirm path (confirm_landed_keys ->
 # spool_filter_out_keys) instead of the BUCKET_ROLLER_CONFIRM_SEARCH_CMD seam.
-# FAILS against pre-fix code (the stub answers the projected shape the
-# pre-fix search text could never request).
+# INVARIANT GUARD - holds BOTH pre-fix AND post-fix: the stub answers the
+# projected shape without inspecting the search text; the confirm path is
+# byte-identical around the fix. Test 97 is the layer-reversion guard.
 # ----------------------------------------------------------------------------
 test_confirm_pending_e2e_v310() {
     local spool_dir confirmed unconfirmed dc_before dc_after i line

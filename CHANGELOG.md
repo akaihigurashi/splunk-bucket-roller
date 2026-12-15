@@ -346,8 +346,11 @@ Management Record per run, and restart-lifecycle visibility.
    zero rows = unconfirmed, never fake) are UNCHANGED. Tests 97-99 pin the
    search-text shape (paren balance + pipeline + exact where per key), the
    matcher-vs-real-body contract on the live-probe fixtures, and the
-   confirm_pending_records end-to-end spool drain (all FAIL against pre-fix
-   code).
+   confirm_pending_records end-to-end spool drain. Only test 97 (the
+   search-string captor) is the layer-reversion guard - it fails on EVERY
+   one of the three layer reverts (verifier hand-simulated all three);
+   tests 98-99 stub the transport and are invariant guards holding before
+   AND after the fix.
 
 ## v3.0.9
 
