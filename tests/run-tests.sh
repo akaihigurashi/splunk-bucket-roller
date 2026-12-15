@@ -8436,6 +8436,149 @@ test_confirm_pending_hec_window_v310() {
 
 run_test "108. v3.1.0 DEFECT P fix: in-run + HEC paths - confirm_pending_records keeps FRESH pending records at earliest=-24h EXACTLY, widens for an OLD pending record (covers its landing), falls back to -24h when time-less, rebuilds PENDING_TIMES parallel to keys/groups and RESTORES CONFIRM_EARLIEST (main-shell leak guard); hec_spool_drain shares the confirm_spool_lines floor (static guard) and confirms+truncates an OLD HEC row under the widened window; HEC-unconfigured lab shape keeps spool + WARN with ZERO searches (shape-safe)" test_confirm_pending_hec_window_v310
 
+# ----------------------------------------------------------------------------
+# Test 109: v3.1.0 DEFECT Q fix - the status role probe authenticates with the
+# OPERATOR session: _node_role threads the handler's session key into the
+# guard-lib subprocess env as BR_ROLE_SESSION_KEY (the lib's keyed-retry var,
+# br-cluster-guard.sh) at EVERY call site (build_payload status + verify_dispatch
+# re-probe). Harness idiom = test 62's stub guard lib: br_role_self_configure
+# records the key env it was spawned with. Pins: (i) with a key the probe env
+# carries it; (ii) no-key context -> var ABSENT (unauth probe -> honest
+# fail-safe, unchanged); (iii) the key NEVER leaks into the probe returns or
+# the status payload (env-passing only).
+# ----------------------------------------------------------------------------
+test_role_probe_session_key_v310() {
+    local fx="$TMPDIR_TEST/role109"
+    rm -rf "$fx"; mkdir -p "$fx/etc/apps/br/bin" "$fx/etc" "$fx/bin"
+    printf 'guid = role109\n' > "$fx/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$fx/bin/splunk"; chmod +x "$fx/bin/splunk"
+    cp "$APP_DIR/bin/br_api.py" "$APP_DIR/bin/br_logparse.py" \
+       "$APP_DIR/bin/br_eventcount.py" "$fx/etc/apps/br/bin/"
+    cat > "$fx/etc/apps/br/bin/br-cluster-guard.sh" <<'STUB_EOF'
+br_role_self_configure() {
+    printf '%s\n' "${BR_ROLE_SESSION_KEY:-UNSET}" > "$BR_TEST_ROLE_KEY_ECHO"
+    printf 'member\nstub evidence: master/buckets 200\n'
+}
+br_cluster_report() { printf 'standalone\n'; }
+br_cluster_detail() { printf 'detail-line\n'; }
+STUB_EOF
+
+    BUCKET_ROLLER_SPLUNK_HOME="$fx" BR_TEST_ROLE_KEY_ECHO="$fx/keyecho" \
+    python3 - "$fx/etc/apps/br/bin/br_api.py" "$fx" <<'PYEOF' || return 1
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+fx = sys.argv[2]
+SECRET = "SECRET-SESSION-KEY-t109-do-not-leak"
+os.environ.pop("BR_ROLE_SESSION_KEY", None)   # determinism: no ambient key
+
+def seen_key():
+    with open(os.path.join(fx, "keyecho")) as f:
+        return f.read().strip()
+
+# (i) WITH a session key: the spawned probe env carries BR_ROLE_SESSION_KEY
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+out = ba._node_role(session_key=SECRET)
+assert out["role"] == "member", out
+assert seen_key() == SECRET, "probe env did not carry the key: %r" % seen_key()
+
+# (iii) status call site: build_payload(session_key=...) threads the key into
+# the probe (fresh memo -> a REAL spawn happens) and the key NEVER appears in
+# the payload JSON (only the role string does).
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+ba.LOG_FILE = os.path.join(fx, "absent.log")
+ba.LIFECYCLE_FILE = os.path.join(fx, "absent-lifecycle.ndjson")
+ba.INDEX_MGMT_URI = "http://127.0.0.1:1"   # dead endpoint: honest local fallback
+ident = ba._idx_identity()
+for name, vkey in (("audit", "rows"), ("snapshot", "records"),
+                   ("verify", "records"), ("lifecycle", "anchors")):
+    ba._cache_write(name, {"identity": ident, vkey: None,
+                           "error": "management REST unreachable after retry: fixture"})
+payload = ba.build_payload(session_key=SECRET)
+assert seen_key() == SECRET, "build_payload did not thread the key into the probe"
+blob = json.dumps(payload)
+assert SECRET not in blob, "session key leaked into the status payload"
+assert payload["verify"]["node_role"] in ("master", "member", "standalone", "unknown"), payload["verify"]
+assert SECRET not in json.dumps(out), "key leaked into the probe return"
+
+# (ii) NO-key (anonymous) context: var ABSENT -> unauth probe -> honest
+# fail-safe path unchanged (the ENV contract is what the web layer owns; the
+# lib's 401x2 -> unknown fail-safe is the lib's, already designed + tested).
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+out2 = ba._node_role()
+assert seen_key() == "UNSET", "no-key context leaked a key into the probe env: %r" % seen_key()
+assert SECRET not in json.dumps(out2), "key leaked into the no-key probe return"
+print("ok")
+PYEOF
+
+    rm -rf "$fx"
+    return 0
+}
+
+run_test "109. v3.1.0 DEFECT Q fix: the status role probe authenticates with the operator session - _node_role threads self.sessionKey into the guard-lib subprocess env as BR_ROLE_SESSION_KEY at EVERY call site (stub-lib env capture, test-62 idiom): with a key the spawn carries it (build_payload status + fresh-memo spawn proven), no-key anonymous context leaves the var ABSENT (unauth probe -> designed fail-safe, byte-identical to pre-fix), and the key NEVER leaks into probe returns or the status payload JSON (env-passing only)" test_role_probe_session_key_v310
+
+# ----------------------------------------------------------------------------
+# Test 110: v3.1.0 DEFECT Q fix - the 30 s role memo is UNCHANGED by the
+# session-key threading: a second call within TTL is a pure cache hit (ZERO
+# re-spawns), force=True still re-probes, and TTL expiry re-probes (the
+# docstring promise: a memoized result - incl. "unknown" - lives at most the
+# TTL, then re-probes WITH whatever key the caller holds). Stub lib counts
+# spawns in a marker file via the env-passed path.
+# ----------------------------------------------------------------------------
+test_role_probe_memo_ttl_v310() {
+    local fx="$TMPDIR_TEST/role110"
+    rm -rf "$fx"; mkdir -p "$fx/etc/apps/br/bin" "$fx/etc" "$fx/bin"
+    printf 'guid = role110\n' > "$fx/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$fx/bin/splunk"; chmod +x "$fx/bin/splunk"
+    cp "$APP_DIR/bin/br_api.py" "$APP_DIR/bin/br_logparse.py" "$fx/etc/apps/br/bin/"
+    cat > "$fx/etc/apps/br/bin/br-cluster-guard.sh" <<'STUB_EOF'
+br_role_self_configure() {
+    printf 'spawn\n' >> "$BR_TEST_ROLE_CALLS"
+    printf 'member\nstub evidence\n'
+}
+STUB_EOF
+
+    BUCKET_ROLLER_SPLUNK_HOME="$fx" BR_TEST_ROLE_CALLS="$fx/calls" \
+    python3 - "$fx/etc/apps/br/bin/br_api.py" "$fx" <<'PYEOF' || return 1
+import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+fx = sys.argv[2]
+calls = os.path.join(fx, "calls")
+os.environ.pop("BR_ROLE_SESSION_KEY", None)
+
+def spawns():
+    try:
+        with open(calls) as f:
+            return len(f.read().splitlines())
+    except OSError:
+        return 0
+
+# cold memo -> exactly ONE spawn, carrying the key
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+out1 = ba._node_role(force=True, session_key="k110")
+assert spawns() == 1 and out1["role"] == "member", (spawns(), out1)
+# within TTL -> PURE cache hit: no respawn, same value (memo honored)
+out2 = ba._node_role(session_key="k110")
+assert spawns() == 1, "second call within TTL re-spawned the probe"
+assert out2 == out1, out2
+# force=True -> re-probe regardless of the memo (self-healing contract)
+ba._node_role(force=True, session_key="k110")
+assert spawns() == 2, "force=True did not re-probe"
+# TTL expiry -> re-probe with the caller's key (docstring promise: a memoized
+# result lives at most 30 s, then the next call re-probes)
+ba._ROLE_CACHE[0] -= 31
+out3 = ba._node_role(session_key="k110")
+assert spawns() == 3 and out3["role"] == "member", (spawns(), out3)
+print("ok")
+PYEOF
+
+    rm -rf "$fx"
+    return 0
+}
+
+run_test "110. v3.1.0 DEFECT Q fix: the 30 s role memo is UNCHANGED by the session-key threading - cold memo = ONE spawn (stub counts them), second call within TTL = pure cache hit (ZERO re-spawns, same value), force=True still re-probes (self-healing), TTL expiry re-probes with the caller's key (a memoized result lives at most the TTL)" test_role_probe_memo_ttl_v310
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

@@ -424,6 +424,24 @@ Management Record per run, and restart-lifecycle visibility.
    pre-fix code. NOT touched: `br_verify.py` producer shape (spaced JSON is
    fine - landing time is platform behaviour), `oneshot_spool_drain`'s POST
    path, `spool_filter_out_keys`, `dispatch_payload`.
+ * **Status role probe authenticates with the operator session (DEFECT Q,
+   rehearsal finding 2026-12-15, fixtest round 9)**: `br_api._node_role`
+   spawned the guard-lib role probe with only `BUCKET_ROLLER_SPLUNK_HOME` in
+   the env, so the lib's keyed retry (which reads
+   `BR_ROLE_SESSION_KEY:-SESSION_KEY:-BUCKET_ROLLER_AUTH`) never fired:
+   unauth `master/buckets` + `peer/buckets` = 401x2 -> the DESIGNED
+   "unknown" fail-safe, even when the operator IS authenticated (the CLI
+   path works because it autloads the cached session). The handler's
+   session key is now threaded into the probe env as `BR_ROLE_SESSION_KEY`
+   at EVERY call site (status payload + `verify_dispatch` force re-probe);
+   ENV-passing only - the key never appears in logs, notes, error text, or
+   status payloads, and a no-key (anonymous) context leaves the var absent
+   so the unauth-probe fail-safe path is byte-identical to pre-fix. The 30 s
+   role memo is unchanged (a memoized result - incl. "unknown" - lives at
+   most the TTL, then re-probes with the caller's key). Tests 109-110 pin
+   key threading + env capture, the no-key contract, zero key leakage, and
+   the memo TTL. NOT touched: `br-cluster-guard.sh` (already consumes the
+   var), `bin/bucket-roller`, `br_verify.py`.
 
 ## v3.0.9
 

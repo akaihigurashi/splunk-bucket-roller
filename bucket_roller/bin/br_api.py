@@ -465,7 +465,7 @@ def _guard():
 _ROLE_CACHE = [0.0, None]   # [ts, {"role": ..., "note": ...}] - 30 s memo
 
 
-def _node_role(force=False):
+def _node_role(force=False, session_key=None):
     """Node placement role via the shared guard lib (v3.1.0 placement leg):
     master|member|standalone|unknown. ONE subprocess (br_role_self_configure -
     the SAME function the CLI entry and the worker cycle call): it re-probes
@@ -478,13 +478,27 @@ def _node_role(force=False):
     overlay on an inconclusive probe). force=True skips the 30 s memo -
     verify_dispatch uses it so every user-initiated kick re-probes +
     re-asserts (the spec's self-healing contract); the 10 s GET poll keeps
-    the memo (no subprocess per poll)."""
+    the memo (no subprocess per poll).
+
+    DEFECT Q fix: session_key (the handler's operator session) is threaded
+    into the probe env as BR_ROLE_SESSION_KEY so the guard lib's keyed retry
+    can authenticate master/buckets + peer/buckets instead of eating 401x2
+    and falling to the designed "unknown" fail-safe. ENV-PASSING ONLY: the
+    key must NEVER appear in logs, notes, error text, or status payloads.
+    No key (anonymous context) -> var absent -> unauth probe -> honest
+    fail-safe, byte-identical to pre-fix behavior. Memo note: a memoized
+    "unknown" can persist up to the 30 s TTL after a key becomes available
+    (acceptable - the TTL expiry re-probes with the key)."""
     if not force and _ROLE_CACHE[1] and time.time() - _ROLE_CACHE[0] < 30:
         return _ROLE_CACHE[1]
     out = {"role": "unknown", "note": "role probe unavailable from the web UI"}
     try:
         env = dict(os.environ)
         env["BUCKET_ROLLER_SPLUNK_HOME"] = _splunk_home()
+        if session_key:
+            # DEFECT Q: operator session key -> probe env ONLY (never logged,
+            # never returned); the guard lib reads BR_ROLE_SESSION_KEY first.
+            env["BR_ROLE_SESSION_KEY"] = session_key
         proc = subprocess.run(
             ["bash", "-c", 'source "$1"; br_role_self_configure', "bash", GUARD_LIB],
             capture_output=True, text=True, timeout=15, env=env)
@@ -796,7 +810,10 @@ def verify_dispatch(session_key):
         return {"ok": False, "dispatched": [], "refused": [],
                 "error": "transport unavailable: %s" % e,
                 "note": "the */5 cron cycle still runs the verification pass"}
-    role_info = _node_role(force=True)   # every user-initiated kick re-probes +
+    # DEFECT Q: the operator session key rides into the probe env so the
+    # re-probe authenticates (env-only; never logged/returned).
+    role_info = _node_role(force=True, session_key=session_key)
+                                         # every user-initiated kick re-probes +
                                          # re-asserts the overlay (self-healing)
     role = role_info["role"]
     names = _verify_stanzas_for_role(role)
@@ -1525,8 +1542,11 @@ def build_payload(session_key=None):
         # v3.1.0 placement leg: node_role (master|member|standalone|unknown) via
         # the shared guard lib - the Proofs screen renders "no cluster detected -
         # placement N/A" only when the role is KNOWN standalone (never a guess).
+        # DEFECT Q: the operator session key rides into the probe env (only
+        # the ROLE string reaches this payload - the key never does).
         "verify": {"records": verify_recs, "source": verify_src,
-                   "error": verify_err, "node_role": _node_role()["role"]},
+                   "error": verify_err,
+                   "node_role": _node_role(session_key=session_key)["role"]},
         "lifecycle": lifecycle,
         # v3.1.0 delivery-gap fix (additive): stuck-spool visibility - the
         # Setup screen names the count + the restart-free recovery when > 0.
