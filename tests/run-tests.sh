@@ -7525,6 +7525,108 @@ PYEOF
 
 run_test "94. v3.1.0 DEFECT K fix: whitelist '| table ...' AFTER the final rename and BEFORE eval _time/collect in all three verification stanzas (junk fields made collect collapse 6 rows into 1 event, live p1 2026-12-15); FT-proven column sets (counts carries post_count per the br_api field contract)" test_verify_stanza_table_before_collect_v310
 
+# ----------------------------------------------------------------------------
+# Test 95: v3.1.0 DEFECT M fix (read-back projection): the member ack stanza
+# COLLECTS cluster_ack/search_state/status, but `table` in _VERIFY_SPL is a
+# HARD projection - a field missing from _VERIFY_FIELDS / the final table list
+# never reaches _join_verify, so _pick(pl,"cluster_ack") stayed None and the
+# Proofs CLUSTER-ACKED branch could never render. Test 88 injected synthetic
+# rows straight into _join_verify and could not see the drop. Pins: all three
+# fields in _VERIFY_FIELDS AND in the final | table projection. FAILS against
+# pre-fix code.
+# ----------------------------------------------------------------------------
+test_verify_readback_ack_fields_v310() {
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+NEED = ("cluster_ack", "search_state", "status")
+for f in NEED:
+    assert f in ba._VERIFY_FIELDS, \
+        "DEFECT M regression: _VERIFY_FIELDS drops %s (ack proof never reads back)" % f
+cols = [c.strip() for c in ba._VERIFY_SPL.rsplit("| table ", 1)[1].split(",")]
+for f in NEED:
+    assert f in cols, \
+        "DEFECT M regression: _VERIFY_SPL final table projection drops %s (hard projection)" % f
+print("verify read-back carries cluster_ack/search_state/status OK")
+PYEOF
+}
+
+run_test "95. v3.1.0 DEFECT M fix: verify read-back projection carries the member ack proof - cluster_ack/search_state/status in _VERIFY_FIELDS AND in _VERIFY_SPL's final | table (hard projection; without them _join_verify's _pick saw None and the Proofs CLUSTER-ACKED branch stayed dark - test 88's synthetic injection bypassed it)" test_verify_readback_ack_fields_v310
+
+# ----------------------------------------------------------------------------
+# Test 96: v3.1.0 DEFECT M fix - END-TO-END through the REAL read path:
+# collected records (stanza shape) -> the ACTUAL _VERIFY_SPL table projection
+# (parsed from _VERIFY_SPL itself, replayed on a mocked transport) ->
+# _verify_records_with_source join -> payload ack field. Test 88 injected
+# synthetic rows straight into _join_verify; this replays the production
+# caller (tr.search(_VERIFY_SPL)) so pre-fix code drops the ack fields and
+# FAILS. Master-mode records (no ack keys) must still normalize to None
+# (_pick/_join_verify tolerate absent keys - never a false ack).
+# ----------------------------------------------------------------------------
+test_verify_readback_ack_e2e_v310() {
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+
+reg_rows = [{"run_id": "r96", "index": "main", "bucket_old": "db_200_60_1",
+             "bucket_new": "db_200_60_1_GUID96", "earliest": "60", "latest": "120",
+             "pre_count": "40", "guid": "guid96", "_time": "1"}]
+
+# Collected records EXACTLY as the stanzas land them (ack whitelist table:
+# run_id, index, bucket_new, guid, cluster_ack, search_state, status, note;
+# master placement: run_id, index, bucket_new, guid, indexers_count,
+# threshold, ok, note) + the collect-added sourcetype/_time envelope.
+collected = [
+    {"run_id": "r96", "index": "main", "bucket_new": "db_200_60_1_GUID96",
+     "guid": "GUID96", "cluster_ack": "true", "search_state": "Searchable",
+     "status": "Complete",
+     "note": "cluster master acknowledged bucket; per-indexer replica count is only measurable on the master node (see README placement section)",
+     "sourcetype": "bucket_roller:verify_placement",
+     "_time": "2026-12-15 10:00:00.000 UTC", "time": "1797400000"},
+    {"run_id": "r96", "index": "main", "bucket_new": "db_200_60_2_GUID96",
+     "guid": "GUID97", "indexers_count": "2", "threshold": "2", "ok": "true",
+     "note": "placement measured on master",
+     "sourcetype": "bucket_roller:verify_placement",
+     "_time": "2026-12-15 10:00:01.000 UTC", "time": "1797400001"},
+]
+
+# The REAL projection: replay Splunk's `| table` (HARD - unlisted fields are
+# dropped) using the field list parsed from _VERIFY_SPL itself.
+cols = [c.strip() for c in ba._VERIFY_SPL.rsplit("| table ", 1)[1].split(",")]
+
+class FakeTransport:
+    def search(self, spl):
+        if spl == ba._VERIFY_REGISTRY_SPL:
+            return reg_rows
+        assert spl == ba._VERIFY_SPL, "unexpected SPL: %r" % spl
+        return [{k: r[k] for k in cols if k in r} for r in collected]
+
+ba._idx_transport = lambda session_key: FakeTransport()
+ba._cache_read = lambda name: None      # hermetic: never touch the disk cache
+ba._cache_write = lambda *a, **k: None
+
+recs, src, err = ba._verify_records_with_source("r96-key")
+assert src == "index" and err is None, (src, err)
+by_bn = {r["bucket_new"]: r for r in recs}
+
+# member ack record: the ack proof survives the projection + normalization
+m = by_bn["db_200_60_1_GUID96"]
+assert m["cluster_ack"] is True, m          # handler payload ack field truthy
+assert m["search_state"] == "Searchable" and m["status"] == "Complete", m
+assert m["indexers_count"] is None, m       # member: not measurable (honest)
+
+# master-mode record: absent ack keys -> None (never a false ack)
+mas = by_bn["db_200_60_2_GUID96"]
+assert mas["cluster_ack"] is None, mas
+assert mas["indexers_count"] == 2 and mas["ok"] is True, mas
+print("verify read-back e2e: ack proof survives the real projection OK")
+PYEOF
+}
+
+run_test "96. v3.1.0 DEFECT M fix: end-to-end read-back through the REAL projection path - collected ack records replayed through _VERIFY_SPL's actual | table (mocked transport; test 88 injected synthetic rows into _join_verify and bypassed it) -> _verify_records_with_source join -> payload cluster_ack=true + Searchable/Complete; master-mode records keep None (absent keys tolerated, never a false ack)" test_verify_readback_ack_e2e_v310
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

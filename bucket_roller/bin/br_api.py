@@ -272,15 +272,21 @@ SNAPSHOT_SPL = (
 # shape) is PRIMARY; the restart-anchor index records (§6A.2: restart_begin /
 # recovery_observed / drain_complete / verify_cycle) corroborate and rebuild
 # the stepper when the state file is gone (app-state wipe).
+# cluster_ack/search_state/status (DEFECT M): the member ack stanza COLLECTS
+# them, but `table` is a HARD projection - a field missing here never reaches
+# _join_verify, so _pick(pl,"cluster_ack") stayed None and the Proofs UI's
+# CLUSTER-ACKED branch could never render. Master-mode placement rows simply
+# lack the keys (_pick tolerates absent -> None, never a false ack).
 _VERIFY_FIELDS = ("event_key", "bucket_new", "index", "run_id",
                   "indexers_count", "threshold",
                   "ok", "note", "post_count", "peers_found",
-                  "pre", "post", "delta", "verdict")
+                  "pre", "post", "delta", "verdict",
+                  "cluster_ack", "search_state", "status")
 _VERIFY_SPL = (
     "search index=%s (sourcetype=\"bucket_roller:verify_placement\" OR sourcetype=\"bucket_roller:verify_count\" OR sourcetype=\"bucket_roller:verify_verdict\") earliest=-30d "
     + _spath_flatten(_VERIFY_FIELDS) +
     "| sort 0 -_time | head %d "
-    "| table _time, time, sourcetype, event_key, bucket_new, index, run_id, indexers_count, threshold, ok, note, post_count, peers_found, pre, post, delta, verdict"
+    "| table _time, time, sourcetype, event_key, bucket_new, index, run_id, indexers_count, threshold, ok, note, post_count, peers_found, pre, post, delta, verdict, cluster_ack, search_state, status"
 ) % (SNAPSHOT_INDEX, LOG_MAX_LINES)
 # registry seam: br_verify's lab-proved read (per-field spath + coalesce);
 # same field list as br_verify.REG_FIELDS minus level/message noise.

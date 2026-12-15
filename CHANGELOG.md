@@ -300,6 +300,22 @@ Management Record per run, and restart-lifecycle visibility.
    carries post_count per the br_api field contract). The snapshot stanza is
    healthy and untouched. Tests 92-94 pin all three shapes (and FAIL against
    the pre-fix conf).
+ * **Verification round 5: the member ack proof never reached the UI (DEFECT
+   M, read-only-verifier find)**: the ack stanza COLLECTS `cluster_ack`/
+   `search_state`/`status`, but br_api's read path dropped them - `table` in
+   `_VERIFY_SPL` is a HARD projection and the three fields were missing from
+   `_VERIFY_FIELDS` / the final table list, so `_join_verify`'s
+   `_pick(pl,"cluster_ack")` was always None and the Proofs screen's
+   CLUSTER-ACKED / Searchable·Complete branch could never render (test 88
+   masked it by injecting synthetic rows straight into `_join_verify`). The
+   projection now carries all three; master-mode placement rows simply lack
+   the keys (`_pick` tolerates absent -> None, never a false ack). The conf's
+   documented record shape was corrected to what the DEFECT-K whitelist table
+   actually collects (the eval'd indexers_count/threshold/ok are dropped
+   pre-collect; br_api defaults threshold to 2, indexers_count/ok stay None -
+   comment-only change, stanza untouched). Tests 95-96 pin the projection and
+   replay the REAL read path end-to-end (mocked transport; both FAIL against
+   pre-fix code).
 
 ## v3.0.9
 
