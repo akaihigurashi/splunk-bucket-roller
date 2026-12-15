@@ -40,7 +40,7 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v3.1.0</span>
+            <span class="br-nav-version">v3.1.1</span>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
@@ -107,6 +107,9 @@
   </row>
   <row>
     <panel>
+      <!-- v3.1.1 #2: app-level records (run_end, lifecycle transitions) carry
+           NO index field - the INDEX column renders the SPL "app" placeholder
+           for them instead of an empty cell. Never fabricate an index value. -->
       <title>Recent events</title>
       <table>
         <search>
@@ -119,6 +122,7 @@
 | spath output=guid path=event{}.guid
 | spath output=message path=event{}.message
 | rename ev_index as event_index, message as event_message
+| eval event_index=if(isnull(event_index) OR event_index="", "app", event_index)
 | table _time run_id level action event_index bucket guid event_message
 | sort -_time
 | head 50</query>

@@ -103,6 +103,11 @@
     });
     var cur = lc.current && lc.current.state ? lc.current.state : "";
     var curIdx = STEPS.indexOf(cur);
+    // v3.1.1 §4: "aborted" is the honest TERMINAL state for runs that ended
+    // early (error / operator refusal / early exit) - the CLI exit trap emits
+    // it. It is NOT a step of the sequence: it renders as an extra terminal
+    // marker, and steps that never ran stop claiming "awaits".
+    var aborted = cur === "aborted";
     var band = lc.downtime;
     function hhmmss(ts) {
       if (ts == null) return "";
@@ -114,13 +119,20 @@
       var t = byState[st];
       var cls = "step";
       if (t) {
-        if (i < curIdx || (curIdx < 0 && st === "complete")) cls += " done";
+        if (i < curIdx || (curIdx < 0 && st === "complete") || aborted) cls += " done";
         else if (i === curIdx) cls += (st === "restarting" && band && band.end_ts == null) ? " down" : " active";
         else cls += " done";
       }
-      var detail = t ? hhmmss(t.ts) + (t.detail ? "<br>" + window.BR.esc(t.detail) : "") : (i > curIdx ? "awaits" : "");
+      var detail = t ? hhmmss(t.ts) + (t.detail ? "<br>" + window.BR.esc(t.detail) : "")
+                     : (i > curIdx && !aborted ? "awaits" : "");
       return '<div class="' + cls + '"><b>' + (i + 1) + " " + st + '</b><span class="mono">' + detail + '</span></div>';
     }).join("");
+    if (aborted) {
+      var at = byState["aborted"];
+      stepsHtml += '<div class="step down"><b>⏹ aborted</b><span class="mono">' +
+        (at ? hhmmss(at.ts) + (at.detail ? "<br>" + window.BR.esc(at.detail) : "")
+            : "run ended before a terminal state") + '</span></div>';
+    }
     var bandHtml = "";
     if (band && band.begin_ts != null) {
       var label = band.seconds != null

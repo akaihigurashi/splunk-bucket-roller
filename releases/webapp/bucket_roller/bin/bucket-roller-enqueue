@@ -34,7 +34,12 @@
 #   --session-key KEY   operator Splunk session key (optional; v3.0.4 - the
 #                       app queue path threads the operator session so the
 #                       CLI can do authenticated local REST on enterprise
-#                       instances; blanked before terminal job moves)
+#                       instances; blanked before terminal job moves).
+#                       v3.1.1: the app's SPA bridge passes the key via ENV
+#                       ONLY (BUCKET_ROLLER_AUTH - the app's existing
+#                       operator-session env name; argv is ps-visible, so the
+#                       key never rides it); the flag stays for direct CLI
+#                       callers. An explicit flag wins over the env.
 #   --hec-index NAME    index for HEC events (default: bucket_roller)
 #   --log-file PATH     log file for the migration run (optional)
 #   --splunk-home PATH  Splunk base dir for the job (optional; empty = the
@@ -188,10 +193,18 @@ spawn_worker_once() {
     wlog="$APP_ROOT/log/worker.log"
     mkdir -p "$(dirname "$wlog")" 2>/dev/null || true
     local -a args=(--once --state-dir "$STATE_DIR" --lock-file "$STATE_DIR/bucket-roller.lock")
+    # v3.1.1: session credentials NEVER ride the worker's inherited env. The
+    # enqueue spawn may carry the operator key in env (the SPA bridge passes
+    # it ENV-only, v3.1.1 argv hygiene); the worker reads the PER-JOB
+    # key from the job file (options.session_key) and threads it to the CLI
+    # explicitly. Strip the credential vars here so one job's key can never
+    # bleed into another job's CLI run (same discipline as the CLI's splunkd
+    # spawn sanitisation - F4).
+    local -a env_strip=(env -u BUCKET_ROLLER_AUTH -u BR_SESSION_KEY -u SESSION_KEY)
     if command -v setsid >/dev/null 2>&1; then
-        setsid nohup "${cmd[@]}" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
+        setsid nohup "${env_strip[@]}" "${cmd[@]}" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
     else
-        nohup "${cmd[@]}" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
+        nohup "${env_strip[@]}" "${cmd[@]}" "${args[@]}" </dev/null >>"$wlog" 2>&1 &
     fi
     disown 2>/dev/null || true
     return 0
@@ -271,6 +284,15 @@ build_job_json() {
 main() {
     parse_args "$@"
 
+    # v3.1.1: session-key ENV channel - BUCKET_ROLLER_AUTH is the app's
+    # EXISTING operator-session env name (the CLI reads it, the worker
+    # threads it to the CLI via env, the guard lib reads it). The SPA bridge
+    # passes the key via env ONLY (argv is ps-visible); the
+    # --session-key flag stays for direct callers. Explicit flag wins.
+    if [[ -z "$JOB_SESSION_KEY" && -n "${BUCKET_ROLLER_AUTH:-}" ]]; then
+        JOB_SESSION_KEY="$BUCKET_ROLLER_AUTH"
+    fi
+
     # Validate options.
     [[ "$JOB_ROLL_WAIT" =~ ^[0-9]+$ ]] || { echo "ERROR: --roll-wait must be a non-negative integer, got '$JOB_ROLL_WAIT'" >&2; exit 2; }
     # v2.6.0 test-mode knobs (same policy as the CLI / brqueue).
@@ -309,7 +331,7 @@ main() {
         # quoted-JSON handoff + env delivery, not from the charset.
         if [[ "$JOB_SESSION_KEY" == *[[:space:]]* || "$JOB_SESSION_KEY" == *[[:cntrl:]]* ]] \
            || (( ${#JOB_SESSION_KEY} > 1024 )); then
-            echo "ERROR: --session-key contains unsupported characters (whitespace or control characters; any other printable charset is accepted)" >&2
+            echo "ERROR: session key (env BUCKET_ROLLER_AUTH or --session-key) contains unsupported characters (whitespace or control characters; any other printable charset is accepted)" >&2
             exit 2
         fi
     fi

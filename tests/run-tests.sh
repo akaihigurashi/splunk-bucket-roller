@@ -8758,6 +8758,353 @@ PYEOF
 
 run_test "113. v3.1.1 argv session-key hygiene: the key NEVER appears in returned text - a rejected ENV key fails rc=2 naming the charset reason WITHOUT echoing the value; the queue payload/output shape carries no key" test_queue_session_key_noecho_v311
 
+# ----------------------------------------------------------------------------
+# Test 114: v3.1.1 cosmetic #1 - run history labels test-mode runs. The CLI
+# run_start FILE line carries the conditional test_mode token (job_id idiom);
+# br_logparse.group_runs parses it -> mode "test" (the MOST specific signal:
+# a dry rehearsal is still a rehearsal; the run_end dry token never DEMOTES a
+# TEST run); history.js renders the TEST chip + honest outcome text. Pre-
+# v3.1.0 logs (no token) keep dry/real EXACTLY - never an invented TEST.
+# ----------------------------------------------------------------------------
+test_history_mode_labels_v311() {
+    command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary for UI fixtures\n' >&2; return 1; }
+
+    # --- A: data layer - group_runs mode precedence --------------------------
+    python3 - "$APP_DIR/bin/br_logparse.py" <<'PYEOF' || return 1
+import importlib.util, sys
+from datetime import datetime
+spec = importlib.util.spec_from_file_location("br_logparse", sys.argv[1])
+lp = importlib.util.module_from_spec(spec); spec.loader.exec_module(lp)
+
+now = datetime(2026, 12, 15, 12, 0, 0)
+def ev(minute, msg):
+    return {"ts": datetime(2026, 12, 15, 0, minute, 0), "level": "INFO", "msg": msg}
+def start(rid, extra=""):
+    return ("bucket-roller v3.1.1 starting; run id: %s; dry_run=0; as_root=0;"
+            " user=akai; requested_via=app%s" % (rid, extra))
+
+# the REAL CLI run_start shapes WITH the v3.1.1 token
+lines = [
+    ev(10, start("t-test", "; job_id=j1; test_mode=1")),
+    ev(11, "test-mode rehearsal complete; total_legacy_buckets=2; outcome=success"),
+    ev(20, start("t-drytest", "; dry_run=1; test_mode=1")),
+    ev(21, "test-mode rehearsal complete; total_legacy_buckets=0; outcome=dry_run_preview"),
+    ev(30, start("t-plain")),
+    ev(31, "migration complete; indexes=main; total_legacy_buckets=0; outcome=success"),
+    ev(40, start("t-dry", "; dry_run=1")),
+    ev(41, "DRY RUN preview complete; outcome=dry_run_preview"),
+]
+runs = {r["run_id"]: r for r in lp.group_runs(lines, now=now)}
+assert runs["t-test"]["mode"] == "test", runs["t-test"]
+assert runs["t-drytest"]["mode"] == "test", "dry rehearsal keeps TEST (more specific)"
+assert runs["t-plain"]["mode"] == "real", runs["t-plain"]
+assert runs["t-dry"]["mode"] == "dry", runs["t-dry"]
+# pre-v3.1.0 log (no token at all) never invents TEST
+old = [ev(50, "bucket-roller v3.0.9 starting; run id: old; dry_run=0; user=akai")]
+assert {r["run_id"]: r["mode"] for r in lp.group_runs(old, now=now)}["old"] == "real"
+print("group_runs test-mode labels OK")
+PYEOF
+
+    # --- B: structural - the CLI run_start FILE line carries the token -------
+    grep -q 'tm_tok="; test_mode=1"' "$CLI" \
+        || { printf '  CLI lost the test_mode run_start token\n' >&2; return 1; }
+    grep -q 'job_id=${JOB_ID}}${tm_tok}"' "$CLI" \
+        || { printf '  CLI run_start line does not append the token\n' >&2; return 1; }
+    # overview follows the same vocabulary (consistency, finding surface #1)
+    grep -q 'r.mode === "test"' "$REPO_ROOT/webapp/js/screens/overview.js" \
+        || { printf '  overview.js lost the TEST chip branch\n' >&2; return 1; }
+
+    # --- C: UI - history.js TEST chip + honest outcome + map passthrough ----
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/history.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+// synchronous thenable (test-73 pattern): screen .load() resolves inline
+function syn(res) {
+  const p = { v: undefined, then(f) { p.v = f(res); return p; }, catch() { return p; } };
+  return p;
+}
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const payload = {
+  runs: [
+    { time: "10:00", date: "2026-12-15", run_id: "r-t", duration_s: 60, duration_str: "1 m", buckets: 2, indexes: ["os"], status: "ok", skipped: "none", mode: "test", renamed: null },
+    { time: "09:00", date: "2026-12-15", run_id: "r-d", duration_s: 30, duration_str: "30 s", buckets: 1, indexes: ["os"], status: "ok", skipped: "none", mode: "dry", renamed: null },
+    { time: "08:00", date: "2026-12-15", run_id: "r-r", duration_s: 120, duration_str: "2 m", buckets: 3, indexes: ["os"], status: "ok", skipped: "none", mode: "real", renamed: 3 },
+  ],
+  event_audit: [], read_source: "index",
+};
+const created = [];
+function fakeEl(tag) {
+  return { tagName: tag, style: {}, className: "", innerHTML: "", dataset: {},
+           appendChild() {}, querySelectorAll: () => [], addEventListener() {},
+           classList: { add() {}, remove() {} } };
+}
+const tb = fakeEl("tbody");
+const root = { querySelector: (sel) => (sel === "#tbody" ? tb : fakeEl("x")),
+               querySelectorAll: () => [] };
+const ctx = { console, Promise };
+ctx.window = ctx;
+ctx.document = { createElement(t) { const e = fakeEl(t); created.push(e); return e; } };
+ctx.BRData = { api: () => syn(payload) };
+ctx.BR = { esc };
+ctx.BRShell = { poll() {}, stopPoll() {} };
+vm.runInNewContext(src, ctx);
+const s = ctx.BRScreens.history.load().v;
+// map passthrough: r[8] carries the mode verbatim (test/dry/real)
+const modes = s.runs.map((r) => r[8]);
+if (JSON.stringify(modes) !== JSON.stringify(["test", "dry", "real"])) {
+  console.error("history map modes: " + JSON.stringify(modes)); process.exit(1);
+}
+ctx.BRScreens.history.init(root, s);
+const rows = created.filter((e) => e.tagName === "tr").map((e) => e.innerHTML);
+if (rows.length !== 3) { console.error("history rows: " + rows.length); process.exit(1); }
+if (rows[0].indexOf(">TEST<") < 0 || rows[0].indexOf("rehearsal — synthetic only") < 0) {
+  console.error("TEST chip/outcome missing: " + rows[0]); process.exit(1);
+}
+if (rows[1].indexOf(">DRY RUN<") < 0) { console.error("DRY RUN chip missing"); process.exit(1); }
+if (rows[2].indexOf(">REAL<") < 0 || rows[2].indexOf(" renamed 3") < 0) {
+  console.error("REAL chip/outcome missing"); process.exit(1);
+}
+console.log("history TEST chip OK");
+JSEOF
+}
+
+run_test "114. v3.1.1 cosmetic #1 - run history mode labels: the run_start FILE line carries test_mode (job_id idiom), group_runs parses TEST (most specific signal; dry never demotes it; pre-v3.1.0 logs unchanged), history.js renders the TEST chip + honest outcome, overview follows" test_history_mode_labels_v311
+
+# ----------------------------------------------------------------------------
+# Test 115: v3.1.1 cosmetic #2 - lifecycle INDEX placeholder. App-level
+# records (run_end, lifecycle transitions) carry NO index field: the classic
+# views' INDEX columns render the SPL "app" placeholder for null/empty ONLY
+# (never fabricate a value where one exists), in both index-carrying tables
+# (audit.xml "Audit events", overview.xml "Recent events").
+# ----------------------------------------------------------------------------
+test_lifecycle_index_placeholder_v311() {
+    local audit="$APP_DIR/default/data/ui/views/audit.xml"
+    local overview="$APP_DIR/default/data/ui/views/overview.xml"
+    python3 -c 'import sys, xml.dom.minidom; [xml.dom.minidom.parse(f) for f in sys.argv[1:]]' \
+        "$audit" "$overview" || return 1
+
+    # audit.xml: placeholder AFTER the rename, null/empty-only substitution
+    grep -q '| eval index=if(isnull(index) OR index="", "app", index)' "$audit" \
+        || { printf '  audit.xml lost the INDEX placeholder eval\n' >&2; return 1; }
+    python3 - "$audit" <<'PYEOF' || return 1
+import sys
+q = open(sys.argv[1]).read()
+i_ren = q.find("| rename ev_index as index")
+i_eval = q.find('| eval index=if(isnull(index)')
+assert 0 <= i_ren < i_eval, "placeholder eval must follow the rename"
+print("audit.xml placeholder ordering OK")
+PYEOF
+
+    # overview.xml: same for the event_index column, between rename and table
+    grep -q '| eval event_index=if(isnull(event_index) OR event_index="", "app", event_index)' "$overview" \
+        || { printf '  overview.xml lost the INDEX placeholder eval\n' >&2; return 1; }
+    python3 - "$overview" <<'PYEOF' || return 1
+import sys
+q = open(sys.argv[1]).read()
+i_ren = q.find("| rename ev_index as event_index")
+i_eval = q.find("| eval event_index=if(isnull(event_index)")
+i_tab = q.find("| table _time run_id level action event_index")
+assert 0 <= i_ren < i_eval < i_tab, "placeholder must sit between rename and table"
+print("overview.xml placeholder ordering OK")
+PYEOF
+
+    # the substitution value is the SPL "app" convention - never a real index
+    if ! grep -q '"app"' "$audit" || ! grep -q '"app"' "$overview"; then
+        printf '  placeholder value missing\n' >&2; return 1
+    fi
+}
+
+run_test "115. v3.1.1 cosmetic #2 - lifecycle INDEX placeholder: app-level records (run_end, lifecycle) carry no index field - audit.xml + overview.xml INDEX columns render the SPL \"app\" placeholder for null/empty ONLY (never fabricated), positioned between rename and table" test_lifecycle_index_placeholder_v311
+
+# ----------------------------------------------------------------------------
+# Test 116: v3.1.1 cosmetic #3 - completion paths reach a TERMINAL lifecycle
+# state. lifecycle_transition bookkeeping: REAL emissions set the announced /
+# terminal flags (dry previews stay silent - flags stay 0); run_test_mode and
+# run_cleanup_fixtures emit "complete" at their end (the trap can then never
+# label them aborted); br_api knows the vocabulary (aborted is terminal too).
+# ----------------------------------------------------------------------------
+test_lifecycle_terminal_completion_v311() {
+    # --- A: flag semantics (function level, test-73-A idiom) ----------------
+    local lf="$TMPDIR_TEST/t116-lc.ndjson" tlog="$TMPDIR_TEST/t116.log" spdir="$TMPDIR_TEST/t116-spool"
+    rm -f "$lf" "$tlog"; rm -rf "$spdir"; mkdir -p "$spdir"
+    (
+        export DRY_RUN=0 RUN_ID="t116-real" LOG_FILE="$tlog"
+        export BUCKET_ROLLER_LIFECYCLE_FILE="$lf" ONESHOT_SPOOL_DIR="$spdir"
+        [[ "$LIFECYCLE_ANNOUNCED" -eq 0 && "$LIFECYCLE_TERMINAL_EMITTED" -eq 0 ]] || exit 1
+        lifecycle_transition running "run accepted" || exit 1
+        [[ "$LIFECYCLE_ANNOUNCED" -eq 1 && "$LIFECYCLE_TERMINAL_EMITTED" -eq 0 ]] || exit 1
+        lifecycle_transition complete "run_end recorded" || exit 1
+        [[ "$LIFECYCLE_TERMINAL_EMITTED" -eq 1 ]] || exit 1
+    ) || { printf '  real-mode flag semantics failed\n' >&2; return 1; }
+    # dry silence preserved: previews announce NOTHING (flags stay 0)
+    (
+        export DRY_RUN=1 RUN_ID="t116-dry" LOG_FILE="$tlog"
+        export BUCKET_ROLLER_LIFECYCLE_FILE="$lf" ONESHOT_SPOOL_DIR="$spdir"
+        lifecycle_transition running "must never land" || exit 1
+        lifecycle_transition complete "must never land" || exit 1
+        [[ "$LIFECYCLE_ANNOUNCED" -eq 0 && "$LIFECYCLE_TERMINAL_EMITTED" -eq 0 ]] || exit 1
+    ) || { printf '  dry-run silence broke\n' >&2; return 1; }
+    python3 - "$lf" <<'PYEOF' || return 1
+import json, sys
+states = [json.loads(l)["state"] for l in open(sys.argv[1]) if l.strip()]
+assert states == ["running", "complete"], states   # the dry leg wrote nothing
+print("lifecycle completion flags OK")
+PYEOF
+
+    # --- B: structural - both completion paths emit "complete" --------------
+    grep -A5 'RUN_END_LOGGED=1   # the summary above is the run_end for this mode' "$CLI" \
+        | grep -q 'lifecycle_transition complete' \
+        || { printf '  run_test_mode lost the terminal complete emission\n' >&2; return 1; }
+    grep -A5 'log INFO run_end "fixture cleanup complete' "$CLI" \
+        | grep -q 'lifecycle_transition complete' \
+        || { printf '  run_cleanup_fixtures lost the terminal complete emission\n' >&2; return 1; }
+    grep -q 'lifecycle_transition complete "run_end recorded; verification verdicts follow on schedule"' "$CLI" \
+        || { printf '  the success path lost its complete emission\n' >&2; return 1; }
+
+    # --- C: br_api vocabulary + parsing --------------------------------------
+    python3 - "$APP_DIR/bin/br_api.py" "$TMPDIR_TEST" <<'PYEOF' || return 1
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+ba.INDEX_READ_ENABLED = False          # honest-empty legs stay offline
+assert "complete" in ba._LIFECYCLE_TERMINAL and "aborted" in ba._LIFECYCLE_TERMINAL
+assert "aborted" in ba._LIFECYCLE_ORDER
+tmp = sys.argv[2]
+now = time.time()
+ba.LIFECYCLE_FILE = os.path.join(tmp, "t116-api.ndjson")
+with open(ba.LIFECYCLE_FILE, "w") as f:
+    f.write(json.dumps({"ts": now - 60, "run_id": "r116", "state": "running"}) + "\n")
+    f.write(json.dumps({"ts": now - 30, "run_id": "r116", "state": "aborted",
+                        "detail": "run ended at exit status 2"}) + "\n")
+lc = ba._lifecycle("x")
+assert lc["current"]["state"] == "aborted", lc
+assert lc["in_flight"] is False, "aborted IS terminal - never in flight"
+print("br_api aborted vocabulary OK")
+PYEOF
+}
+
+run_test "116. v3.1.1 cosmetic #3 - terminal lifecycle on completion paths: lifecycle_transition flag bookkeeping (dry previews stay silent), run_test_mode + run_cleanup_fixtures emit complete (the trap never re-labels them), br_api vocabulary (complete/aborted terminal)" test_lifecycle_terminal_completion_v311
+
+# ----------------------------------------------------------------------------
+# Test 117: v3.1.1 cosmetic #4 - ABORTED runs reach an honest terminal state.
+# LIVE early-exit run (announced, never terminal) -> the exit trap emits
+# "aborted" as the LAST lifecycle line; the trap gate never re-terminates a
+# run that already emitted complete; passes that announce NOTHING (--verify/
+# --drain-spool shape) stay silent; the UI stepper renders aborted as an
+# honest terminal marker - steps that never ran stop claiming "awaits".
+# ----------------------------------------------------------------------------
+test_lifecycle_aborted_exit_v311() {
+    command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
+    local node_bin="" c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
+    done
+    [[ -n "$node_bin" ]] || { printf '  no node binary for UI fixtures\n' >&2; return 1; }
+
+    # --- A: LIVE early-exit run: announced, never terminal -> honest aborted --
+    local fx lf spdir out rc=0
+    fx="$(build_fixture)"
+    lf="$TMPDIR_TEST/t117-lc.ndjson"; spdir="$TMPDIR_TEST/t117-spool"
+    rm -f "$lf"; rm -rf "$spdir"; mkdir -p "$spdir"
+    out="$(ONESHOT_SPOOL_DIR="$spdir" BUCKET_ROLLER_LIFECYCLE_FILE="$lf" \
+        "$CLI" --yes --index _internal --splunk-home "$fx" \
+        --log-file "$TMPDIR_TEST/t117.log" --lock-file "$TMPDIR_TEST/t117.lock" 2>&1)"
+    rc=$?
+    [[ $rc -eq 2 ]] || { printf '  early-exit run rc=%d (want 2):\n%s\n' "$rc" "$out" >&2; return 1; }
+    python3 - "$lf" <<'PYEOF' || return 1
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+states = [r["state"] for r in rows]
+assert states == ["running", "aborted"], states
+assert "exit status 2" in rows[-1]["detail"], rows[-1]
+print("aborted terminal state OK")
+PYEOF
+
+    # --- B: the trap gate never re-terminates (complete already emitted) -----
+    local lf2="$TMPDIR_TEST/t117-lc2.ndjson" rc2=0
+    rm -f "$lf2"
+    (
+        export DRY_RUN=0 RUN_ID="t117-done" LOG_FILE="$TMPDIR_TEST/t117-2.log"
+        export BUCKET_ROLLER_LIFECYCLE_FILE="$lf2" ONESHOT_SPOOL_DIR="$spdir"
+        SPLUNK_STOPPED=0
+        EXIT_STATUS=0
+        lifecycle_transition running "run accepted"
+        lifecycle_transition complete "run_end recorded"
+        on_exit
+    ) >/dev/null 2>&1 || rc2=$?
+    python3 - "$lf2" <<'PYEOF' || return 1
+import json, sys
+states = [json.loads(l)["state"] for l in open(sys.argv[1]) if l.strip()]
+assert states == ["running", "complete"], states   # NO aborted after complete
+print("trap gate (terminal already emitted) OK")
+PYEOF
+
+    # --- C: announced=0 gate: a pass that announced NOTHING stays silent -----
+    # (--drain-spool shape: exits before the lifecycle "running" announce)
+    local lf3="$TMPDIR_TEST/t117-lc3.ndjson" rc3=0 out3=""
+    rm -f "$lf3"
+    out3="$(ONESHOT_SPOOL_DIR="$spdir" BUCKET_ROLLER_LIFECYCLE_FILE="$lf3" \
+        "$CLI" --drain-spool --splunk-home "$fx" \
+        --log-file "$TMPDIR_TEST/t117-3.log" --lock-file "$TMPDIR_TEST/t117.lock" 2>&1)"
+    rc3=$?
+    [[ $rc3 -eq 0 ]] || { printf '  --drain-spool rc=%d:\n%s\n' "$rc3" "$out3" >&2; return 1; }
+    [[ ! -s "$lf3" ]] || { printf '  drain-spool announced a lifecycle:\n%s\n' "$(cat "$lf3")" >&2; return 1; }
+
+    # --- D: UI stepper renders aborted honestly (node vm) --------------------
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/progress.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+const T = Math.floor(Date.now() / 1000);
+function syn(res) {
+  const p = { v: undefined, then(f) { p.v = f(res); return p; }, catch() { return p; } };
+  return p;
+}
+const payload = {
+  buckets: [{ index: "os", legacy_db: 0, legacy_colddb: 0, migrated: 0, pending_bytes: 0, migrated_bytes: 0 }],
+  runs: [], audit: [],
+};
+function runCase(lc) {
+  const ctx = { console, Promise };
+  ctx.window = ctx;
+  ctx.BRData = { api: () => syn(Object.assign({ lifecycle: lc }, payload)),
+                 gb: (b) => String(b), sums: () => ({ legacyDb: 0, legacyCold: 0, migrated: 0, pendingBytes: 0, migratedBytes: 0 }) };
+  ctx.BR = { esc: (s) => String(s == null ? "" : s) };
+  ctx.BRShell = { poll() {}, stopPoll() {} };
+  vm.runInNewContext(src, ctx);
+  const s = ctx.BRScreens.progress.load().v;
+  return ctx.BRScreens.progress.render(s);
+}
+// (1) aborted run: honest terminal marker, NO "awaits" lie, evidence shown
+let html = runCase({ source: "state-file", transitions: [
+    { ts: T - 30, run_id: "r-abort", state: "running", detail: "" },
+    { ts: T - 25, run_id: "r-abort", state: "aborted", detail: "run ended at exit status 2 before a terminal state" },
+  ], current: { state: "aborted", ts: T - 25, detail: "run ended at exit status 2 before a terminal state", run_id: "r-abort" },
+  in_flight: false, downtime: null });
+if (html.indexOf("⏹ aborted") < 0) { console.error("aborted marker missing"); process.exit(1); }
+if (html.indexOf("awaits") >= 0) { console.error("aborted run still claims awaits"); process.exit(1); }
+if (html.indexOf("exit status 2") < 0) { console.error("aborted detail missing"); process.exit(1); }
+if (html.indexOf('class="step down"') < 0) { console.error("aborted marker not styled"); process.exit(1); }
+// (2) mid-sequence run: unchanged - later steps still claim "awaits", NO
+// aborted marker (the aborted rendering must not leak into healthy runs)
+html = runCase({ source: "state-file", transitions: [
+    { ts: T - 60, run_id: "r-mid", state: "queued", detail: "" },
+    { ts: T - 50, run_id: "r-mid", state: "running", detail: "" },
+  ], current: { state: "running", ts: T - 50, detail: "", run_id: "r-mid" },
+  in_flight: true, downtime: null });
+if (html.indexOf("aborted") >= 0) { console.error("mid run grew an aborted marker"); process.exit(1); }
+if (html.indexOf("awaits") < 0) { console.error("mid-sequence run lost its awaits detail"); process.exit(1); }
+console.log("progress stepper aborted OK");
+JSEOF
+}
+
+run_test "117. v3.1.1 cosmetic #4 - aborted runs reach an honest terminal state: LIVE early-exit run ends with an \"aborted\" lifecycle line (trap-emitted, exit status named); the gate never re-terminates after complete; announced-nothing passes (--drain-spool shape) stay silent; the stepper renders the honest marker instead of \"awaits\"" test_lifecycle_aborted_exit_v311
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

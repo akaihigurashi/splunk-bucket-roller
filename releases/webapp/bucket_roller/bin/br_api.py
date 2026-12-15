@@ -272,15 +272,21 @@ SNAPSHOT_SPL = (
 # shape) is PRIMARY; the restart-anchor index records (§6A.2: restart_begin /
 # recovery_observed / drain_complete / verify_cycle) corroborate and rebuild
 # the stepper when the state file is gone (app-state wipe).
+# cluster_ack/search_state/status (DEFECT M): the member ack stanza COLLECTS
+# them, but `table` is a HARD projection - a field missing here never reaches
+# _join_verify, so _pick(pl,"cluster_ack") stayed None and the Proofs UI's
+# CLUSTER-ACKED branch could never render. Master-mode placement rows simply
+# lack the keys (_pick tolerates absent -> None, never a false ack).
 _VERIFY_FIELDS = ("event_key", "bucket_new", "index", "run_id",
                   "indexers_count", "threshold",
                   "ok", "note", "post_count", "peers_found",
-                  "pre", "post", "delta", "verdict")
+                  "pre", "post", "delta", "verdict",
+                  "cluster_ack", "search_state", "status")
 _VERIFY_SPL = (
     "search index=%s (sourcetype=\"bucket_roller:verify_placement\" OR sourcetype=\"bucket_roller:verify_count\" OR sourcetype=\"bucket_roller:verify_verdict\") earliest=-30d "
     + _spath_flatten(_VERIFY_FIELDS) +
     "| sort 0 -_time | head %d "
-    "| table _time, time, sourcetype, event_key, bucket_new, index, run_id, indexers_count, threshold, ok, note, post_count, peers_found, pre, post, delta, verdict"
+    "| table _time, time, sourcetype, event_key, bucket_new, index, run_id, indexers_count, threshold, ok, note, post_count, peers_found, pre, post, delta, verdict, cluster_ack, search_state, status"
 ) % (SNAPSHOT_INDEX, LOG_MAX_LINES)
 # registry seam: br_verify's lab-proved read (per-field spath + coalesce);
 # same field list as br_verify.REG_FIELDS minus level/message noise.
@@ -308,9 +314,12 @@ _LIFECYCLE_IDX_CACHE = [0.0, None]  # (ts, (anchors|None, error|None))
 # pinning the restart banner forever (labelled heuristic - the state file and
 # the index records are the evidence, this window only frames them).
 LIFECYCLE_INFLIGHT_S = 2 * 3600
-_LIFECYCLE_TERMINAL = ("complete",)
+# v3.1.1 §4: "aborted" is the honest terminal state for a run that announced
+# a lifecycle but ended early (error / operator refusal / early exit) - the
+# CLI exit trap emits it, so an aborted run never pins the in-flight banner.
+_LIFECYCLE_TERMINAL = ("complete", "aborted")
 _LIFECYCLE_ORDER = ("queued", "running", "restarting", "recovering",
-                    "draining", "verifying", "complete")
+                    "draining", "verifying", "complete", "aborted")
 
 
 def _version():
@@ -459,7 +468,7 @@ def _guard():
 _ROLE_CACHE = [0.0, None]   # [ts, {"role": ..., "note": ...}] - 30 s memo
 
 
-def _node_role(force=False):
+def _node_role(force=False, session_key=None):
     """Node placement role via the shared guard lib (v3.1.0 placement leg):
     master|member|standalone|unknown. ONE subprocess (br_role_self_configure -
     the SAME function the CLI entry and the worker cycle call): it re-probes
@@ -472,13 +481,27 @@ def _node_role(force=False):
     overlay on an inconclusive probe). force=True skips the 30 s memo -
     verify_dispatch uses it so every user-initiated kick re-probes +
     re-asserts (the spec's self-healing contract); the 10 s GET poll keeps
-    the memo (no subprocess per poll)."""
+    the memo (no subprocess per poll).
+
+    DEFECT Q fix: session_key (the handler's operator session) is threaded
+    into the probe env as BR_ROLE_SESSION_KEY so the guard lib's keyed retry
+    can authenticate master/buckets + peer/buckets instead of eating 401x2
+    and falling to the designed "unknown" fail-safe. ENV-PASSING ONLY: the
+    key must NEVER appear in logs, notes, error text, or status payloads.
+    No key (anonymous context) -> var absent -> unauth probe -> honest
+    fail-safe, byte-identical to pre-fix behavior. Memo note: a memoized
+    "unknown" can persist up to the 30 s TTL after a key becomes available
+    (acceptable - the TTL expiry re-probes with the key)."""
     if not force and _ROLE_CACHE[1] and time.time() - _ROLE_CACHE[0] < 30:
         return _ROLE_CACHE[1]
     out = {"role": "unknown", "note": "role probe unavailable from the web UI"}
     try:
         env = dict(os.environ)
         env["BUCKET_ROLLER_SPLUNK_HOME"] = _splunk_home()
+        if session_key:
+            # DEFECT Q: operator session key -> probe env ONLY (never logged,
+            # never returned); the guard lib reads BR_ROLE_SESSION_KEY first.
+            env["BR_ROLE_SESSION_KEY"] = session_key
         proc = subprocess.run(
             ["bash", "-c", 'source "$1"; br_role_self_configure', "bash", GUARD_LIB],
             capture_output=True, text=True, timeout=15, env=env)
@@ -637,9 +660,11 @@ def _tail_error(out):
     return lines[-1][:300] if lines else "action exited non-zero"
 
 
-def _run(cmd, timeout):
-    """Run a CLI code path; (returncode, combined output)."""
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def _run(cmd, timeout, env=None):
+    """Run a CLI code path; (returncode, combined output). env=None inherits
+    the parent environment; pass an explicit dict for env-only secrets."""
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                          env=env)
     out = proc.stdout or ""
     if proc.stderr:
         out += ("\n" if out else "") + proc.stderr
@@ -702,11 +727,13 @@ def roles_ok(roles, destructive):
     return bool(roles) and "admin" in roles
 
 
-def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=False,
-                  session_key=None):
+def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=False):
     # requested-via 'app': the CLI's audit vocabulary knows exactly two origins
     # ('app' = via the Splunk Web app surface - dashboards AND the SPA - 'cli');
     # lab-proved v3.0.0: anything else exits 2 before the queue file exists.
+    # v3.1.1 argv hygiene: the OPERATOR's session key NEVER rides this argv
+    # (ps-visible) - it goes ENV-only via queue_env() below; the worker still
+    # passes it to the CLI via ENV and blanks it before terminal job moves.
     cmd = ["bash", ENQUEUE_BIN, "--requested-via", "app"]
     for name in idxs:
         cmd += ["--index", name]
@@ -714,12 +741,6 @@ def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=Fal
         cmd.append("--dry-run")
     if force:
         cmd.append("--force")  # v3.0.3 operator bypass (job spec records it)
-    # v3.0.4 enterprise auth-wall fix: thread the OPERATOR's session key so the
-    # CLI can do authenticated local management REST (roll-hot-buckets on
-    # enterprise). Short-lived argv of the enqueue spawn only; the worker
-    # passes it to the CLI via ENV and blanks it before terminal job moves.
-    if session_key:
-        cmd += ["--session-key", str(session_key)]
     if test_mode:
         cmd.append("--test-mode")
         for knob, val, lo, hi in (("test_buckets", test_buckets, 1, 50),
@@ -734,6 +755,20 @@ def queue_command(idxs, dry_run, test_mode, test_buckets, test_events, force=Fal
                 raise ValueError("--%s must be %d-%d" % (knob.replace("_", "-"), lo, hi))
             cmd += ["--" + knob.replace("_", "-"), str(n)]
     return cmd
+
+
+def queue_env(session_key=None):
+    """Environment for the enqueue spawn - v3.1.1 argv hygiene. The operator
+    session key rides ENV ONLY, via BUCKET_ROLLER_AUTH: the app's EXISTING
+    operator-session env channel (the CLI reads it, the worker threads it to
+    the CLI via env, the guard lib reads it - no new credential name). argv
+    is ps-visible, so the key NEVER goes there. None/empty => inherit the
+    parent environment untouched (the no-key path is byte-identical)."""
+    if not session_key:
+        return None
+    env = dict(os.environ)
+    env["BUCKET_ROLLER_AUTH"] = str(session_key)
+    return env
 
 
 # ---- v3.0.6 index-read helpers (operator-session search; labeled fallback) --
@@ -790,7 +825,10 @@ def verify_dispatch(session_key):
         return {"ok": False, "dispatched": [], "refused": [],
                 "error": "transport unavailable: %s" % e,
                 "note": "the */5 cron cycle still runs the verification pass"}
-    role_info = _node_role(force=True)   # every user-initiated kick re-probes +
+    # DEFECT Q: the operator session key rides into the probe env so the
+    # re-probe authenticates (env-only; never logged/returned).
+    role_info = _node_role(force=True, session_key=session_key)
+                                         # every user-initiated kick re-probes +
                                          # re-asserts the overlay (self-healing)
     role = role_info["role"]
     names = _verify_stanzas_for_role(role)
@@ -1519,8 +1557,11 @@ def build_payload(session_key=None):
         # v3.1.0 placement leg: node_role (master|member|standalone|unknown) via
         # the shared guard lib - the Proofs screen renders "no cluster detected -
         # placement N/A" only when the role is KNOWN standalone (never a guess).
+        # DEFECT Q: the operator session key rides into the probe env (only
+        # the ROLE string reaches this payload - the key never does).
         "verify": {"records": verify_recs, "source": verify_src,
-                   "error": verify_err, "node_role": _node_role()["role"]},
+                   "error": verify_err,
+                   "node_role": _node_role(session_key=session_key)["role"]},
         "lifecycle": lifecycle,
         # v3.1.0 delivery-gap fix (additive): stuck-spool visibility - the
         # Setup screen names the count + the restart-free recovery when > 0.
@@ -1674,8 +1715,8 @@ class BrApiHandler(BaseRestHandler):
                 rc, out = _run(queue_command(idxs, bool(body.get("dry_run")),
                                              bool(body.get("test_mode")),
                                              body.get("test_buckets"), body.get("test_events"),
-                                             force,
-                                             session_key=getattr(self, "sessionKey", None)), 300)
+                                             force), 300,
+                               env=queue_env(getattr(self, "sessionKey", None)))
                 m = JOB_ID_RE.search(out or "")
                 payload = {"ok": rc == 0, "action": "queue", "user": user,
                            "job_id": m.group(1) if m else None,

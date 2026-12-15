@@ -36,8 +36,8 @@
             <a class="br-nav-pill" href="/app/bucket_roller/setup">setup</a>
           </div>
           <div class="br-nav-meta">
-            <span class="br-nav-version">v3.1.0</span>
-            <a class="br-nav-home" href="/static/app/bucket_roller/webapp/index.html?v=3.1.0">open webapp</a>
+            <span class="br-nav-version">v3.1.1</span>
+            <a class="br-nav-home" href="/static/app/bucket_roller/webapp/index.html?v=3.1.1">open webapp</a>
             <a class="br-nav-home" href="/en-US">splunk home</a>
           </div>
         </div>
@@ -46,6 +46,9 @@
   </row>
   <row>
     <panel>
+      <!-- v3.1.1 #2: app-level records (run_end, lifecycle transitions) carry
+           NO index field - the INDEX column renders the SPL "app" placeholder
+           for them instead of an empty cell. Never fabricate an index value. -->
       <title>Audit events (last 7 days) — operator resolved from run_start per run_id</title>
       <table>
         <search>
@@ -59,6 +62,7 @@
 | spath output=message path=event{}.message
 | fields _time, run_id, job_id, level, action, ev_index, bucket, message
 | rename ev_index as index
+| eval index=if(isnull(index) OR index="", "app", index)
 | join type=left run_id [ search index=bucket_roller sourcetype=bucket_roller:cli
     | spath output=run_id path=event{}.run_id
     | spath output=action path=event{}.action

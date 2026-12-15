@@ -32,6 +32,10 @@ OUTCOME_RE = re.compile(r"outcome=(\w+)")
 # dry_run=1 is the primary mode signal; the dry run_end wording is the
 # authoritative fallback (older logs / aborted runs).
 DRY_RUN_FLAG_RE = re.compile(r"dry_run=(\d)")
+# v3.1.1 #1: test-mode runs label themselves in the run_start FILE line too
+# (the CLI's conditional token, job_id idiom): run history shows TEST, never
+# a guessed REAL. Absent token = pre-v3.1.0 log = mode falls back to dry/real.
+TEST_MODE_TOK_RE = re.compile(r"(?<![A-Za-z0-9_])test_mode=(\w+)")
 DRY_PREVIEW_RE = re.compile(r"outcome=dry_run_preview|DRY RUN preview complete")
 # v3.0.4 event-count audit: the CLI's per-index PRE/POST line + the run_end
 # aggregate token. Numbers arrive as strings (or "null"); coercion lives in
@@ -136,6 +140,7 @@ def group_runs(lines, now=None, window_days=30):
             if open_run:
                 runs.append(_close(open_run))
             md = DRY_RUN_FLAG_RE.search(msg)   # v3.0.4: mode from run_start
+            mt = TEST_MODE_TOK_RE.search(msg)  # v3.1.1 #1: test-mode token
             # v3.1.0 §6.2: provenance tokens (additive; None when absent).
             mu = USER_RE.search(msg)
             mv = VIA_RE.search(msg)
@@ -144,7 +149,10 @@ def group_runs(lines, now=None, window_days=30):
                         "exit": None, "indexes": [], "buckets": 0,
                         "skipped": "none", "status": "ok", "warned": False,
                         "errored": False, "event_verdict": None,
-                        "mode": "dry" if (md and md.group(1) == "1") else "real",
+                        # v3.1.1 #1: TEST is the most specific signal (a dry
+                        # rehearsal is still a rehearsal); then dry; else real.
+                        "mode": "test" if (mt and mt.group(1) in ("1", "true"))
+                                else "dry" if (md and md.group(1) == "1") else "real",
                         "renamed": None,
                         "user": mu.group(1).strip() if mu else None,
                         "via": mv.group(1).strip() if mv else None,
@@ -181,7 +189,9 @@ def group_runs(lines, now=None, window_days=30):
                 # it); any other non-success outcome still warns.
                 if mo and mo.group(1) not in ("success", "dry_run_preview"):
                     open_run["status"] = "warn"
-                if DRY_PREVIEW_RE.search(msg):   # authoritative dry token at run_end
+                if DRY_PREVIEW_RE.search(msg) and open_run.get("mode") != "test":
+                    # authoritative dry token at run_end; a TEST run keeps its
+                    # label (v3.1.1 #1 - test mode is the more specific signal)
                     open_run["mode"] = "dry"
                 ma = EVENT_AUDIT_RE.search(msg)   # v3.0.4 trailing aggregate token
                 if ma:

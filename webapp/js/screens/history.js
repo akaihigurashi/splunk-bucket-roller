@@ -29,7 +29,7 @@
         '<div class="frow"><button class="pill on" data-f="all">all</button><button class="pill" data-f="ok">ok</button><button class="pill" data-f="warn">warn</button>' +
         '<span class="sp">30-day window · run ids group the log window</span></div>' +
         '<div class="scroll"><table class="runs"><thead><tr><th>time</th><th>run_id</th><th>duration</th><th>buckets</th><th>index</th><th>skipped (run_end)</th><th>mode · status</th><th>events (pre → post)</th></tr></thead><tbody id="tbody"></tbody></table></div>' +
-        '<div class="hint">skipped_indexes=&lt;index&gt;:&lt;reason&gt; token from run_end · zero-legacy picks report nothing_to_migrate · pre-v2.7.1 events show (not recorded) · events column: v3.0.4 PRE/POST audit, Δ 0 = pass, mismatch flagged, unavailable grey · DRY RUN rows are previews — NOTHING changed; REAL rows show the actual renamed count (or the refusal/error in the audit stream)</div></section>' +
+        '<div class="hint">skipped_indexes=&lt;index&gt;:&lt;reason&gt; token from run_end · zero-legacy picks report nothing_to_migrate · pre-v2.7.1 events show (not recorded) · events column: v3.0.4 PRE/POST audit, Δ 0 = pass, mismatch flagged, unavailable grey · TEST rows are synthetic rehearsals — nothing real was touched · DRY RUN rows are previews — NOTHING changed; REAL rows show the actual renamed count (or the refusal/error in the audit stream)</div></section>' +
         /* v3.0.9 browser-E2E F3: the footer was position:fixed over the scroll
            container and collided with table rows; it flows normally now (the
            .wrap flex column places it under the Runs panel). */
@@ -53,13 +53,18 @@
           var sk = r[6] && r[6] !== "none" ? r[6] : null;
           // v3.0.4 UX-honesty: DRY RUN vs REAL badge + the REAL run's actual
           // outcome (renamed=N). A dry preview reads "nothing changed", never
-          // like a completed migration.
-          var modeBadge = r[8] === "dry"
-            ? '<span class="chip">DRY RUN</span> '
-            : '<span class="chip">REAL</span> ';
-          var outcomeTxt = r[8] === "dry"
-            ? ' <span class="dim">preview — nothing changed</span>'
-            : (r[9] != null ? " renamed " + r[9] : "");
+          // like a completed migration. v3.1.1 #1: TEST (synthetic rehearsal)
+          // is its own label - a rehearsal is never a guessed REAL.
+          var modeBadge = r[8] === "test"
+            ? '<span class="chip">TEST</span> '
+            : r[8] === "dry"
+              ? '<span class="chip">DRY RUN</span> '
+              : '<span class="chip">REAL</span> ';
+          var outcomeTxt = r[8] === "test"
+            ? ' <span class="dim">rehearsal — synthetic only</span>'
+            : r[8] === "dry"
+              ? ' <span class="dim">preview — nothing changed</span>'
+              : (r[9] != null ? " renamed " + r[9] : "");
           // v3.0.4 event-count audit cell: chip + before → after (Δ). delta ==
           // null renders "count unavailable" - NEVER a fabricated 0.
           // v3.0.9 browser-E2E F4: an uncounted run (no audit record, e.g.

@@ -18,7 +18,7 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="3.1.0"
+SCRIPT_VERSION="3.1.1"
 
 # APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT. Everything the tool
 # writes lives under the app folder - layout:
@@ -178,6 +178,17 @@ ONESHOT_FORCE=0         # v3.1.0: channel hint - 1 = deliver via oneshot only
 REST_CA_BUNDLE=""
 REST_INSECURE=0
 REST_TLS_WARNED=0
+
+# v3.1.1 §4 honest terminal lifecycle state: every run that ANNOUNCES a
+# lifecycle must also reach a terminal state on EVERY exit path. Set by
+# lifecycle_transition on REAL emissions only (after its DRY_RUN guard):
+#   LIFECYCLE_ANNOUNCED        - at least one transition landed (dry previews
+#                                and the --verify/--drain-spool passes never
+#                                announce, so the trap gate skips them);
+#   LIFECYCLE_TERMINAL_EMITTED - a terminal state (complete/aborted) landed;
+#                                the exit trap then never re-terminates.
+LIFECYCLE_ANNOUNCED=0
+LIFECYCLE_TERMINAL_EMITTED=0
 
 # Privilege model (v2.1): standard case runs as the `splunk` user with NO sudo
 # - splunk owns its instance and can stop/start it and rename its own buckets.
@@ -341,6 +352,16 @@ on_exit() {
             dry_total=$((dry_total + dry_n))
         done
         log INFO run_end "DRY RUN aborted/finished early; NOTHING changed (0 renamed); total_legacy_buckets=${dry_total}; outcome=dry_run_preview"
+    fi
+
+    # v3.1.1 §4 honest terminal state: a run that ANNOUNCED a lifecycle and
+    # never emitted one itself ends here ABORTED - success paths (migration,
+    # test-mode rehearsal, fixture cleanup) emit "complete" BEFORE they exit;
+    # anything else landing in the trap (error, operator refusal, early exit)
+    # gets the honest label instead of a stale in-flight banner. Gates: dry
+    # previews never announce; --verify/--drain-spool exit before the announce.
+    if [[ "${LIFECYCLE_ANNOUNCED:-0}" -eq 1 && "${LIFECYCLE_TERMINAL_EMITTED:-0}" -eq 0 ]]; then
+        lifecycle_transition aborted "run ended at exit status ${status} before a terminal state; see the run_end line above"
     fi
     exit "$status"
 }
@@ -542,6 +563,12 @@ dispatch_payload() {
 lifecycle_transition() {
     local state="$1" detail="${2:-}" action="${3:-lifecycle}" f ts safe_detail
     [[ "${DRY_RUN:-0}" -eq 1 ]] && return 0
+    # v3.1.1 §4: REAL-emission bookkeeping (the exit trap's honest terminal
+    # gate - see the flag declarations above).
+    LIFECYCLE_ANNOUNCED=1
+    if [[ "$state" == "complete" || "$state" == "aborted" ]]; then
+        LIFECYCLE_TERMINAL_EMITTED=1
+    fi
     f="${BUCKET_ROLLER_LIFECYCLE_FILE:-$APP_ROOT/state/lifecycle.ndjson}"
     ts="$(date +%s)"
     # detail is single-line and quote/backslash-free: the fixed NDJSON shape is
@@ -4325,6 +4352,9 @@ run_cleanup_fixtures() {
     log INFO fixture_cleanup "cleanup complete; deleted=${deleted}; kept=${#c_keep[@]}; indexes=${SELECTED_INDEXES[*]:-all}"
     log INFO run_end "fixture cleanup complete; deleted=${deleted}; kept=${#c_keep[@]}; outcome=success"
     RUN_END_LOGGED=1
+    # v3.1.1 §4: cleanup completion IS the terminal lifecycle state too (the
+    # run announced "running" + its fixture stop windows before this point).
+    lifecycle_transition complete "fixture cleanup finished; deleted=${deleted}; kept=${#c_keep[@]}"
 }
 
 # run_test_mode - v2.4.0 --test-mode: SEED synthetic legacy-format buckets
@@ -4500,6 +4530,10 @@ run_test_mode() {
     seed_total=$((seed_total + cold_total))
     log INFO run_end "test-mode rehearsal complete; total_legacy_buckets=${seed_total}; colddb_fixtures=${cold_total}; outcome=success; renamed=0; skipped=0; skipped_indexes=none; note=synthetic legacy buckets created (the real migration will rename them)"
     RUN_END_LOGGED=1   # the summary above is the run_end for this mode
+    # v3.1.1 §4: rehearsal completion IS the terminal lifecycle state - the
+    # exit trap must never label it aborted. (Dry rehearsals stay silent: the
+    # DRY_RUN guard inside lifecycle_transition keeps previews quiet.)
+    lifecycle_transition complete "test-mode rehearsal finished; nothing real was touched"
     HEC_EVENT_EXTRA=""
 }
 
@@ -4595,7 +4629,12 @@ main() {
     if [[ -n "$JOB_ID" ]]; then hec_extra job_id "$JOB_ID"; fi
     # v2.6.0: tag test-mode runs so dashboards can filter synthetic activity.
     if [[ $TEST_MODE -eq 1 ]]; then hec_extra test_mode true; fi
-    log INFO run_start "${SCRIPT_NAME} v${SCRIPT_VERSION} starting; run id: ${RUN_ID}; dry_run=${DRY_RUN}; as_root=${AS_ROOT}; user=${OPERATOR}; requested_via=${REQUESTED_VIA}${JOB_ID:+; job_id=${JOB_ID}}"
+    # v3.1.1 #1: the FILE log line carries the test-mode token too (same
+    # conditional shape as job_id above): run history labels rehearsal runs
+    # TEST instead of guessing REAL from synthetic content.
+    local tm_tok=""
+    [[ $TEST_MODE -eq 1 ]] && tm_tok="; test_mode=1"
+    log INFO run_start "${SCRIPT_NAME} v${SCRIPT_VERSION} starting; run id: ${RUN_ID}; dry_run=${DRY_RUN}; as_root=${AS_ROOT}; user=${OPERATOR}; requested_via=${REQUESTED_VIA}${JOB_ID:+; job_id=${JOB_ID}}${tm_tok}"
     HEC_EVENT_EXTRA=""
     # v3.1.0 §6A.1: lifecycle "running" (the DRY_RUN guard lives inside
     # lifecycle_transition - previews never announce a lifecycle).

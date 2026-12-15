@@ -18,7 +18,7 @@ set -Eeuo pipefail
 # Constants / defaults (all overridable via flag > env > config file)
 # ----------------------------------------------------------------------------
 SCRIPT_NAME="bucket-roller"
-SCRIPT_VERSION="3.1.0"
+SCRIPT_VERSION="3.1.1"
 
 # APP_ROOT (v2.5.0): THE APP FOLDER IS THE PRODUCT. Everything the tool
 # writes lives under the app folder - layout:
@@ -148,7 +148,17 @@ REC_SEQ=0                # per-run record sequence (event key component)
 EVENT_KEY_CUR=""         # event key of the record being built (read by build_hec_json)
 declare -a PENDING_KEYS=()      # event keys awaiting read-back confirmation
 declare -a PENDING_GROUPS=()   # parallel: "<index>|<sourcetype>" group per pending key
+declare -a PENDING_TIMES=()    # parallel (DEFECT P): record "time" (epoch s) per pending key -
+                               # empty when the record carries none; drives the confirm floor
 CONFIRM_RETRIES="${BUCKET_ROLLER_CONFIRM_RETRIES:-3}"   # bounded read-back retries (§1.2)
+CONFIRM_RETRY_DELAY="${BUCKET_ROLLER_CONFIRM_RETRY_DELAY:-1}"   # base sleep seconds for the drain confirm retry (doubles per attempt; DEFECT O-2)
+CONFIRM_EARLIEST="-24h"        # DEFECT P: earliest token of the confirm read-back search.
+                               # DEFAULT -24h; the confirm callers (confirm_spool_lines /
+                               # confirm_pending_records) derive it from the AGE of the oldest
+                               # record they confirm (a re-POSTed record lands at its OWN event
+                               # time when the JSON is spaced - platform behaviour, live p1
+                               # A/B proof 2026-12-15) and widen it when that age exceeds 24h.
+                               # Relative tokens only (-Nh): timezone/DST-safe.
 LAST_EVENT_KEY=""       # v3.1.0: event key of the most recent record_dispatch
                          # (diagnostic global; harness-visible)
 LAST_REST_RC=1          # v3.1.0: keyed-REST attempt verdict of most recent dispatch
@@ -168,6 +178,17 @@ ONESHOT_FORCE=0         # v3.1.0: channel hint - 1 = deliver via oneshot only
 REST_CA_BUNDLE=""
 REST_INSECURE=0
 REST_TLS_WARNED=0
+
+# v3.1.1 §4 honest terminal lifecycle state: every run that ANNOUNCES a
+# lifecycle must also reach a terminal state on EVERY exit path. Set by
+# lifecycle_transition on REAL emissions only (after its DRY_RUN guard):
+#   LIFECYCLE_ANNOUNCED        - at least one transition landed (dry previews
+#                                and the --verify/--drain-spool passes never
+#                                announce, so the trap gate skips them);
+#   LIFECYCLE_TERMINAL_EMITTED - a terminal state (complete/aborted) landed;
+#                                the exit trap then never re-terminates.
+LIFECYCLE_ANNOUNCED=0
+LIFECYCLE_TERMINAL_EMITTED=0
 
 # Privilege model (v2.1): standard case runs as the `splunk` user with NO sudo
 # - splunk owns its instance and can stop/start it and rename its own buckets.
@@ -331,6 +352,16 @@ on_exit() {
             dry_total=$((dry_total + dry_n))
         done
         log INFO run_end "DRY RUN aborted/finished early; NOTHING changed (0 renamed); total_legacy_buckets=${dry_total}; outcome=dry_run_preview"
+    fi
+
+    # v3.1.1 §4 honest terminal state: a run that ANNOUNCED a lifecycle and
+    # never emitted one itself ends here ABORTED - success paths (migration,
+    # test-mode rehearsal, fixture cleanup) emit "complete" BEFORE they exit;
+    # anything else landing in the trap (error, operator refusal, early exit)
+    # gets the honest label instead of a stale in-flight banner. Gates: dry
+    # previews never announce; --verify/--drain-spool exit before the announce.
+    if [[ "${LIFECYCLE_ANNOUNCED:-0}" -eq 1 && "${LIFECYCLE_TERMINAL_EMITTED:-0}" -eq 0 ]]; then
+        lifecycle_transition aborted "run ended at exit status ${status} before a terminal state; see the run_end line above"
     fi
     exit "$status"
 }
@@ -498,8 +529,11 @@ dispatch_payload() {
 
     # (3) pending read-back confirmation (§1.2): confirm_pending_records turns
     # these keys into CONFIRMED landings or keeps them for the drain retry.
+    # DEFECT P: the record's own "time" rides along (parallel array) so the
+    # confirm floor can be derived from record age, not POST time.
     PENDING_KEYS+=("$key")
     PENDING_GROUPS+=("${tidx}|${st}")
+    PENDING_TIMES+=("$(json_num_field_first "$payload" time)")   # empty when absent
 }
 
 # ----------------------------------------------------------------------------
@@ -529,6 +563,12 @@ dispatch_payload() {
 lifecycle_transition() {
     local state="$1" detail="${2:-}" action="${3:-lifecycle}" f ts safe_detail
     [[ "${DRY_RUN:-0}" -eq 1 ]] && return 0
+    # v3.1.1 §4: REAL-emission bookkeeping (the exit trap's honest terminal
+    # gate - see the flag declarations above).
+    LIFECYCLE_ANNOUNCED=1
+    if [[ "$state" == "complete" || "$state" == "aborted" ]]; then
+        LIFECYCLE_TERMINAL_EMITTED=1
+    fi
     f="${BUCKET_ROLLER_LIFECYCLE_FILE:-$APP_ROOT/state/lifecycle.ndjson}"
     ts="$(date +%s)"
     # detail is single-line and quote/backslash-free: the fixed NDJSON shape is
@@ -557,6 +597,22 @@ json_field_first() {
     local line="$1" field="$2" re=""
     [[ -n "$line" && -n "$field" ]] || return 0
     re="\"${field}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\""
+    if [[ "$line" =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+    return 0
+}
+
+# json_num_field_first LINE FIELD -> echo the value of the FIRST "FIELD": number
+# occurrence (UNQUOTED numeric value, compact AND spaced - same spacing
+# tolerance as json_field_first above). v3.1.0 DEFECT P: the record "time"
+# field is an epoch NUMBER in EVERY producer (build_hec_json's compact
+# '"time":%d', br_verify.py's json.dumps '"time": <int>', the worker
+# envelopes), so the quoted-value regex of json_field_first cannot see it.
+# Empty output = field absent or non-numeric (callers keep their documented
+# defensive fallback - e.g. the confirm window falls back to -24h).
+json_num_field_first() {
+    local line="$1" field="$2" re=""
+    [[ -n "$line" && -n "$field" ]] || return 0
+    re="\"${field}\"[[:space:]]*:[[:space:]]*(-?[0-9]+)"
     if [[ "$line" =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
     return 0
 }
@@ -1147,7 +1203,12 @@ spool_filter_out_keys() {
         [[ -n "$line" ]] || continue
         drop=0
         for key in "${keys[@]}"; do
-            if [[ "$line" == *"\"event_key\":\"${key}\""* ]]; then
+            # BOTH JSON spacings matched (DEFECT O): compact build_hec_json /
+            # worker envelopes AND spaced json.dumps producers (br_verify.py) -
+            # a confirmed SPACED line must leave the spool, or the read-back
+            # confirmation could never truncate it (re-POST duplicates every
+            # drain). Same dual-literal tolerance as the confirm matcher.
+            if [[ "$line" == *"\"event_key\":\"${key}\""* || "$line" == *"\"event_key\": \"${key}\""* ]]; then
                 drop=1
                 removed=$((removed + 1))
                 break
@@ -1165,38 +1226,113 @@ spool_filter_out_keys() {
     printf '%d\n' "$removed"
 }
 
-# confirm_spool_lines FILE KEY... -> read-back-confirm the given keys (they
-# belong to FILE's index/sourcetype family); remove the confirmed lines from
-# FILE; echo the confirmed count. Returns non-zero when NO confirmation was
-# possible (the caller keeps the spool - honest, never a fake confirm).
+# confirm_spool_lines FILE KEY... -> read-back-confirm the given keys; remove
+# the confirmed lines from FILE; echo the confirmed count. Returns non-zero
+# when NO confirmation was possible (the caller keeps the spool - honest,
+# never a fake confirm).
+# DEFECT O fix (live p1 evidence 2026-12-15, probes 26-28): the spool file is
+# NOT single-family. dispatch_payload routes rows by INDEX ONLY, so the
+# snapshot spool file MIXES the CLI snapshot_rename rows (bucket_roller:snapshot)
+# with br_verify.py's verify_placement/verify_count/verify_verdict rows
+# (spaced json.dumps envelopes WITH event_key). The OLD first-row group
+# derivation - "the stream is single-family by construction: one file per
+# index/sourcetype target" - was FALSE: it searched EVERY key under the FIRST
+# event_key row's family, so verify keys were never confirmable when the
+# first row's family differed (pass 2's first row was verify_placement ->
+# confirm searched :verify_placement while the rows sat under :snapshot ->
+# 0 confirmed FOREVER), and even a "confirmed" verify key would be MIS-FILED
+# (the UI/handler reads verify records by their OWN sourcetypes). Now: group
+# the passed keys by their OWN row's index|sourcetype (spacing-tolerant parse -
+# mirrors confirm_pending_records' per-family grouping and the in-run
+# immediate-delivery per-record tidx/st); one confirm_landed_keys call per
+# family group; union the landed keys; filter them out of the spool. Keys not
+# found on ANY row of FILE fall back to the documented family defaults.
 confirm_spool_lines() {
     local file="$1"; shift
     local -a keys=("$@")
-    local idx st line landed key confirmed=0
-    # the group's index/sourcetype come from the FIRST spool line (the stream
-    # is single-family by construction: one file per index/sourcetype target)
-    line="$(grep -m1 '"event_key"' "$file" 2>/dev/null)" || line=""
-    # spacing-tolerant parse (F-SOURCETYPE fix): a SPACED json.dumps envelope
-    # collapsed the old compact-only strip to '{' - the group's index/
-    # sourcetype became '{', no confirmation could ever succeed and confirmed
-    # lines never left the spool. json_field_first keeps BOTH producers'
-    # envelopes parseable; empty -> the documented family defaults.
-    idx="$(json_field_first "$line" index)"
-    st="$(json_field_first "$line" sourcetype)"
-    [[ -n "$idx" ]] || idx="${HEC_INDEX:-bucket_roller}"
-    [[ -n "$st" ]] || st="bucket_roller:cli"
-    landed="$(confirm_landed_keys "$idx" "$st" "${keys[@]}")" || return 1
-    [[ -n "$landed" ]] || return 1
-    while IFS= read -r key; do
+    local -A group_of=()      # event_key -> "<index>|<sourcetype>" of its row
+    declare -A seen_groups=()
+    local -a groups=()        # group ids, first-seen order
+    local line key idx st g landed k
+    # DEFECT P: the read-back window is derived from the AGE of the oldest row
+    # being confirmed (a re-POST lands at the row's OWN event time when the
+    # JSON is spaced - see confirm_earliest_token). ONE floor across ALL rows
+    # this call confirms; every confirm_landed_keys below inherits it (wider
+    # is safe). The token is SAVED/RESTORED around the call (same discipline
+    # as confirm_pending_records): production runs this function inside a
+    # command substitution anyway, but a direct same-shell caller must not
+    # inherit a stale widened window on its NEXT confirm.
+    local saved_confirm_earliest="$CONFIRM_EARLIEST"
+    declare -A want=()        # membership: the keys this call confirms
+    for k in "${keys[@]}"; do want["$k"]=1; done
+    local -a row_times=()     # "time" (epoch s) of the confirming rows
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || continue
+        key="$(json_field_first "$line" event_key)"
         [[ -n "$key" ]] || continue
-        confirmed=$((confirmed + 1))
-    done <<< "$landed"
+        idx="$(json_field_first "$line" index)"
+        st="$(json_field_first "$line" sourcetype)"
+        # row lacks a field -> the documented family defaults (same fallbacks
+        # the OLD first-row code used; keeps the group shape-safe)
+        [[ -n "$idx" ]] || idx="${HEC_INDEX:-bucket_roller}"
+        [[ -n "$st" ]] || st="bucket_roller:cli"
+        g="${idx}|${st}"
+        group_of["$key"]="$g"
+        if [[ -z "${seen_groups[$g]:-}" ]]; then
+            seen_groups["$g"]=1
+            groups+=("$g")
+        fi
+        # DEFECT P: a confirming row's age feeds the floor (rows without a
+        # time field contribute nothing -> the -24h fallback stands)
+        if [[ -n "${want[$key]:-}" ]]; then
+            row_times+=("$(json_num_field_first "$line" time)")
+        fi
+    done < "$file"
+    CONFIRM_EARLIEST="$(confirm_earliest_token ${row_times[@]+"${row_times[@]}"})"
+    # one bounded-confirm call per family group (the grouping, not the retry,
+    # is this function's job - callers wrap retries around it)
+    local -a landed_all=() gk=()
+    for g in "${groups[@]}"; do
+        gk=()
+        for key in "${keys[@]}"; do
+            [[ "${group_of[$key]:-}" == "$g" ]] && gk+=("$key")
+        done
+        (( ${#gk[@]} == 0 )) && continue
+        landed="$(confirm_landed_keys "${g%%|*}" "${g#*|}" "${gk[@]}")" || landed=""
+        [[ -n "$landed" ]] || continue
+        while IFS= read -r key; do
+            [[ -n "$key" ]] && landed_all+=("$key")
+        done <<< "$landed"
+    done
+    # keys not found on any row of FILE -> the documented family defaults
+    gk=()
+    for key in "${keys[@]}"; do
+        [[ -n "${group_of[$key]:-}" ]] || gk+=("$key")
+    done
+    if (( ${#gk[@]} > 0 )); then
+        landed="$(confirm_landed_keys "${HEC_INDEX:-bucket_roller}" "bucket_roller:cli" "${gk[@]}")" || landed=""
+        if [[ -n "$landed" ]]; then
+            while IFS= read -r key; do
+                [[ -n "$key" ]] && landed_all+=("$key")
+            done <<< "$landed"
+        fi
+    fi
+    (( ${#landed_all[@]} == 0 )) && { CONFIRM_EARLIEST="$saved_confirm_earliest"; return 1; }
+    # dedup (a duplicate spool line re-POSTs the same key twice) then filter
+    local -a uniq_keys=()
+    declare -A seen_uniq=()
+    for key in "${landed_all[@]}"; do
+        [[ -n "${seen_uniq[$key]:-}" ]] && continue
+        seen_uniq["$key"]=1
+        uniq_keys+=("$key")
+    done
     # shellcheck disable=SC2046  # word-split of the landed key list is intended
-    spool_filter_out_keys "$file" $(printf '%s\n' "$landed") >/dev/null || true
+    spool_filter_out_keys "$file" $(printf '%s\n' "${uniq_keys[@]}") >/dev/null || true
     # NB: NO DELIVERED_COUNT increment here - this function's output is
     # consumed via command substitution (subshell): the callers count the
     # confirmed lines in THEIR scope.
-    printf '%d\n' "$confirmed"
+    CONFIRM_EARLIEST="$saved_confirm_earliest"
+    printf '%d\n' "${#uniq_keys[@]}"
 }
 
 # br_search_export SPL -> echo the raw JSON answer (rc 0) or rc 1 (no answer /
@@ -1245,12 +1381,59 @@ br_search_export() {
     return 1
 }
 
+# confirm_earliest_token EPOCH... -> echo the read-back "earliest" token for a
+# set of record times (epoch seconds; unparseable/absent values ignored).
+# v3.1.0 DEFECT P (live p1 evidence 2026-12-15, probes 30/31): a re-POSTed
+# spool record lands in the index at an UNPREDICTABLE event time - the HEC
+# channel natively honors a JSON "time" field, so a SPACED envelope re-lands
+# under its ORIGINAL (possibly old) event time while a COMPACT one lands at
+# ingestion time (A/B proof: same record object, same old "time", spaced ->
+# _time = the old field, compact -> _time = now). A hardcoded -24h read-back
+# window therefore MISSES any spool record older than 24h (splunkd down for
+# days, then drain): the record re-lands under its old event time, the exact-
+# key search never sees it, and the product tails it forever + re-POSTs
+# duplicates every run (lab proof: Dec-13 verify rows - exact-key -24h
+# verdicts NONE, at -30d all there). The rule:
+#   * no parseable time at all  -> -24h (the documented fallback);
+#   * oldest NEWER than now-24h -> -24h EXACTLY (no gratuitous widening);
+#   * otherwise WIDEN to -Nh with N = ceil((now - oldest) / 3600) + 1 hour of
+#     margin, so the window always covers the oldest record's landing time.
+# RELATIVE tokens only (never absolute): timezone/DST-safe. NO artificial cap:
+# honesty > scan cost - a record weeks old widens the scan to weeks; the flat
+# chain + exact where + dedup keep the RESULT precise, the cost is scan
+# breadth, paid once per confirm chunk set.
+confirm_earliest_token() {
+    local oldest="" t now n
+    for t in "$@"; do
+        [[ "$t" =~ ^-?[0-9]+$ ]] || continue
+        if [[ -z "$oldest" || "$t" -lt "$oldest" ]]; then oldest="$t"; fi
+    done
+    [[ -n "$oldest" ]] || { printf '%s' "-24h"; return 0; }
+    now="$(date +%s)"
+    if (( oldest > now - 86400 )); then
+        printf '%s' "-24h"
+    else
+        n=$(( (now - oldest + 3599) / 3600 + 1 ))   # +1h margin (search rounding / skew)
+        printf '%s' "-${n}h"
+    fi
+}
+
 # confirm_landed_keys INDEX SOURCETYPE KEY... -> echo the subset of KEYs that
 # the index already holds (one per line). ONE export search per chunk of 50
-# keys (OR chain); each key string is then grep'd out of the answer - keys are
-# unique and never quoted in message text, so a grep hit IS the record.
+# keys (DEFECT N fix, live p1 probes 20/23 2026-12-15): a FLAT BALANCED
+# phrase chain ("k1" OR "k2" ...) narrows the scan; the pipeline then
+# PROJECTS event_key out of the envelope (bare spath first = top-level
+# tolerance, nested path=event{}.event_key = the delivery shape) so the
+# export body carries UNESCAPED event_key fields; `where ==` matches them
+# EXACTLY (no tokenization) and `dedup` caps rows at the chunk size, so
+# `head 500` can never truncate a true match. Each key string is then
+# matched out of the answer - keys are unique and never quoted in message
+# text, so a hit IS the record.
 # HERMETICITY SEAM: BUCKET_ROLLER_CONFIRM_SEARCH_CMD receives the keys as argv
 # and prints the landed subset (tests drive confirmation without Splunk).
+# The search's earliest token is ${CONFIRM_EARLIEST} (DEFECT P: default -24h,
+# widened by the confirm callers from the oldest record's age - see
+# confirm_earliest_token); the seam receives KEYS ONLY, unchanged.
 # Transport failure / auth wall => rc 1: the group stays UNCONFIRMED (the
 # honest answer; never a fake confirmation). Bounded retries are the caller's
 # job (confirm_pending_records).
@@ -1263,7 +1446,7 @@ confirm_landed_keys() {
         return 0
     fi
     local -a chunks=() chunk_keys
-    local chunk or_chain="" k resp
+    local chunk or_chain="" where_exact="" k resp
     local i n=${#keys[@]} size=50
     (( n == 0 )) && return 0
     for (( i=0; i<n; i+=size )); do
@@ -1273,23 +1456,56 @@ confirm_landed_keys() {
     for chunk in "${chunks[@]}"; do
         # shellcheck disable=SC2086  # word-split of the chunk key list is intended
         read -r -a chunk_keys <<< "$chunk"
+        # DEFECT N L1: the OLD builder appended "(\"KEY\" OR " PER KEY and
+        # stripped the trailing " OR " but closed NO paren -> unbalanced
+        # search text for EVERY n>=1 -> Splunk parse error; /jobs/export
+        # answered HTTP 200 with 0 BYTES for the malformed search, which read
+        # as a valid answer with zero matches -> every record kept. CHAIN is
+        # now FLAT and BALANCED - ("k1" OR ... OR "kn"), ONE open + ONE close
+        # - narrowing the scan to candidate rows. The key charset
+        # (UUID/digits/colon/hyphen/underscore) NEVER contains a double
+        # quote, so keys are safe inside SPL quoted strings.
         or_chain=""
+        # DEFECT N L3: `where ==` compares the projected field EXACTLY -
+        # phrase matching tokenizes colon-bearing keys loosely (probe E:
+        # ":1:splunk_user" matched an OLDER record lacking the literal), and
+        # loose candidates could flood `head 500` and truncate the true
+        # matches out.
+        where_exact=""
         for k in "${chunk_keys[@]}"; do
-            or_chain+="(\"${k}\" OR "
+            or_chain+="\"${k}\" OR "
+            where_exact+="event_key==\"${k}\" OR "
         done
-        or_chain="${or_chain:0:((${#or_chain} - 4))}"   # strip the trailing " OR "
-        resp="$(br_search_export "search index=${idx} sourcetype=${st} earliest=-24h ${or_chain} | head 500")" || continue
+        or_chain="${or_chain:0:((${#or_chain} - 4))}"          # strip the trailing " OR "
+        or_chain="(${or_chain})"                               # balanced: ONE close paren
+        where_exact="${where_exact:0:((${#where_exact} - 4))}" # strip the trailing " OR "
+        # DEFECT N L2: the app ships NO props/transforms, so export rows
+        # carried ONLY JSON-ESCAPED _raw and the unescaped matcher could
+        # NEVER hit (probe I 2a/2b: balanced chain, real rows, matcher 0/3).
+        # The spath projection lifts event_key to a top-level UNESCAPED field
+        # (bare spath first = top-level-envelope tolerance - the spool reader
+        # accepts ev=o.get("event",o); the nested path covers the event{}
+        # envelope every observed delivery uses; HEC may flatten - probe I
+        # 2d proved this exact shape: matcher literals 3/3). `dedup` keeps
+        # rows per chunk <= 50, so `head 500` can never truncate true
+        # matches (duplicate copies collapse).
+        # DEFECT P: the earliest token is ${CONFIRM_EARLIEST} (default -24h;
+        # the confirm callers widen it from the oldest record's age) - it is
+        # the ONLY thing in this search text that varies; everything after it
+        # (chain, projection, exact where, dedup, head) is DEFECT-N-fixed and
+        # stays byte-identical.
+        resp="$(br_search_export "search index=${idx} sourcetype=${st} earliest=${CONFIRM_EARLIEST} ${or_chain} | spath input=_raw | spath input=_raw output=ekn path=event{}.event_key | eval event_key=coalesce(ekn, event_key) | where ${where_exact} | dedup event_key | head 500")" || continue
         found_any=1
         for k in "${chunk_keys[@]}"; do
-            # envelope-literal match ONLY: the landed record's _raw carries
-            # the event_key in every delivery shape (oneshot/receivers keep
-            # the whole line; HEC may flatten - the event{} object still holds
-            # the key). A bare substring match could false-positive on an
-            # error message echoing the search string. BOTH JSON spacings are
+            # envelope-literal match ONLY - UNCHANGED by design: the spath
+            # projection now puts the UNESCAPED "event_key":"KEY" field in the
+            # export body, so these literals hit. BOTH JSON spacings are
             # matched (F-SOURCETYPE fix): compact build_hec_json/worker
             # envelopes AND spaced json.dumps producers (br_verify.py) - a
             # spaced record that DID land must still confirm, or confirm-
-            # before-truncate would keep it in the spool forever.
+            # before-truncate would keep it in the spool forever. A bare
+            # substring match could false-positive on an error message
+            # echoing the search string.
             if [[ "$resp" == *"\"event_key\":\"${k}\""* || "$resp" == *"\"event_key\": \"${k}\""* ]]; then
                 printf '%s\n' "$k"
             fi
@@ -1305,19 +1521,32 @@ confirm_landed_keys() {
 # in DELIVERED_COUNT; the rest stay pending for the drain / next window.
 confirm_pending_records() {
     (( ${#PENDING_KEYS[@]} == 0 )) && return 0
-    local i g idx st attempt delay landed
-    local -a remain_keys=() remain_groups=()
+    local i g idx st attempt delay landed ri k
+    local -a remain_keys=() remain_groups=() remain_times=()
     declare -A seen_groups=()
+    # DEFECT P: the read-back window is derived from the AGE of the oldest
+    # PENDING record (in-run records keep their own "time" in PENDING_TIMES -
+    # fresh records -> -24h EXACTLY; a record older than 24h widens the window
+    # so the confirm always covers its landing time - see
+    # confirm_earliest_token). ONE floor across all pending records (wider is
+    # safe). This function runs in the MAIN shell, so the token is restored
+    # at the end (no leak into later confirm activity).
+    local saved_confirm_earliest="$CONFIRM_EARLIEST"
+    CONFIRM_EARLIEST="$(confirm_earliest_token ${PENDING_TIMES[@]+"${PENDING_TIMES[@]}"})"
     for i in "${!PENDING_KEYS[@]}"; do
         g="${PENDING_GROUPS[$i]}"
         [[ -n "${seen_groups[$g]:-}" ]] && continue
         seen_groups["$g"]=1
         idx="${g%%|*}"; st="${g#*|}"
-        # gather this group's pending keys
-        local -a gk_idx=()
+        # gather this group's pending keys (DEFECT P: their times in parallel,
+        # for the pending-list rebuild below)
+        local -a gk_idx=() gk_times=()
         local j
         for j in "${!PENDING_KEYS[@]}"; do
-            if [[ "${PENDING_GROUPS[$j]}" == "$g" ]]; then gk_idx+=("${PENDING_KEYS[$j]}"); fi
+            if [[ "${PENDING_GROUPS[$j]}" == "$g" ]]; then
+                gk_idx+=("${PENDING_KEYS[$j]}")
+                gk_times+=("${PENDING_TIMES[$j]:-}")
+            fi
         done
         # bounded retries (§1.2): warm-up lag resolves within a few seconds
         landed=""
@@ -1343,17 +1572,21 @@ confirm_pending_records() {
             fi
             DELIVERED_COUNT=$((DELIVERED_COUNT + ${#landed_arr[@]}))
         fi
-        # rebuild the pending list without the confirmed keys
-        for k in "${gk_idx[@]}"; do
+        # rebuild the pending list without the confirmed keys (DEFECT P: the
+        # record times stay parallel to keys/groups)
+        for ri in "${!gk_idx[@]}"; do
+            k="${gk_idx[$ri]}"
             if [[ -n "$landed" ]] && grep -qxF "$k" <<< "$landed"; then
                 :   # confirmed: leaves the pending list (its spool line is gone)
             else
-                remain_keys+=("$k"); remain_groups+=("$g")
+                remain_keys+=("$k"); remain_groups+=("$g"); remain_times+=("${gk_times[$ri]}")
             fi
         done
     done
     PENDING_KEYS=(${remain_keys[@]+"${remain_keys[@]}"})
     PENDING_GROUPS=(${remain_groups[@]+"${remain_groups[@]}"})
+    PENDING_TIMES=(${remain_times[@]+"${remain_times[@]}"})
+    CONFIRM_EARLIEST="$saved_confirm_earliest"
     return 0
 }
 
@@ -3231,12 +3464,20 @@ oneshot_spool_append() {
 #   * CONFIRM-BEFORE-TRUNCATE: a line leaves the spool only after its
 #     read-back confirmation (§1.2); unconfirmed lines stay (durable spool;
 #     the next run retries - the event_key marks any at-least-once duplicate).
+# v3.1.0 DEFECT O (live p1 evidence 2026-12-15): the FILE's index/sourcetype
+# PARAMETERS are now PER-ROW FALLBACKS only - dispatch_payload routes rows by
+# INDEX ONLY, so one spool file can MIX families (the snapshot file carries
+# bucket_roller:snapshot rows AND br_verify.py's verify_* rows). Each row is
+# re-POSTed with ITS OWN index/sourcetype (mirroring the in-run immediate-
+# delivery per-record tidx/st); confirm_spool_lines groups the read-back per
+# family. The drain's confirm also gained the bounded retry the in-run path
+# has (CONFIRM_RETRIES idiom): the LAST-POSTed rows may not be searchable yet.
 # Called next to hec_spool_drain on the normal path only - once for the audit
 # stream, once for the v3.0.6 bucket-state inventory spool.
 oneshot_spool_drain() {
     local file="${1:-${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot.ndjson}" \
           idx="${2:-${ONESHOT_INDEX:-$HEC_INDEX}}" st="${3:-bucket_roller:cli}"
-    local line tmpfile total=0 posted=0 key confirmed=0
+    local line tmpfile total=0 posted=0 key confirmed=0 ridx rst keyless=0
     local -a lines=() posted_keys=()
     [[ -s "$file" ]] || return 0
     [[ -x "$SPLUNK_BIN" ]] || { log WARN oneshot_spool "spool kept at ${file} (splunk CLI unavailable); the durable spool re-delivers on the next run"; return 0; }
@@ -3250,24 +3491,53 @@ oneshot_spool_drain() {
         tmpfile="$(mktemp "${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/br_drain_event.XXXXXX" 2>/dev/null)" || {
             log WARN oneshot_spool "spool drain aborted (temp file unavailable); remaining lines KEPT at ${file}"; return 0; }
         printf '%s\n' "$line" > "$tmpfile" 2>/dev/null || true
-        if oneshot_ingest "$tmpfile" "$idx" "$st"; then
+        # DEFECT O: per-ROW family (spacing-tolerant parse; the function's
+        # idx/st parameters are FALLBACKS for rows lacking those fields).
+        ridx="$(json_field_first "$line" index)"
+        [[ -n "$ridx" ]] || ridx="$idx"
+        rst="$(json_field_first "$line" sourcetype)"
+        [[ -n "$rst" ]] || rst="$st"
+        if oneshot_ingest "$tmpfile" "$ridx" "$rst"; then
             posted=$((posted + 1))
             key="$(json_field_first "$line" event_key)"   # spacing-tolerant (F-SOURCETYPE fix)
-            [[ -n "$key" ]] && posted_keys+=("$key")
+            if [[ -n "$key" ]]; then
+                posted_keys+=("$key")
+            else
+                keyless=$((keyless + 1))   # legacy row: POSTed, never confirmable
+            fi
         fi
         rm -f "$tmpfile" 2>/dev/null || true
     done
     if [[ "$posted" -lt "$total" ]]; then
         log WARN oneshot_spool "spool drain incomplete (${posted}/${total} re-delivered); unconfirmed lines KEPT at ${file} (durable; retried on the next run)"
     fi
+    # DEFECT O diagnostics ONLY (semantics UNCHANGED - pending product decision
+    # for pre-event_key legacy rows): keyless rows are re-POSTed but never
+    # enter posted_keys -> never read-back confirmable; they stay in the spool
+    # and re-POST on every drain. Name the count honestly, once per drain.
+    if [[ "$keyless" -gt 0 ]]; then
+        log WARN oneshot_spool "${file}: ${keyless} row(s) carry NO event_key (pre-v3.1.0 legacy shape) - re-POSTed but never read-back confirmable; they stay in the durable spool and re-POST on every drain (pending product decision)"
+    fi
     if [[ ${#posted_keys[@]} -gt 0 ]]; then
-        confirmed="$(confirm_spool_lines "$file" "${posted_keys[@]}")" || confirmed=0
+        # DEFECT O-2 (ingest lag): the confirm runs ONCE right after the
+        # re-POST loop and the LAST-POSTed rows may not be searchable yet
+        # (live proof: pass 1's misses were the last-POSTed rows under a
+        # matching family). Mirror confirm_pending_records' bounded
+        # CONFIRM_RETRIES idiom (backing-off sleep; env-overridable so tests
+        # stay fast). Truncation stays driven ONLY by confirmed keys - a
+        # retry never fabricates a landing.
+        local attempt delay="$CONFIRM_RETRY_DELAY"
+        for (( attempt=1; attempt<=CONFIRM_RETRIES; attempt++ )); do
+            confirmed="$(confirm_spool_lines "$file" "${posted_keys[@]}")" && break
+            confirmed=0
+            (( attempt < CONFIRM_RETRIES )) && sleep "$delay" && delay=$((delay * 2))
+        done
     fi
     DRAINED_COUNT=$((DRAINED_COUNT + confirmed))
     DELIVERED_COUNT=$((DELIVERED_COUNT + confirmed))   # §1.3: confirmed = landed
     if [[ "$confirmed" -eq "$total" && "$total" -gt 0 ]]; then
         : > "$file" 2>/dev/null || true   # truncate; the file stays for reuse
-        log INFO oneshot_spool "drained spool: ${total} event(s) re-delivered per-record AND read-back confirmed (index=${idx})"
+        log INFO oneshot_spool "drained spool: ${total} event(s) re-delivered per-record AND read-back confirmed (per-row index/sourcetype; fallback default index=${idx})"
     elif [[ "$confirmed" -gt 0 ]]; then
         log INFO oneshot_spool "spool partially drained: ${confirmed}/${total} confirmed; the rest KEPT at ${file} (retried on the next run)"
     else
@@ -4082,6 +4352,9 @@ run_cleanup_fixtures() {
     log INFO fixture_cleanup "cleanup complete; deleted=${deleted}; kept=${#c_keep[@]}; indexes=${SELECTED_INDEXES[*]:-all}"
     log INFO run_end "fixture cleanup complete; deleted=${deleted}; kept=${#c_keep[@]}; outcome=success"
     RUN_END_LOGGED=1
+    # v3.1.1 §4: cleanup completion IS the terminal lifecycle state too (the
+    # run announced "running" + its fixture stop windows before this point).
+    lifecycle_transition complete "fixture cleanup finished; deleted=${deleted}; kept=${#c_keep[@]}"
 }
 
 # run_test_mode - v2.4.0 --test-mode: SEED synthetic legacy-format buckets
@@ -4257,6 +4530,10 @@ run_test_mode() {
     seed_total=$((seed_total + cold_total))
     log INFO run_end "test-mode rehearsal complete; total_legacy_buckets=${seed_total}; colddb_fixtures=${cold_total}; outcome=success; renamed=0; skipped=0; skipped_indexes=none; note=synthetic legacy buckets created (the real migration will rename them)"
     RUN_END_LOGGED=1   # the summary above is the run_end for this mode
+    # v3.1.1 §4: rehearsal completion IS the terminal lifecycle state - the
+    # exit trap must never label it aborted. (Dry rehearsals stay silent: the
+    # DRY_RUN guard inside lifecycle_transition keeps previews quiet.)
+    lifecycle_transition complete "test-mode rehearsal finished; nothing real was touched"
     HEC_EVENT_EXTRA=""
 }
 
@@ -4352,7 +4629,12 @@ main() {
     if [[ -n "$JOB_ID" ]]; then hec_extra job_id "$JOB_ID"; fi
     # v2.6.0: tag test-mode runs so dashboards can filter synthetic activity.
     if [[ $TEST_MODE -eq 1 ]]; then hec_extra test_mode true; fi
-    log INFO run_start "${SCRIPT_NAME} v${SCRIPT_VERSION} starting; run id: ${RUN_ID}; dry_run=${DRY_RUN}; as_root=${AS_ROOT}; user=${OPERATOR}; requested_via=${REQUESTED_VIA}${JOB_ID:+; job_id=${JOB_ID}}"
+    # v3.1.1 #1: the FILE log line carries the test-mode token too (same
+    # conditional shape as job_id above): run history labels rehearsal runs
+    # TEST instead of guessing REAL from synthetic content.
+    local tm_tok=""
+    [[ $TEST_MODE -eq 1 ]] && tm_tok="; test_mode=1"
+    log INFO run_start "${SCRIPT_NAME} v${SCRIPT_VERSION} starting; run id: ${RUN_ID}; dry_run=${DRY_RUN}; as_root=${AS_ROOT}; user=${OPERATOR}; requested_via=${REQUESTED_VIA}${JOB_ID:+; job_id=${JOB_ID}}${tm_tok}"
     HEC_EVENT_EXTRA=""
     # v3.1.0 §6A.1: lifecycle "running" (the DRY_RUN guard lives inside
     # lifecycle_transition - previews never announce a lifecycle).

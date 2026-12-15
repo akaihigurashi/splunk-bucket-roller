@@ -314,9 +314,12 @@ _LIFECYCLE_IDX_CACHE = [0.0, None]  # (ts, (anchors|None, error|None))
 # pinning the restart banner forever (labelled heuristic - the state file and
 # the index records are the evidence, this window only frames them).
 LIFECYCLE_INFLIGHT_S = 2 * 3600
-_LIFECYCLE_TERMINAL = ("complete",)
+# v3.1.1 §4: "aborted" is the honest terminal state for a run that announced
+# a lifecycle but ended early (error / operator refusal / early exit) - the
+# CLI exit trap emits it, so an aborted run never pins the in-flight banner.
+_LIFECYCLE_TERMINAL = ("complete", "aborted")
 _LIFECYCLE_ORDER = ("queued", "running", "restarting", "recovering",
-                    "draining", "verifying", "complete")
+                    "draining", "verifying", "complete", "aborted")
 
 
 def _version():

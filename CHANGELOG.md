@@ -1,5 +1,29 @@
 # Changelog
 
+## v3.1.1
+
+**Hygiene + cosmetics release (v3.1.0 rehearsal findings).** Session-key
+hygiene for the queue transport, plus the run-history / lifecycle cosmetics
+from the 2026-12-13 rehearsal findings.
+
+* **argv session-key hygiene**: the app queue path no longer passes the
+  operator session key in the enqueue spawn's argv (ps-visible) — it rides
+  ENV-only via BUCKET_ROLLER_AUTH, the app's EXISTING operator-session env
+  channel (CLI / worker / guard already read it; no new credential name).
+  Enqueue falls back to that env when --session-key is absent (the flag stays
+  for direct callers, an explicit flag wins), and the worker spawn strips the
+  credential env vars so one job's key can never bleed into another job's CLI
+  run. The key never appears in argv, logs, or returned text.
+* **Cosmetics #1-#4 (rehearsal findings)**: run history labels test-mode runs
+  TEST instead of guessing REAL (run_start FILE-line token, parsed by
+  br_logparse; overview chips follow); the classic views' INDEX columns render
+  the SPL "app" placeholder for app-level records that carry no index field
+  (run_end, lifecycle) instead of an empty cell — never fabricated; EVERY run
+  reaches an honest terminal lifecycle state on all exit paths — test-mode
+  rehearsals and fixture cleanup emit "complete", and a run that announced a
+  lifecycle but exited early ends "aborted" (terminal for br_api; the UI
+  stepper shows the honest marker instead of "awaits").
+
 ## v3.1.0
 
 **Verification + delivery-integrity release (spec /tmp/opencode/v310-SPEC.md,

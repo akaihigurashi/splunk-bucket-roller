@@ -181,7 +181,8 @@
       return '<tr><td colspan="5" class="dim">no runs in the 30 d window</td></tr>';
     }
     return s.runs.map(function (r) {
-      var modeChip = r.mode === "dry" ? '<span class="chip">DRY</span>' : '<span class="chip">REAL</span>';
+      var modeChip = r.mode === "test" ? '<span class="chip">TEST</span>'
+        : r.mode === "dry" ? '<span class="chip">DRY</span>' : '<span class="chip">REAL</span>';
       var stChip = '<span class="chip ' + chipClass(r.status) + '">' + chipText(r.status) + '</span>';
       var rid = r.run_id && r.run_id !== "-"
         ? '<a class="id rec-link" href="#/record/' + encodeURIComponent(r.run_id) + '" title="open the management record">' + window.BR.esc(r.run_id.slice(0, 8)) + '… ↗</a>'
@@ -312,7 +313,8 @@
           unverified: unverified,
           gb: D.gb(num(r.pending_bytes) + num(r.migrated_bytes)),
           lastRun: lastRun[r.index]
-            ? lastRun[r.index].time + " (" + (lastRun[r.index].mode === "dry" ? "dry" : "REAL") + ")"
+            ? lastRun[r.index].time + " (" + (lastRun[r.index].mode === "test" ? "test"
+                : lastRun[r.index].mode === "dry" ? "dry" : "REAL") + ")"
             : null,
           verdict: verdictPill(mode, vr, byEv[r.index] || []),
         };
