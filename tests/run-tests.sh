@@ -8147,6 +8147,295 @@ EOF
 
 run_test "105. v3.1.0 DEFECT O + F-SOURCETYPE: spacing-tolerant parse drives BOTH the drain family and the confirm grouping - json_field_first handles compact AND spaced envelopes (first-occurrence wins, absent=empty); confirm_spool_lines groups a mixed-spacing file into its own families (one search per family, never '{'), both keys confirmed, file truncated" test_drain_spacing_parse_v310
 
+# ----------------------------------------------------------------------------
+# Test 106: v3.1.0 DEFECT P fix - the confirm read-back window is derived from
+# the AGE of the oldest record being confirmed (live p1 evidence 2026-12-15,
+# probes 30/31: a re-POSTed SPACED envelope lands at its OWN old "time" - the
+# HEC channel natively honors JSON "time", A/B-proved - so the hardcoded -24h
+# confirm MISSED records older than 24h -> permanent tail + re-POST duplicates
+# every run). Unit pins on confirm_earliest_token + CAPTURED search text
+# through confirm_spool_lines: (a) a now-48h row widens the window so it
+# COVERS the landing time (N >= 48, wider than -24h); (b) fresh rows keep
+# earliest=-24h EXACTLY (no gratuitous widening); (c) mixed old+fresh in one
+# file -> ONE widened floor shared by EVERY family search, and the widened
+# search text differs from the default -24h text ONLY in the earliest token
+# (the DEFECT-N structure stays byte-identical); (d) a row WITHOUT a time
+# field falls back to -24h. FAILS against pre-fix code on (a)/(c) (hardcoded
+# -24h never covers an old landing); (b)/(d) are invariant guards.
+# ----------------------------------------------------------------------------
+test_confirm_window_age_v310() {
+    local W="$TMPDIR_TEST/t106" cap now old n tok spl spl2
+    rm -rf "$W"; mkdir -p "$W"
+    cap="$W/capture.log"
+    now="$(date +%s)"
+    old=$((now - 48 * 3600))
+
+    # (0) UNIT: the floor rule itself (relative token, covers the oldest,
+    # never gratuitously widened, absent-time fallback)
+    [[ "$(confirm_earliest_token)" == "-24h" ]] || return 1                    # no times
+    [[ "$(confirm_earliest_token "$((now - 60))")" == "-24h" ]] || return 1    # fresh
+    [[ "$(confirm_earliest_token "abc" "")" == "-24h" ]] || return 1           # unparseable
+    tok="$(confirm_earliest_token "$((now - 60))" "$old")"                     # mixed: oldest rules
+    [[ "$tok" =~ ^-[0-9]+h$ ]] || return 1
+    n="${tok#-}"; n="${n%h}"
+    (( n >= 48 && n > 24 )) || return 1
+
+    # captor transport: the fixture body carries NO event_key -> nothing
+    # confirms (confirm_spool_lines returns 1, ignored); we only read the SPL.
+    br_search_export() { printf '%s\n' "$1" >> "$cap"; printf '{"preview":false}\n'; return 0; }
+
+    t106_token() { # captured spl -> the earliest token value
+        local s="$1"; s="${s#*earliest=}"; printf '%s' "${s%% *}"
+    }
+
+    # (a) OLD row (time=now-48h): the captured window must COVER its landing
+    # time - wider than -24h. PRE-FIX: earliest=-24h hardcoded -> FAIL.
+    printf '{"time":%d,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t106","event_key":"t106:1:old"}}\n' "$old" > "$W/old.ndjson"
+    : > "$cap"
+    confirm_spool_lines "$W/old.ndjson" "t106:1:old" >/dev/null || true
+    spl="$(head -n1 "$cap")"
+    tok="$(t106_token "$spl")"
+    [[ "$tok" =~ ^-[0-9]+h$ ]] || return 1
+    n="${tok#-}"; n="${n%h}"
+    (( n >= 48 )) || return 1   # window start now-N*3600 <= the 48h-old landing
+    (( n > 24 )) || return 1    # and it IS widened (not the default)
+
+    # (b) FRESH row: earliest=-24h EXACTLY - no gratuitous widening.
+    printf '{"time":%d,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t106","event_key":"t106:2:fresh"}}\n' "$((now - 60))" > "$W/fresh.ndjson"
+    : > "$cap"
+    confirm_spool_lines "$W/fresh.ndjson" "t106:2:fresh" >/dev/null || true
+    spl="$(head -n1 "$cap")"
+    [[ "$(t106_token "$spl")" == "-24h" ]] || return 1
+
+    # (c) MIXED old+fresh, TWO families, one file: ONE widened floor across
+    # the rows -> EVERY family search carries the SAME widened token; and the
+    # widened text equals the default -24h text BYTE-FOR-BYTE except the
+    # earliest token (DEFECT-N structure untouched).
+    printf '{"time":%d,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t106","event_key":"t106:3:old"}}\n' "$old" > "$W/mixed.ndjson"
+    printf '{"time":%d,"host":"h","index":"bucket_roller_snapshot","source":"bucket-roller","sourcetype":"bucket_roller:snapshot","event":{"run_id":"t106","event_key":"t106:4:fresh"}}\n' "$((now - 60))" >> "$W/mixed.ndjson"
+    : > "$cap"
+    confirm_spool_lines "$W/mixed.ndjson" "t106:3:old" "t106:4:fresh" >/dev/null || true
+    [[ "$(wc -l < "$cap")" -eq 2 ]] || return 1   # one search per family
+    spl="$(sed -n '1p' "$cap")"; spl2="$(sed -n '2p' "$cap")"
+    tok="$(t106_token "$spl")"
+    [[ "$(t106_token "$spl2")" == "$tok" ]] || return 1   # ONE floor, both families
+    [[ "$tok" =~ ^-[0-9]+h$ ]] || return 1
+    n="${tok#-}"; n="${n%h}"
+    (( n >= 48 )) || return 1   # the OLD row rules the shared floor
+    # byte-identity: same key/family through the DEFAULT token path - the two
+    # search texts must be equal once the earliest token is normalized
+    : > "$cap"
+    confirm_landed_keys bucket_roller bucket_roller:cli "t106:3:old" >/dev/null || true
+    spl2="$(head -n1 "$cap")"
+    [[ "${spl/earliest=$tok/earliest=-24h}" == "$spl2" ]] || return 1
+
+    # (d) row WITHOUT a time field: the -24h fallback stands.
+    printf '{"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t106","event_key":"t106:5:notime"}}\n' > "$W/notime.ndjson"
+    : > "$cap"
+    confirm_spool_lines "$W/notime.ndjson" "t106:5:notime" >/dev/null || true
+    spl="$(head -n1 "$cap")"
+    [[ "$(t106_token "$spl")" == "-24h" ]] || return 1
+
+    rm -rf "$W"
+    return 0
+}
+
+run_test "106. v3.1.0 DEFECT P fix: confirm read-back window derived from record AGE (captured search text + unit) - a now-48h row widens earliest so it COVERS the landing time (N>=48; pre-fix hardcoded -24h misses old landings -> permanent tail + duplicate re-POSTs), fresh rows keep earliest=-24h EXACTLY, mixed old+fresh in one file share ONE widened floor across every family search, a time-less row falls back to -24h; the widened text differs from the default ONLY in the earliest token (DEFECT-N structure byte-identical)" test_confirm_window_age_v310
+
+# ----------------------------------------------------------------------------
+# Test 107: v3.1.0 DEFECT P fix - END-TO-END drain of an OLD spool row through
+# the existing stub harness (run_defect_o_env), with a WINDOW-AWARE confirm
+# stub: a key confirms only when it was POSTed under its family AND the
+# search's earliest window covers the row's landing time (the row's own
+# "time" - spaced JSON re-lands at its OWN event time, platform behaviour).
+# (A) OLD row (landing now-48h): post-fix the age-derived window covers it ->
+# read-back confirmed + spool truncated + the INFO drained tally; pre-fix
+# (-24h hardcoded) the stub reports not-found -> the row is KEPT (this is the
+# falsifier). (B) not-found despite coverage (forced transport miss): the row
+# STAYS in the spool with the honest WARN - widening never fabricates a
+# confirmation (invariant guard, holds pre-fix too).
+# ----------------------------------------------------------------------------
+test_drain_old_row_window_v310() {
+    local W="$TMPDIR_TEST/t107" rc=0
+    rm -rf "$W"; mkdir -p "$W/spool"
+    write_splunk_family_stub "$W"
+
+    t107_body() {
+        # WINDOW-AWARE confirm stub (overrides the family stub for this body):
+        # confirm a key iff POSTed under the SAME family AND the search window
+        # covers BR_LANDING_EPOCH (the row's landing time). BR_FORCE_MISS=1
+        # simulates an index that does NOT hold the record (honest not-found).
+        br_search_export() {
+            local spl="$1" idx st k hit=0 earliest_n window_start
+            if [[ "${BR_FORCE_MISS:-0}" -eq 1 ]]; then return 1; fi
+            idx="$(printf '%s' "$spl" | sed -n 's/.* index=\([^ ]*\) sourcetype=.*/\1/p')"
+            st="$(printf '%s' "$spl" | sed -n 's/.* sourcetype=\([^ ]*\) earliest=.*/\1/p')"
+            earliest_n="$(printf '%s' "$spl" | sed -n 's/.* earliest=-\([0-9]*\)h .*/\1/p')"
+            window_start=$(( $(date +%s) - earliest_n * 3600 ))
+            printf 'SEARCH %s|%s|-%sh\n' "$idx" "$st" "$earliest_n" >> "$BR_CONFIRM_LOG"
+            for k in $(printf '%s' "$spl" | grep -oE '"[^"]+"' | tr -d '"' | grep ':'); do
+                if grep -qxF "CALL ${idx}|${st}|${k}" "$BR_TRANSPORT_LOG" 2>/dev/null \
+                        && (( BR_LANDING_EPOCH >= window_start )); then
+                    printf 'HIT %s\n' "$k" >> "$BR_CONFIRM_LOG"
+                    printf '{"preview":false,"offset":0,"result":{"_bkt":"x~1~Y","event_key":"%s","_raw":"{\\"event_key\\":\\"%s\\"}"}}\n' "$k" "$k"
+                    hit=1
+                fi
+            done
+            (( hit == 1 )) || return 1   # honest: not covered / not found
+            return 0
+        }
+
+        local landing en
+        # (A) OLD row: landing = now-48h. The age-derived window MUST cover it.
+        landing=$(( $(date +%s) - 48 * 3600 ))
+        BR_LANDING_EPOCH="$landing"
+        printf '{"time":%d,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t107a","event_key":"t107a:1:run_end"}}\n' "$landing" > "$ONESHOT_SPOOL_DIR/oneshot.ndjson"
+        oneshot_spool_drain || return 1
+        [[ ! -s "$ONESHOT_SPOOL_DIR/oneshot.ndjson" ]] || { printf '  A: old row kept despite a covering window\n' >&2; return 1; }
+        grep -qxF 'HIT t107a:1:run_end' "$BR_CONFIRM_LOG" || { printf '  A: old row not confirmed\n' >&2; return 1; }
+        en="$(sed -n 's/.*|-\([0-9]*\)h$/\1/p' "$BR_CONFIRM_LOG" | head -n1)"
+        [[ "$en" =~ ^[0-9]+$ ]] || { printf '  A: no window token (A)\n' >&2; return 1; }
+        (( en >= 48 )) || { printf '  A: window not widened to cover (got -%sh)\n' "$en" >&2; return 1; }
+        grep -q 'drained spool: 1 event' "$LOG_FILE" || { printf '  A: drained tally missing\n' >&2; return 1; }
+
+        # (B) not-found despite the covering window: KEPT + honest WARN, never
+        # a fabricated confirmation.
+        : > "$BR_CONFIRM_LOG"
+        BR_FORCE_MISS=1
+        BR_LANDING_EPOCH="$landing"
+        printf '{"time":%d,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t107b","event_key":"t107b:1:run_end"}}\n' "$landing" > "$ONESHOT_SPOOL_DIR/oneshot.ndjson"
+        oneshot_spool_drain || return 1
+        [[ "$(grep -c 't107b:1:run_end' "$ONESHOT_SPOOL_DIR/oneshot.ndjson")" -eq 1 ]] || { printf '  B: not-found row was DROPPED\n' >&2; return 1; }
+        grep -qF 'HIT' "$BR_CONFIRM_LOG" && { printf '  B: fabricated a confirmation\n' >&2; return 1; }
+        grep -q 'no read-back confirmation available' "$LOG_FILE" || { printf '  B: honest kept WARN missing\n' >&2; return 1; }
+        return 0
+    }
+    run_defect_o_env "$W" t107_body || { printf '  old-row window drain failed\n' >&2; return 1; }
+    return 0
+}
+
+run_test "107. v3.1.0 DEFECT P fix: end-to-end drain of an OLD spool row (landing now-48h, window-aware confirm stub over the existing harness) - confirmed + truncated + INFO tally when the age-derived window covers the landing (pre-fix -24h hardcoded -> stub not-found -> KEPT: falsifier); KEPT + honest WARN when the stub says not-found despite coverage (widening never fabricates a confirmation)" test_drain_old_row_window_v310
+
+# ----------------------------------------------------------------------------
+# Test 108: v3.1.0 DEFECT P fix - the in-run path (confirm_pending_records) and
+# the HEC drain path (hec_spool_drain). (iii) In-run records keep their "time"
+# in PENDING_TIMES: FRESH pending records confirm under earliest=-24h EXACTLY;
+# an OLD pending record widens the window to cover its landing; a time-less
+# pending record falls back to -24h; the pending-list rebuild keeps
+# PENDING_TIMES parallel to keys/groups (the unconfirmed key keeps ITS time);
+# the function restores CONFIRM_EARLIEST (no leak - it runs in the MAIN shell).
+# (iv) HEC path: hec_spool_drain shares confirm_spool_lines' floor (static
+# guard) and drives it end to end - an OLD HEC spool row confirms under the
+# widened window and truncates; with HEC unconfigured (the lab shape) the drain
+# keeps the spool + WARNs and issues ZERO searches (shape-safe).
+# ----------------------------------------------------------------------------
+test_confirm_pending_hec_window_v310() {
+    local W="$TMPDIR_TEST/t108" spool_dir now old cap spl tok n
+    rm -rf "$W"; mkdir -p "$W"
+    now="$(date +%s)"
+    old=$((now - 48 * 3600))
+    spool_dir="$W/spool"; mkdir -p "$spool_dir"
+    cap="$W/capture.log"
+    LOG_FILE="$W/run.log"; : > "$LOG_FILE"
+
+    # (iii) confirm_pending_records: fresh -> -24h EXACTLY; old -> widened to
+    # cover; time-less -> -24h; rebuild keeps the arrays parallel; token restored.
+    br_search_export() {
+        printf '%s\n' "$1" >> "$cap"
+        printf '{"preview":false,"offset":0,"result":{"event_key":"t108:2:fresh","_raw":"{\\"event_key\\":\\"t108:2:fresh\\"}"}}\n'
+        return 0
+    }
+    : > "$cap"
+    PENDING_KEYS=("t108:1:fresh" "t108:2:fresh")
+    PENDING_GROUPS=("bucket_roller|bucket_roller:cli" "bucket_roller|bucket_roller:cli")
+    PENDING_TIMES=("$((now - 60))" "$((now - 30))")
+    CONFIRM_RETRIES=1
+    HEC_URL=""; HEC_TOKEN=""
+    ONESHOT_SPOOL_DIR="$spool_dir"
+    CONFIRM_EARLIEST="-77h"   # sentinel: must be RESTORED by the function
+    printf '{"time":%d,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t108","event_key":"t108:1:fresh"}}\n' "$((now - 60))" > "$spool_dir/oneshot.ndjson"
+    printf '{"time":%d,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t108","event_key":"t108:2:fresh"}}\n' "$((now - 30))" >> "$spool_dir/oneshot.ndjson"
+    confirm_pending_records || return 1
+    spl="$(head -n1 "$cap")"
+    [[ "${spl#*earliest=}" == "-24h "* ]] || { printf '  fresh pending widened (got "%s")\n' "${spl#*earliest=}" >&2; return 1; }
+    [[ "${#PENDING_KEYS[@]}" -eq 1 && "${PENDING_KEYS[0]}" == "t108:1:fresh" ]] || return 1
+    [[ "${#PENDING_TIMES[@]}" -eq 1 && "${PENDING_TIMES[0]}" == "$((now - 60))" ]] || { printf '  PENDING_TIMES not parallel after rebuild\n' >&2; return 1; }
+    [[ "$CONFIRM_EARLIEST" == "-77h" ]] || { printf '  CONFIRM_EARLIEST leaked (%s)\n' "$CONFIRM_EARLIEST" >&2; return 1; }
+
+    # (iii-b) OLD pending record: the window widens to cover its landing.
+    : > "$cap"
+    br_search_export() { printf '%s\n' "$1" >> "$cap"; return 1; }
+    PENDING_KEYS=("t108:3:old")
+    PENDING_GROUPS=("bucket_roller|bucket_roller:cli")
+    PENDING_TIMES=("$old")
+    confirm_pending_records || return 1   # rc 0 even when nothing confirms
+    spl="$(head -n1 "$cap")"
+    tok="${spl#*earliest=}"; tok="${tok%% *}"
+    [[ "$tok" =~ ^-[0-9]+h$ ]] || return 1
+    n="${tok#-}"; n="${n%h}"
+    (( n >= 48 && n > 24 )) || { printf '  old pending not widened (got %sh)\n' "$n" >&2; return 1; }
+
+    # (iii-c) time-less pending record: the -24h fallback stands.
+    : > "$cap"
+    br_search_export() { printf '%s\n' "$1" >> "$cap"; return 1; }
+    PENDING_KEYS=("t108:4:notime")
+    PENDING_GROUPS=("bucket_roller|bucket_roller:cli")
+    PENDING_TIMES=("")
+    confirm_pending_records || return 1
+    spl="$(head -n1 "$cap")"
+    [[ "${spl#*earliest=}" == "-24h "* ]] || return 1
+
+    # (iv-a) STATIC guard: the HEC drain shares confirm_spool_lines (the floor
+    # path) - it never grew its own confirm search.
+    declare -f hec_spool_drain | grep -q 'confirm_spool_lines' || return 1
+
+    # (iv-b) DYNAMIC: OLD HEC spool row, HEC configured (POST stubbed): the
+    # widened window covers the landing -> confirmed + events.ndjson truncated.
+    local hec_dir="$W/hec-spool"
+    mkdir -p "$hec_dir"
+    printf '{"time":%d,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t108h","event_key":"t108h:1:run_end"}}\n' "$old" > "$hec_dir/events.ndjson"
+    HEC_SPOOL_DIR="$hec_dir"; HEC_URL="https://127.0.0.1:9"; HEC_TOKEN="stub"
+    hec_curl_post() { printf '%s\n' "$1" >> "$W/hec-post.log"; return 0; }
+    : > "$cap"
+    br_search_export() {
+        local spl="$1" k earliest_n window_start hit=0
+        printf '%s\n' "$spl" >> "$cap"
+        earliest_n="$(printf '%s' "$spl" | sed -n 's/.* earliest=-\([0-9]*\)h .*/\1/p')"
+        window_start=$(( $(date +%s) - earliest_n * 3600 ))
+        for k in $(printf '%s' "$spl" | grep -oE '"[^"]+"' | tr -d '"' | grep ':'); do
+            if grep -qF "$k" "$W/hec-post.log" 2>/dev/null && (( old >= window_start )); then
+                printf '{"preview":false,"offset":0,"result":{"event_key":"%s","_raw":"{\\"event_key\\":\\"%s\\"}"}}\n' "$k" "$k"
+                hit=1
+            fi
+        done
+        (( hit == 1 )) || return 1
+        return 0
+    }
+    hec_spool_drain || return 1
+    [[ ! -s "$hec_dir/events.ndjson" ]] || { printf '  HEC old row kept despite a covering window\n' >&2; return 1; }
+    spl="$(head -n1 "$cap")"
+    tok="${spl#*earliest=}"; tok="${tok%% *}"
+    [[ "$tok" =~ ^-[0-9]+h$ ]] || return 1
+    n="${tok#-}"; n="${n%h}"
+    (( n >= 48 )) || { printf '  HEC drain window not widened (got %sh)\n' "$n" >&2; return 1; }
+
+    # (iv-c) LAB SHAPE: HEC unconfigured -> the drain keeps the spool + WARNs
+    # and issues ZERO confirm searches (DEFECT P changes nothing here).
+    : > "$cap"; : > "$LOG_FILE"
+    br_search_export() { printf '%s\n' "$1" >> "$cap"; return 1; }
+    printf '{"time":%d,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t108u","event_key":"t108u:1:run_end"}}\n' "$old" > "$hec_dir/events.ndjson"
+    HEC_SPOOL_DIR="$hec_dir"; HEC_URL=""; HEC_TOKEN=""
+    hec_spool_drain || return 1
+    [[ "$(grep -c 't108u:1:run_end' "$hec_dir/events.ndjson")" -eq 1 ]] || { printf '  unconfigured-HEC row was DROPPED\n' >&2; return 1; }
+    [[ ! -s "$cap" ]] || { printf '  unconfigured-HEC drain issued a search\n' >&2; return 1; }
+    grep -q 'HEC not configured' "$LOG_FILE" || { printf '  unconfigured-HEC WARN missing\n' >&2; return 1; }
+
+    rm -rf "$W"
+    return 0
+}
+
+run_test "108. v3.1.0 DEFECT P fix: in-run + HEC paths - confirm_pending_records keeps FRESH pending records at earliest=-24h EXACTLY, widens for an OLD pending record (covers its landing), falls back to -24h when time-less, rebuilds PENDING_TIMES parallel to keys/groups and RESTORES CONFIRM_EARLIEST (main-shell leak guard); hec_spool_drain shares the confirm_spool_lines floor (static guard) and confirms+truncates an OLD HEC row under the widened window; HEC-unconfigured lab shape keeps spool + WARN with ZERO searches (shape-safe)" test_confirm_pending_hec_window_v310
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

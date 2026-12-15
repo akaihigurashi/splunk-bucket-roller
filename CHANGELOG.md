@@ -387,6 +387,43 @@ Management Record per run, and restart-lifecycle visibility.
   per-row POST family + per-family grouping on the live mixed-family fixture
   shape, the first-row-mismatch regression, bounded retry (lag + dead phase),
   the keyless-legacy pin, and compact-vs-spaced parse tolerance.
+ * **Confirm read-back window derived from record age (DEFECT P, live p1
+   evidence 2026-12-15 probes 30/31, fixtest round 8)**: the read-back search
+   hardcoded `earliest=-24h`, but a re-POSTed spool record lands in the index
+   at an UNPREDICTABLE event time - the HEC channel natively honors a JSON
+   `"time"` field, so a SPACED envelope re-lands under its ORIGINAL (possibly
+   old) event time while a COMPACT one lands at ingestion time (A/B proof: same
+   record object, same old `time`, spaced -> `_time` = the old field, compact
+   -> `_time` = now). Landing time is platform behaviour, never assumed to be
+   POST time. A spool record older than 24h (splunkd down for days, then drain)
+   therefore re-landed at its OLD event time and the `-24h` exact-key search
+   MISSED it -> a permanent tail plus re-POST duplicates every run (lab proof:
+   the Dec-13 verify rows landed under their CORRECT families - per-row-family
+   POST works - but exact-key `-24h` verdicts were NONE; at `-30d` all were
+   there). The confirm base window is now derived from the AGE of the OLDEST
+   record being confirmed: `confirm_spool_lines` / `confirm_pending_records`
+   read each row's `"time"` (epoch seconds, spacing-tolerant via the new
+   `json_num_field_first`) and, if the oldest is older than `now-24h`, widen to
+   a RELATIVE `-Nh` (`N = ceil((now - oldest)/3600) + 1h` margin) so the search
+   always covers the oldest record's landing time; fresh rows keep `-24h`
+   EXACTLY, a time-less row falls back to `-24h`, and one floor is shared by
+   every family search (wider is safe). Relative tokens are timezone/DST-safe;
+   there is NO artificial cap (honesty > scan cost - the cost is scan breadth,
+   paid once per confirm, and the flat chain + exact where + dedup keep the
+   result precise). The search text changes ONLY in the earliest token: the
+   DEFECT-N structure (flat balanced chain, spath projection, coalesce eval,
+   exact where, dedup, head 500), the chunk size of 50, and the
+   `BUCKET_ROLLER_CONFIRM_SEARCH_CMD` hermeticity seam are byte-identical. The
+   oneshot drain shares `confirm_spool_lines`, so it is covered automatically;
+   `verify_run`'s bounded-confirm path shares `confirm_pending_records`. Tests
+   106-108 pin the age-derived window (captor + unit), the end-to-end old-row
+   drain (confirmed + truncated when the window covers the landing; kept +
+   honest WARN when the stub says not-found), and the in-run + HEC paths
+   (fresh -> `-24h`, old -> widened, time-less -> `-24h`, `PENDING_TIMES`
+   parallel rebuild + `CONFIRM_EARLIEST` restore). All three FAIL against
+   pre-fix code. NOT touched: `br_verify.py` producer shape (spaced JSON is
+   fine - landing time is platform behaviour), `oneshot_spool_drain`'s POST
+   path, `spool_filter_out_keys`, `dispatch_payload`.
 
 ## v3.0.9
 

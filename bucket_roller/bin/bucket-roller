@@ -148,8 +148,17 @@ REC_SEQ=0                # per-run record sequence (event key component)
 EVENT_KEY_CUR=""         # event key of the record being built (read by build_hec_json)
 declare -a PENDING_KEYS=()      # event keys awaiting read-back confirmation
 declare -a PENDING_GROUPS=()   # parallel: "<index>|<sourcetype>" group per pending key
+declare -a PENDING_TIMES=()    # parallel (DEFECT P): record "time" (epoch s) per pending key -
+                               # empty when the record carries none; drives the confirm floor
 CONFIRM_RETRIES="${BUCKET_ROLLER_CONFIRM_RETRIES:-3}"   # bounded read-back retries (§1.2)
 CONFIRM_RETRY_DELAY="${BUCKET_ROLLER_CONFIRM_RETRY_DELAY:-1}"   # base sleep seconds for the drain confirm retry (doubles per attempt; DEFECT O-2)
+CONFIRM_EARLIEST="-24h"        # DEFECT P: earliest token of the confirm read-back search.
+                               # DEFAULT -24h; the confirm callers (confirm_spool_lines /
+                               # confirm_pending_records) derive it from the AGE of the oldest
+                               # record they confirm (a re-POSTed record lands at its OWN event
+                               # time when the JSON is spaced - platform behaviour, live p1
+                               # A/B proof 2026-12-15) and widen it when that age exceeds 24h.
+                               # Relative tokens only (-Nh): timezone/DST-safe.
 LAST_EVENT_KEY=""       # v3.1.0: event key of the most recent record_dispatch
                          # (diagnostic global; harness-visible)
 LAST_REST_RC=1          # v3.1.0: keyed-REST attempt verdict of most recent dispatch
@@ -499,8 +508,11 @@ dispatch_payload() {
 
     # (3) pending read-back confirmation (§1.2): confirm_pending_records turns
     # these keys into CONFIRMED landings or keeps them for the drain retry.
+    # DEFECT P: the record's own "time" rides along (parallel array) so the
+    # confirm floor can be derived from record age, not POST time.
     PENDING_KEYS+=("$key")
     PENDING_GROUPS+=("${tidx}|${st}")
+    PENDING_TIMES+=("$(json_num_field_first "$payload" time)")   # empty when absent
 }
 
 # ----------------------------------------------------------------------------
@@ -558,6 +570,22 @@ json_field_first() {
     local line="$1" field="$2" re=""
     [[ -n "$line" && -n "$field" ]] || return 0
     re="\"${field}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\""
+    if [[ "$line" =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+    return 0
+}
+
+# json_num_field_first LINE FIELD -> echo the value of the FIRST "FIELD": number
+# occurrence (UNQUOTED numeric value, compact AND spaced - same spacing
+# tolerance as json_field_first above). v3.1.0 DEFECT P: the record "time"
+# field is an epoch NUMBER in EVERY producer (build_hec_json's compact
+# '"time":%d', br_verify.py's json.dumps '"time": <int>', the worker
+# envelopes), so the quoted-value regex of json_field_first cannot see it.
+# Empty output = field absent or non-numeric (callers keep their documented
+# defensive fallback - e.g. the confirm window falls back to -24h).
+json_num_field_first() {
+    local line="$1" field="$2" re=""
+    [[ -n "$line" && -n "$field" ]] || return 0
+    re="\"${field}\"[[:space:]]*:[[:space:]]*(-?[0-9]+)"
     if [[ "$line" =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
     return 0
 }
@@ -1198,7 +1226,19 @@ confirm_spool_lines() {
     local -A group_of=()      # event_key -> "<index>|<sourcetype>" of its row
     declare -A seen_groups=()
     local -a groups=()        # group ids, first-seen order
-    local line key idx st g landed
+    local line key idx st g landed k
+    # DEFECT P: the read-back window is derived from the AGE of the oldest row
+    # being confirmed (a re-POST lands at the row's OWN event time when the
+    # JSON is spaced - see confirm_earliest_token). ONE floor across ALL rows
+    # this call confirms; every confirm_landed_keys below inherits it (wider
+    # is safe). The token is SAVED/RESTORED around the call (same discipline
+    # as confirm_pending_records): production runs this function inside a
+    # command substitution anyway, but a direct same-shell caller must not
+    # inherit a stale widened window on its NEXT confirm.
+    local saved_confirm_earliest="$CONFIRM_EARLIEST"
+    declare -A want=()        # membership: the keys this call confirms
+    for k in "${keys[@]}"; do want["$k"]=1; done
+    local -a row_times=()     # "time" (epoch s) of the confirming rows
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ -n "$line" ]] || continue
         key="$(json_field_first "$line" event_key)"
@@ -1215,7 +1255,13 @@ confirm_spool_lines() {
             seen_groups["$g"]=1
             groups+=("$g")
         fi
+        # DEFECT P: a confirming row's age feeds the floor (rows without a
+        # time field contribute nothing -> the -24h fallback stands)
+        if [[ -n "${want[$key]:-}" ]]; then
+            row_times+=("$(json_num_field_first "$line" time)")
+        fi
     done < "$file"
+    CONFIRM_EARLIEST="$(confirm_earliest_token ${row_times[@]+"${row_times[@]}"})"
     # one bounded-confirm call per family group (the grouping, not the retry,
     # is this function's job - callers wrap retries around it)
     local -a landed_all=() gk=()
@@ -1244,7 +1290,7 @@ confirm_spool_lines() {
             done <<< "$landed"
         fi
     fi
-    (( ${#landed_all[@]} == 0 )) && return 1
+    (( ${#landed_all[@]} == 0 )) && { CONFIRM_EARLIEST="$saved_confirm_earliest"; return 1; }
     # dedup (a duplicate spool line re-POSTs the same key twice) then filter
     local -a uniq_keys=()
     declare -A seen_uniq=()
@@ -1258,6 +1304,7 @@ confirm_spool_lines() {
     # NB: NO DELIVERED_COUNT increment here - this function's output is
     # consumed via command substitution (subshell): the callers count the
     # confirmed lines in THEIR scope.
+    CONFIRM_EARLIEST="$saved_confirm_earliest"
     printf '%d\n' "${#uniq_keys[@]}"
 }
 
@@ -1307,6 +1354,43 @@ br_search_export() {
     return 1
 }
 
+# confirm_earliest_token EPOCH... -> echo the read-back "earliest" token for a
+# set of record times (epoch seconds; unparseable/absent values ignored).
+# v3.1.0 DEFECT P (live p1 evidence 2026-12-15, probes 30/31): a re-POSTed
+# spool record lands in the index at an UNPREDICTABLE event time - the HEC
+# channel natively honors a JSON "time" field, so a SPACED envelope re-lands
+# under its ORIGINAL (possibly old) event time while a COMPACT one lands at
+# ingestion time (A/B proof: same record object, same old "time", spaced ->
+# _time = the old field, compact -> _time = now). A hardcoded -24h read-back
+# window therefore MISSES any spool record older than 24h (splunkd down for
+# days, then drain): the record re-lands under its old event time, the exact-
+# key search never sees it, and the product tails it forever + re-POSTs
+# duplicates every run (lab proof: Dec-13 verify rows - exact-key -24h
+# verdicts NONE, at -30d all there). The rule:
+#   * no parseable time at all  -> -24h (the documented fallback);
+#   * oldest NEWER than now-24h -> -24h EXACTLY (no gratuitous widening);
+#   * otherwise WIDEN to -Nh with N = ceil((now - oldest) / 3600) + 1 hour of
+#     margin, so the window always covers the oldest record's landing time.
+# RELATIVE tokens only (never absolute): timezone/DST-safe. NO artificial cap:
+# honesty > scan cost - a record weeks old widens the scan to weeks; the flat
+# chain + exact where + dedup keep the RESULT precise, the cost is scan
+# breadth, paid once per confirm chunk set.
+confirm_earliest_token() {
+    local oldest="" t now n
+    for t in "$@"; do
+        [[ "$t" =~ ^-?[0-9]+$ ]] || continue
+        if [[ -z "$oldest" || "$t" -lt "$oldest" ]]; then oldest="$t"; fi
+    done
+    [[ -n "$oldest" ]] || { printf '%s' "-24h"; return 0; }
+    now="$(date +%s)"
+    if (( oldest > now - 86400 )); then
+        printf '%s' "-24h"
+    else
+        n=$(( (now - oldest + 3599) / 3600 + 1 ))   # +1h margin (search rounding / skew)
+        printf '%s' "-${n}h"
+    fi
+}
+
 # confirm_landed_keys INDEX SOURCETYPE KEY... -> echo the subset of KEYs that
 # the index already holds (one per line). ONE export search per chunk of 50
 # keys (DEFECT N fix, live p1 probes 20/23 2026-12-15): a FLAT BALANCED
@@ -1320,6 +1404,9 @@ br_search_export() {
 # text, so a hit IS the record.
 # HERMETICITY SEAM: BUCKET_ROLLER_CONFIRM_SEARCH_CMD receives the keys as argv
 # and prints the landed subset (tests drive confirmation without Splunk).
+# The search's earliest token is ${CONFIRM_EARLIEST} (DEFECT P: default -24h,
+# widened by the confirm callers from the oldest record's age - see
+# confirm_earliest_token); the seam receives KEYS ONLY, unchanged.
 # Transport failure / auth wall => rc 1: the group stays UNCONFIRMED (the
 # honest answer; never a fake confirmation). Bounded retries are the caller's
 # job (confirm_pending_records).
@@ -1375,7 +1462,12 @@ confirm_landed_keys() {
         # 2d proved this exact shape: matcher literals 3/3). `dedup` keeps
         # rows per chunk <= 50, so `head 500` can never truncate true
         # matches (duplicate copies collapse).
-        resp="$(br_search_export "search index=${idx} sourcetype=${st} earliest=-24h ${or_chain} | spath input=_raw | spath input=_raw output=ekn path=event{}.event_key | eval event_key=coalesce(ekn, event_key) | where ${where_exact} | dedup event_key | head 500")" || continue
+        # DEFECT P: the earliest token is ${CONFIRM_EARLIEST} (default -24h;
+        # the confirm callers widen it from the oldest record's age) - it is
+        # the ONLY thing in this search text that varies; everything after it
+        # (chain, projection, exact where, dedup, head) is DEFECT-N-fixed and
+        # stays byte-identical.
+        resp="$(br_search_export "search index=${idx} sourcetype=${st} earliest=${CONFIRM_EARLIEST} ${or_chain} | spath input=_raw | spath input=_raw output=ekn path=event{}.event_key | eval event_key=coalesce(ekn, event_key) | where ${where_exact} | dedup event_key | head 500")" || continue
         found_any=1
         for k in "${chunk_keys[@]}"; do
             # envelope-literal match ONLY - UNCHANGED by design: the spath
@@ -1402,19 +1494,32 @@ confirm_landed_keys() {
 # in DELIVERED_COUNT; the rest stay pending for the drain / next window.
 confirm_pending_records() {
     (( ${#PENDING_KEYS[@]} == 0 )) && return 0
-    local i g idx st attempt delay landed
-    local -a remain_keys=() remain_groups=()
+    local i g idx st attempt delay landed ri k
+    local -a remain_keys=() remain_groups=() remain_times=()
     declare -A seen_groups=()
+    # DEFECT P: the read-back window is derived from the AGE of the oldest
+    # PENDING record (in-run records keep their own "time" in PENDING_TIMES -
+    # fresh records -> -24h EXACTLY; a record older than 24h widens the window
+    # so the confirm always covers its landing time - see
+    # confirm_earliest_token). ONE floor across all pending records (wider is
+    # safe). This function runs in the MAIN shell, so the token is restored
+    # at the end (no leak into later confirm activity).
+    local saved_confirm_earliest="$CONFIRM_EARLIEST"
+    CONFIRM_EARLIEST="$(confirm_earliest_token ${PENDING_TIMES[@]+"${PENDING_TIMES[@]}"})"
     for i in "${!PENDING_KEYS[@]}"; do
         g="${PENDING_GROUPS[$i]}"
         [[ -n "${seen_groups[$g]:-}" ]] && continue
         seen_groups["$g"]=1
         idx="${g%%|*}"; st="${g#*|}"
-        # gather this group's pending keys
-        local -a gk_idx=()
+        # gather this group's pending keys (DEFECT P: their times in parallel,
+        # for the pending-list rebuild below)
+        local -a gk_idx=() gk_times=()
         local j
         for j in "${!PENDING_KEYS[@]}"; do
-            if [[ "${PENDING_GROUPS[$j]}" == "$g" ]]; then gk_idx+=("${PENDING_KEYS[$j]}"); fi
+            if [[ "${PENDING_GROUPS[$j]}" == "$g" ]]; then
+                gk_idx+=("${PENDING_KEYS[$j]}")
+                gk_times+=("${PENDING_TIMES[$j]:-}")
+            fi
         done
         # bounded retries (§1.2): warm-up lag resolves within a few seconds
         landed=""
@@ -1440,17 +1545,21 @@ confirm_pending_records() {
             fi
             DELIVERED_COUNT=$((DELIVERED_COUNT + ${#landed_arr[@]}))
         fi
-        # rebuild the pending list without the confirmed keys
-        for k in "${gk_idx[@]}"; do
+        # rebuild the pending list without the confirmed keys (DEFECT P: the
+        # record times stay parallel to keys/groups)
+        for ri in "${!gk_idx[@]}"; do
+            k="${gk_idx[$ri]}"
             if [[ -n "$landed" ]] && grep -qxF "$k" <<< "$landed"; then
                 :   # confirmed: leaves the pending list (its spool line is gone)
             else
-                remain_keys+=("$k"); remain_groups+=("$g")
+                remain_keys+=("$k"); remain_groups+=("$g"); remain_times+=("${gk_times[$ri]}")
             fi
         done
     done
     PENDING_KEYS=(${remain_keys[@]+"${remain_keys[@]}"})
     PENDING_GROUPS=(${remain_groups[@]+"${remain_groups[@]}"})
+    PENDING_TIMES=(${remain_times[@]+"${remain_times[@]}"})
+    CONFIRM_EARLIEST="$saved_confirm_earliest"
     return 0
 }
 
