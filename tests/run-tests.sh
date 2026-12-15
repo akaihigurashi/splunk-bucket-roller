@@ -6362,10 +6362,15 @@ conf = sys.argv[1]
 # and 'eventstats' aggregates the co-range post_count sum (DEFECT D). Both are
 # real documented commands (SearchReference: where-command, eventstats-command);
 # the fixed stanza shape was validated end-to-end on p1.
+# v3.1.0 round-4 verification fixes (live p1 fixtest 2026-12-15): 'table' is
+# the DEFECT K whitelist command (after the final rename, before collect);
+# 'index=bucket_roller' is the DEFECT J dodge BASE - the first pipeline
+# segment leads with the bare index filter (the leading `search` command +
+# base sourcetype combo made saved-search dispatch see 0 events).
 ALLOW = {"search", "spath", "eval", "fields", "sort", "dedup", "join",
          "dbinspect", "stats", "rename", "tonumber", "case", "isnull", "now",
          "collect", "rest", "mvindex", "split", "upper", "foreach",
-         "where", "eventstats"}
+         "where", "eventstats", "table", "index=bucket_roller"}
 text = open(conf).read()
 # all three verification stanzas must exist (counts + placement + placement_ack;
 # the */5 cron + UI dispatch run them)
@@ -6847,8 +6852,13 @@ if "search isnotnull(" in s:
 if "eval _time=now() | collect index=bucket_roller_snapshot sourcetype=bucket_roller:verify_placement" not in s:
     raise SystemExit('ack stanza must stamp _time=now() and collect with sourcetype bucket_roller:verify_placement (SAME as the master variant - the UI reads both uniformly)')
 # honest member-mode fields: ack boolean + pass-through state + NULL placement
-if "cluster_ack=if(isnull(match), false(), true())" not in s:
-    raise SystemExit('ack stanza must compute cluster_ack from the join marker')
+# DEFECT I (live p1 2026-12-15): boolean results ASSIGNED in eval are FATAL on
+# Splunk 9.4 - the proven-safe shape is string branches (br_api.py already
+# normalizes via str(v).lower() in ("true","1","yes")).
+if 'cluster_ack=if(isnull(match), "false", "true")' not in s:
+    raise SystemExit('ack stanza must compute cluster_ack from the join marker (string branches - DEFECT I)')
+if "false(), true()" in s or "true(), false()" in s:
+    raise SystemExit('ack stanza carries boolean-result eval (DEFECT I regression: Splunk 9.4 FATAL)')
 if "search_state" not in s or "status" not in s:
     raise SystemExit('ack stanza must pass through search_state/status')
 if "indexers_count=null()" not in s or "ok=null()" not in s or "threshold=2" not in s:
@@ -7405,6 +7415,115 @@ test_confirm_export_tls_v310() {
 }
 
 run_test "91. v3.1.0 DEFECT H fix: br_search_export KEYED branch carries -k (live p1: without it the keyed export returns HTTP 000 on the self-signed local mgmt cert -> confirm read-back can never succeed -> --drain-spool re-delivers DUPLICATES + spool grows unboundedly); both branches intact, 'Authorization: Splunk <key>' header format + unauth -sk shape UNCHANGED" test_confirm_export_tls_v310
+
+# ----------------------------------------------------------------------------
+# Test 92: v3.1.0 DEFECT J (live p1 evidence 2026-12-15, fixtest round 4):
+# the base `search index=bucket_roller sourcetype=bucket_roller:cli
+# earliest=-7d` makes SAVED-SEARCH DISPATCH see 0 events (leading `search`
+# command + base sourcetype filter combo) - FT probes returned 0 rows while
+# the identical SPL run ad-hoc returned 6. Proven dodge (FT1: 6 rows correct;
+# FT3: 6 rows + all 6 records landed): bare `index=bucket_roller
+# earliest=-7d` base, FIRST pipeline command `| search sourcetype=...`,
+# pipeline unchanged. Pins: the poison base is GONE from the whole conf and
+# each of the 3 verification stanzas leads with the dodge shape. FAILS
+# against the pre-fix conf.
+# ----------------------------------------------------------------------------
+test_verify_stanza_dispatch_base_v310() {
+    local conf="$APP_DIR/default/savedsearches.conf"
+    [[ -f "$conf" ]] || { printf '  %s missing\n' "$conf" >&2; return 1; }
+    python3 - "$conf" <<'PYEOF' || return 1
+import re, sys
+text = open(sys.argv[1]).read()
+POISON = "search index=bucket_roller sourcetype="
+assert POISON not in text, "poison base %r still present (DEFECT J: saved-search dispatch sees 0 events)" % POISON
+DODGE = 'search = index=bucket_roller earliest=-7d | search sourcetype="bucket_roller:cli" |'
+def stanza(name):
+    m = re.search(r"^\[bucket_roller_verification_%s\].*?(?=^\[|\Z)" % name, text, re.M | re.S)
+    assert m, "stanza bucket_roller_verification_%s missing" % name
+    return m.group(0)
+for name in ("counts", "placement", "placement_ack"):
+    line = next(l for l in stanza(name).splitlines() if l.startswith("search = "))
+    assert line.startswith(DODGE), "%s: search line must LEAD with the proven dodge base, got %r" % (name, line[:100])
+print("dispatch-safe base filter OK (3 stanzas)")
+PYEOF
+}
+
+run_test "92. v3.1.0 DEFECT J fix: dispatch-safe base filter in all three verification stanzas - poison base 'search index=bucket_roller sourcetype=' gone (saved-search dispatch saw 0 events with it, live p1 2026-12-15); each stanza leads with the proven dodge 'index=bucket_roller earliest=-7d | search sourcetype=\"bucket_roller:cli\"' (FT1 6 rows / FT3 6 rows + 6 records landed)" test_verify_stanza_dispatch_base_v310
+
+# ----------------------------------------------------------------------------
+# Test 93: v3.1.0 DEFECT I (live p1 evidence 2026-12-15, fixtest round 4):
+# Splunk 9.4 FATALs on boolean results ASSIGNED in eval - ack's
+# `cluster_ack=if(isnull(match), false(), true())` and placement's
+# `ok=if(..., true(), false())` killed the stanza at dispatch. Proven-safe
+# shape: string branches "true"/"false" + `case(cluster_ack=="true", ...)`;
+# br_api.py already normalizes via str(v).lower() in ("true","1","yes") so
+# NO Python change. null()-first branch + `eval indexers_count=null(),
+# threshold=2, ok=null()` stay (null-assignment proven handler-safe).
+# Pins: no boolean-result if() remains anywhere; string-branch + case shape
+# present per stanza. FAILS against the pre-fix conf.
+# ----------------------------------------------------------------------------
+test_verify_stanza_string_evals_v310() {
+    local conf="$APP_DIR/default/savedsearches.conf"
+    [[ -f "$conf" ]] || { printf '  %s missing\n' "$conf" >&2; return 1; }
+    python3 - "$conf" <<'PYEOF' || return 1
+import re, sys
+text = open(sys.argv[1]).read()
+# DEFECT I poison: boolean results assigned in if() inside eval (9.4 FATAL)
+assert "false(), true()" not in text, "boolean-result eval remains (DEFECT I: Splunk 9.4 FATALs on boolean assigned in eval) - use string branches"
+assert "true(), false()" not in text, "boolean-result eval remains (DEFECT I: Splunk 9.4 FATALs on boolean assigned in eval) - use string branches"
+def stanza(name):
+    m = re.search(r"^\[bucket_roller_verification_%s\].*?(?=^\[|\Z)" % name, text, re.M | re.S)
+    assert m, "stanza bucket_roller_verification_%s missing" % name
+    return m.group(0)
+ack, placement = stanza("placement_ack"), stanza("placement")
+assert 'cluster_ack=if(isnull(match), "false", "true")' in ack, "ack cluster_ack must use string branches"
+assert 'case(cluster_ack=="true",' in ack, "ack note case() must compare cluster_ack==\"true\" (string branch)"
+assert 'ok=if(isnull(peers_total), null(), if(peers_total>=2, "true", "false"))' in placement, "placement ok must keep null() first branch + string branches"
+# null-assignment shape preserved (proven handler-safe - do not 'fix')
+assert "eval indexers_count=null(), threshold=2, ok=null()" in ack, "ack honest NULL placement fields must stay"
+print("string-branch evals OK (ack + placement)")
+PYEOF
+}
+
+run_test "93. v3.1.0 DEFECT I fix: no boolean-result eval remains (Splunk 9.4 FATAL on if() assigning false()/true()); ack cluster_ack + note case(cluster_ack==\"true\") and placement ok string branches in place; null() first branch + honest NULL indexers_count/threshold/ok shape UNCHANGED (proven handler-safe; br_api normalizes strings)" test_verify_stanza_string_evals_v310
+
+# ----------------------------------------------------------------------------
+# Test 94: v3.1.0 DEFECT K (live p1 evidence 2026-12-15, fixtest round 4):
+# junk fields in the collected row made collect collapse 6 rows into ONE
+# event. Proven fix (FT1/FT3): whitelist `| table <cols>` AFTER the final
+# `| rename ...` and BEFORE `| eval _time=now() | collect`. Column sets are
+# the FT-proven ones; counts includes post_count per the br_api.py field
+# contract (_verify field list already carries post_count). Pins: exact
+# table line per stanza + rename < table < collect ordering. FAILS against
+# the pre-fix conf.
+# ----------------------------------------------------------------------------
+test_verify_stanza_table_before_collect_v310() {
+    local conf="$APP_DIR/default/savedsearches.conf"
+    [[ -f "$conf" ]] || { printf '  %s missing\n' "$conf" >&2; return 1; }
+    python3 - "$conf" <<'PYEOF' || return 1
+import re, sys
+text = open(sys.argv[1]).read()
+WANT = {
+    "counts": "| table run_id, index, bucket_new, post_count, pre, post, delta, verdict, note |",
+    "placement": "| table run_id, index, bucket_new, guid, indexers_count, threshold, ok, note |",
+    "placement_ack": "| table run_id, index, bucket_new, guid, cluster_ack, search_state, status, note |",
+}
+def stanza(name):
+    m = re.search(r"^\[bucket_roller_verification_%s\].*?(?=^\[|\Z)" % name, text, re.M | re.S)
+    assert m, "stanza bucket_roller_verification_%s missing" % name
+    return m.group(0)
+for name, want in WANT.items():
+    s = stanza(name)
+    assert want in s, "%s: whitelist table line missing/wrong: %r" % (name, want)
+    r = s.rfind("| rename ")          # final outer rename (subsearch renames come earlier)
+    t = s.index(want)                 # the whitelist table
+    c = s.index("| eval _time=now() | collect")
+    assert r < t < c, "%s: table must sit AFTER the final rename and BEFORE collect (rename@%d table@%d collect@%d)" % (name, r, t, c)
+print("whitelist table before collect OK (3 stanzas)")
+PYEOF
+}
+
+run_test "94. v3.1.0 DEFECT K fix: whitelist '| table ...' AFTER the final rename and BEFORE eval _time/collect in all three verification stanzas (junk fields made collect collapse 6 rows into 1 event, live p1 2026-12-15); FT-proven column sets (counts carries post_count per the br_api field contract)" test_verify_stanza_table_before_collect_v310
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

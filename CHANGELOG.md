@@ -278,6 +278,28 @@ Management Record per run, and restart-lifecycle visibility.
   drains). The keyed branch now carries `-k`; header format and unauth branch
   UNCHANGED. Test 91 pins the flag + both branches + the unchanged shapes (and
   FAILS against the pre-fix code).
+ * **Verification stanzas round 4: three defects that kept the SAVED-SEARCH
+   path from ever producing proof records (live p1 fixtest round 4,
+   2026-12-15 - every fixed shape proven end-to-end in saved-search dispatch
+   context BEFORE folding in: FT1 counts 6/6 rows correct; FT3 ack 6 rows +
+   all 6 records landed)**: (J) the base
+   `search index=bucket_roller sourcetype=bucket_roller:cli earliest=-7d`
+   made saved-search dispatch see ZERO events (leading `search` command +
+   base sourcetype filter combo; the identical SPL returned rows ad-hoc) -
+   all three stanzas now lead with the proven dodge
+   `index=bucket_roller earliest=-7d | search sourcetype="bucket_roller:cli"`
+   and the pipeline is otherwise unchanged. (I) Splunk 9.4 FATALs on boolean
+   results ASSIGNED in eval - the ack's `cluster_ack=if(..., false(), true())`
+   and placement's `ok=if(..., true(), false())` killed their stanzas at
+   dispatch; both now use string branches `"true"/"false"` (ack's note case
+   compares `cluster_ack=="true"`; placement keeps its null()-first branch) -
+   br_api.py already normalizes via str(v).lower(), so NO Python change.
+   (K) junk fields in the collected row made collect collapse 6 rows into
+   ONE event; all three stanzas now whitelist `| table <proven column set>`
+   AFTER the final rename and BEFORE `eval _time=now() | collect` (counts
+   carries post_count per the br_api field contract). The snapshot stanza is
+   healthy and untouched. Tests 92-94 pin all three shapes (and FAIL against
+   the pre-fix conf).
 
 ## v3.0.9
 
