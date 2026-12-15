@@ -7627,6 +7627,167 @@ PYEOF
 
 run_test "96. v3.1.0 DEFECT M fix: end-to-end read-back through the REAL projection path - collected ack records replayed through _VERIFY_SPL's actual | table (mocked transport; test 88 injected synthetic rows into _join_verify and bypassed it) -> _verify_records_with_source join -> payload cluster_ack=true + Searchable/Complete; master-mode records keep None (absent keys tolerated, never a false ack)" test_verify_readback_ack_e2e_v310
 
+# ----------------------------------------------------------------------------
+# Test 97: v3.1.0 DEFECT N fix (live p1 evidence 2026-12-15, probes 20/23):
+# the spool read-back confirmation NEVER succeeded (L1: the OR-chain builder
+# appended '("KEY" OR ' PER KEY and closed NO paren -> unbalanced search text
+# for every n>=1 -> Splunk parse error; /jobs/export answered HTTP 200 with 0
+# BYTES, read as a valid answer with zero matches -> every record kept, spool
+# grew, re-POST duplicates each run). Pins the PROVEN fix shape (probe I 2d)
+# on the CAPTURED search text for chunk sizes 1/2/3/50: FLAT BALANCED chain
+# ("k1" OR ... "kn"), the spath/coalesce/where/dedup/head pipeline, and the
+# exact where-== comparison for EVERY key. FAILS against pre-fix code.
+# ----------------------------------------------------------------------------
+test_confirm_search_shape_v310() {
+    local cap spl chain opens closes n i k key_count
+    cap="$(mktemp)" || return 1
+    # stub the transport: CAPTURE the search string; the fixture body is
+    # irrelevant here (matcher-vs-body contract is test 98's job).
+    br_search_export() {
+        printf '%s\n' "$1" >> "$cap"
+        printf '{"preview":false,"offset":0,"result":{"event_key":"stub"}}\n'
+        return 0
+    }
+    for n in 1 2 3 50; do
+        : > "$cap"
+        local -a keys=()
+        for (( i=0; i<n; i++ )); do
+            keys+=("9e89f421-93ae-4aaa-9a3a-06e9ce7206ff:${i}:confirm")
+        done
+        confirm_landed_keys bucket_roller bucket_roller:cli "${keys[@]}" >/dev/null || return 1
+        [[ "$(wc -l < "$cap")" -eq 1 ]] || return 1   # exactly ONE export per chunk
+        spl="$(head -n1 "$cap")"
+        # base prefix unchanged (ad-hoc export endpoint - the saved-search-
+        # dispatch J-poison does not apply here, proven live)
+        [[ "$spl" == "search index=bucket_roller sourcetype=bucket_roller:cli earliest=-24h "* ]] || return 1
+        # L1 pin: the chain is FLAT and BALANCED - one open, one close
+        chain="${spl#*earliest=-24h }"
+        chain="${chain%% | spath input=_raw*}"
+        [[ "$chain" == \(* && "$chain" == *\)* ]] || return 1
+        opens="${chain//[^(]/}"; closes="${chain//[^\)]/}"
+        [[ "${#opens}" -eq 1 && "${#closes}" -eq 1 ]] || return 1
+        # every key appears quoted exactly once inside the chain; the chain
+        # carries NO other quote (n keys x 2 quotes = exactly 2n)
+        for k in "${keys[@]}"; do
+            [[ "$chain" == *"\"${k}\""* ]] || return 1
+        done
+        key_count="$(printf '%s' "$chain" | tr -cd '"' | wc -c)"
+        [[ "$key_count" -eq $(( n * 2 )) ]] || return 1
+        # pipeline pin: spath projection + coalesce + exact where + dedup + head
+        [[ "$spl" == *'| spath input=_raw | spath input=_raw output=ekn path=event{}.event_key | eval event_key=coalesce(ekn, event_key) | where '* ]] || return 1
+        [[ "$spl" == *' | dedup event_key | head 500' ]] || return 1
+        # L3 pin: the where clause is exact == comparisons for EVERY key, and
+        # nothing else (no loose phrase tokens)
+        local w="${spl#*| where }"
+        w="${w%% | dedup event_key*}"
+        [[ "$w" == *"event_key==\"${keys[0]}\""* ]] || return 1
+        [[ "$w" == *"event_key==\"${keys[$((n - 1))]}\""* ]] || return 1
+        key_count="$(printf '%s' "$w" | tr -cd '"' | wc -c)"
+        [[ "$key_count" -eq $(( n * 2 )) ]] || return 1   # n keys, 2 quotes each, no extras
+    done
+    rm -f "$cap"
+    return 0
+}
+
+run_test "97. v3.1.0 DEFECT N fix: confirm read-back search text shape (captured via stubbed transport, chunk sizes 1/2/3/50) - FLAT BALANCED phrase chain (one open + one close paren; pre-fix opened one per key and closed none -> parse error -> HTTP 200 with 0 BYTES read as zero matches), spath/coalesce projection pipeline, exact where event_key==\"KEY\" for every key (no loose phrase tokenization), dedup + head 500 last" test_confirm_search_shape_v310
+
+# ----------------------------------------------------------------------------
+# Test 98: v3.1.0 DEFECT N fix - matcher-vs-real-body contract (fixtures built
+# from the real p1 evidence, probe logs 20/23): L2 - the app ships NO
+# props/transforms, so a raw export body carries ONLY JSON-ESCAPED _raw
+# (fixture A, probe E head) and the matcher can NEVER hit it (0 keys
+# confirmed - the product must NOT fake a confirmation from an escaped body);
+# the spath projection puts UNESCAPED "event_key":"KEY" fields in the rows
+# (fixture B, probe I 2d shape - matcher literals 3/3 live) and ALL keys
+# confirm. Also pins found_any honesty: transport rc 1 => rc 1 + no output
+# (valid search + zero rows => empty body => unconfirmed, never fake).
+# FAILS against pre-fix code (the unprojected body is the only one the
+# pre-fix search can produce, so fixture B alone would already prove it).
+# ----------------------------------------------------------------------------
+test_confirm_matcher_contract_v310() {
+    local keys k landed rc
+    keys=("ec332777-7881-4e23-8cc7-db439e7f25c6:5:run_end" \
+          "d6e0816a-0598-494f-87f9-f89ed2ce9cbe:5:run_end" \
+          "c9050284-6b58-4313-8c5c-72e7fa3d0564:5:run_end")
+    # fixture A: export NDJSON with ONLY escaped _raw (L2 signature - probe E
+    # body head verbatim shape). The matcher must find NOTHING in it.
+    local body_a='{"preview":false,"offset":0,"result":{"_bkt":"bucket_roller~102~0F42465D-3E96-4CEA-BC46-792FD80169F8","_cd":"102:3976","_indextime":"1797345337","_raw":"{\"time\":1797345335,\"host\":\"splunk-p1\",\"index\":\"bucket_roller\",\"source\":\"bucket-roller\",\"sourcetype\":\"bucket_roller:cli\",\"event\":{\"run_id\":\"r98\",\"event_key\":\"ec332777-7881-4e23-8cc7-db439e7f25c6:5:run_end\"}}"}}'
+    br_search_export() { printf '%s\n' "$body_a"; return 0; }
+    landed="$(confirm_landed_keys bucket_roller bucket_roller:cli "${keys[@]}")" || return 1
+    [[ -z "$landed" ]] || return 1   # escaped _raw alone confirms NOTHING
+    # fixture B: spath-projected rows - UNESCAPED event_key fields beside the
+    # (still escaped) _raw (probe I 2d shape). ALL keys confirm, one per line.
+    local body_b=""
+    for k in "${keys[@]}"; do
+        body_b+="{\"preview\":false,\"offset\":0,\"result\":{\"_bkt\":\"bucket_roller~102~0F42465D-3E96-4CEA-BC46-792FD80169F8\",\"event_key\":\"${k}\",\"_raw\":\"{\\\"time\\\":1797345335,\\\"event\\\":{\\\"event_key\\\":\\\"${k}\\\"}}\"}}"$'\n'
+    done
+    br_search_export() { printf '%s' "$body_b"; return 0; }
+    landed="$(confirm_landed_keys bucket_roller bucket_roller:cli "${keys[@]}")" || return 1
+    [[ "$landed" == "$(printf '%s\n' "${keys[0]}"$'\n'"${keys[1]}"$'\n'"${keys[2]}")" ]] || return 1
+    # found_any honesty: transport failure / auth wall => rc 1, no output
+    br_search_export() { return 1; }
+    rc=0; landed="$(confirm_landed_keys bucket_roller bucket_roller:cli "${keys[@]}")" || rc=$?
+    [[ "$rc" -eq 1 && -z "$landed" ]] || return 1
+    return 0
+}
+
+run_test "98. v3.1.0 DEFECT N fix: matcher-vs-real-body contract from the live probe fixtures - escaped-_raw-only export body (L2 signature, probe E head) confirms ZERO keys (never fake a confirmation); spath-projected UNESCAPED event_key rows (probe I 2d shape) confirm ALL keys; transport rc 1 => rc 1 + no output (found_any honesty)" test_confirm_matcher_contract_v310
+
+# ----------------------------------------------------------------------------
+# Test 99: v3.1.0 DEFECT N fix - confirm_pending_records END-TO-END with a
+# stubbed export + a REAL spool fixture file: confirmed keys leave the spool
+# file AND the pending list, unconfirmed keys stay (both), DELIVERED_COUNT
+# counts confirmed-only. Drives the real confirm path (confirm_landed_keys ->
+# spool_filter_out_keys) instead of the BUCKET_ROLLER_CONFIRM_SEARCH_CMD seam.
+# FAILS against pre-fix code (the stub answers the projected shape the
+# pre-fix search text could never request).
+# ----------------------------------------------------------------------------
+test_confirm_pending_e2e_v310() {
+    local spool_dir confirmed unconfirmed dc_before dc_after i line
+    spool_dir="$(mktemp -d)" || return 1
+    # real spool fixture: ONE line per pending key, compact build_hec_json shape
+    confirmed=("9e89f421-93ae-4aaa-9a3a-06e9ce7206ff:99:confirm" \
+               "c9050284-6b58-4313-8c5c-72e7fa3d0564:99:run_end")
+    unconfirmed="d6e0816a-0598-494f-87f9-f89ed2ce9cbe:99:lifecycle"
+    local spool="$spool_dir/oneshot.ndjson"
+    : > "$spool"
+    for line in "${confirmed[@]}" "$unconfirmed"; do
+        printf '{"time":1797345335,"host":"splunk-p1","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"test-run-id-0001","level":"INFO","action":"confirm","index":"bucket_roller","bucket":"","guid":"","event_key":"%s","message":"e2e fixture"}}\n' "$line" >> "$spool"
+    done
+    # stubbed transport: answers the PROJECTED shape for the first two keys;
+    # the third key is absent from the index -> must stay pending + spooled.
+    br_search_export() {
+        local k
+        printf '{"preview":false,"offset":0,"result":{"_bkt":"bucket_roller~102~X","event_key":"%s","_raw":"{\\"event_key\\":\\"%s\\"}"}}\n' \
+            "${confirmed[0]}" "${confirmed[0]}"
+        printf '{"preview":false,"offset":0,"result":{"_bkt":"bucket_roller~102~X","event_key":"%s","_raw":"{\\"event_key\\":\\"%s\\"}"}}\n' \
+            "${confirmed[1]}" "${confirmed[1]}"
+        return 0
+    }
+    # pending state: three keys, one index|sourcetype group
+    PENDING_KEYS=("${confirmed[0]}" "${confirmed[1]}" "$unconfirmed")
+    PENDING_GROUPS=("bucket_roller|bucket_roller:cli" "bucket_roller|bucket_roller:cli" "bucket_roller|bucket_roller:cli")
+    CONFIRM_RETRIES=1        # no retry sleeps in the test
+    HEC_URL=""; HEC_TOKEN=""
+    ONESHOT_SPOOL_DIR="$spool_dir"
+    dc_before="$DELIVERED_COUNT"
+    confirm_pending_records || return 1
+    # confirmed keys LEFT the spool file; the unconfirmed one STAYED
+    [[ "$(grep -cF "\"event_key\":\"${confirmed[0]}\"" "$spool")" -eq 0 ]] || return 1
+    [[ "$(grep -cF "\"event_key\":\"${confirmed[1]}\"" "$spool")" -eq 0 ]] || return 1
+    [[ "$(grep -cF "\"event_key\":\"${unconfirmed}\"" "$spool")" -eq 1 ]] || return 1
+    # pending list rebuilt: only the unconfirmed key remains
+    [[ "${#PENDING_KEYS[@]}" -eq 1 && "${PENDING_KEYS[0]}" == "$unconfirmed" ]] || return 1
+    [[ "${#PENDING_GROUPS[@]}" -eq 1 && "${PENDING_GROUPS[0]}" == "bucket_roller|bucket_roller:cli" ]] || return 1
+    # DELIVERED_COUNT counts CONFIRMED-only (+2)
+    dc_after="$DELIVERED_COUNT"
+    [[ "$dc_after" -eq "$((dc_before + 2))" ]] || return 1
+    rm -rf "$spool_dir"
+    return 0
+}
+
+run_test "99. v3.1.0 DEFECT N fix: confirm_pending_records end-to-end (stubbed projected-shape export + real spool fixture file, NOT the search-cmd seam) - confirmed keys leave the spool file AND the pending list, the key absent from the index stays in both, DELIVERED_COUNT counts confirmed-only" test_confirm_pending_e2e_v310
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

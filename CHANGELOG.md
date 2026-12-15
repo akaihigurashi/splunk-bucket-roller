@@ -316,6 +316,38 @@ Management Record per run, and restart-lifecycle visibility.
    comment-only change, stanza untouched). Tests 95-96 pin the projection and
    replay the REAL read path end-to-end (mocked transport; both FAIL against
    pre-fix code).
+ * **Confirm read-back search fixed - balanced chain + spath projection +
+   exact where match (DEFECT N, live p1 evidence 2026-12-15, fixtest round 6)**:
+   the spool read-back confirmation had NEVER succeeded - three stacked layers.
+   (L1) the OR-chain builder appended `("KEY" OR ` PER KEY and stripped only
+   the trailing " OR ", closing NO paren: the search text was unbalanced for
+   every n>=1, Splunk rejected it, and `/services/search/jobs/export` answered
+   HTTP 200 with ZERO BYTES for the malformed search - read as a valid answer
+   with zero matches, so `--drain-spool` kept every record and re-POSTed
+   duplicates each run while the spool grew. (L2) the app ships no
+   props/transforms, so export rows carried ONLY JSON-ESCAPED `_raw`
+   (`\"event_key\":\"KEY\"`) - the unescaped matcher could never hit even when
+   real rows landed (live probe: balanced chain, 3 rows returned, matcher 0/3).
+   (L3) phrase matching tokenizes colon-bearing keys loosely (`":1:splunk_user"`
+   matched an OLDER record lacking the literal) and loose candidates could
+   flood `| head 500`, truncating true matches out. The fix shape was proven
+   live on p1 BEFORE folding in (probe I 2d: matcher literals 3/3, unescaped
+   projected fields): each chunk's search is now `search index=...
+   sourcetype=... earliest=-24h ("k1" OR ... OR "kn") | spath input=_raw |
+   spath input=_raw output=ekn path=event{}.event_key | eval
+   event_key=coalesce(ekn, event_key) | where event_key=="k1" OR ... | dedup
+   event_key | head 500` - a FLAT BALANCED chain narrows the scan; the spath
+   projection lifts `event_key` to an UNESCAPED field (bare spath first =
+   top-level-envelope tolerance, nested path = the observed delivery shape);
+   `where ==` compares exactly (no tokenization, no flood); `dedup` keeps rows
+   per chunk <= 50 so `head 500` can never truncate a true match. The
+   hermeticity seam (`BUCKET_ROLLER_CONFIRM_SEARCH_CMD`), the chunk size of 50,
+   the matcher literals and the found_any honesty semantics (valid search +
+   zero rows = unconfirmed, never fake) are UNCHANGED. Tests 97-99 pin the
+   search-text shape (paren balance + pipeline + exact where per key), the
+   matcher-vs-real-body contract on the live-probe fixtures, and the
+   confirm_pending_records end-to-end spool drain (all FAIL against pre-fix
+   code).
 
 ## v3.0.9
 

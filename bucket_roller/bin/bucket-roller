@@ -1247,8 +1247,15 @@ br_search_export() {
 
 # confirm_landed_keys INDEX SOURCETYPE KEY... -> echo the subset of KEYs that
 # the index already holds (one per line). ONE export search per chunk of 50
-# keys (OR chain); each key string is then grep'd out of the answer - keys are
-# unique and never quoted in message text, so a grep hit IS the record.
+# keys (DEFECT N fix, live p1 probes 20/23 2026-12-15): a FLAT BALANCED
+# phrase chain ("k1" OR "k2" ...) narrows the scan; the pipeline then
+# PROJECTS event_key out of the envelope (bare spath first = top-level
+# tolerance, nested path=event{}.event_key = the delivery shape) so the
+# export body carries UNESCAPED event_key fields; `where ==` matches them
+# EXACTLY (no tokenization) and `dedup` caps rows at the chunk size, so
+# `head 500` can never truncate a true match. Each key string is then
+# matched out of the answer - keys are unique and never quoted in message
+# text, so a hit IS the record.
 # HERMETICITY SEAM: BUCKET_ROLLER_CONFIRM_SEARCH_CMD receives the keys as argv
 # and prints the landed subset (tests drive confirmation without Splunk).
 # Transport failure / auth wall => rc 1: the group stays UNCONFIRMED (the
@@ -1263,7 +1270,7 @@ confirm_landed_keys() {
         return 0
     fi
     local -a chunks=() chunk_keys
-    local chunk or_chain="" k resp
+    local chunk or_chain="" where_exact="" k resp
     local i n=${#keys[@]} size=50
     (( n == 0 )) && return 0
     for (( i=0; i<n; i+=size )); do
@@ -1273,23 +1280,51 @@ confirm_landed_keys() {
     for chunk in "${chunks[@]}"; do
         # shellcheck disable=SC2086  # word-split of the chunk key list is intended
         read -r -a chunk_keys <<< "$chunk"
+        # DEFECT N L1: the OLD builder appended "(\"KEY\" OR " PER KEY and
+        # stripped the trailing " OR " but closed NO paren -> unbalanced
+        # search text for EVERY n>=1 -> Splunk parse error; /jobs/export
+        # answered HTTP 200 with 0 BYTES for the malformed search, which read
+        # as a valid answer with zero matches -> every record kept. CHAIN is
+        # now FLAT and BALANCED - ("k1" OR ... OR "kn"), ONE open + ONE close
+        # - narrowing the scan to candidate rows. The key charset
+        # (UUID/digits/colon/hyphen/underscore) NEVER contains a double
+        # quote, so keys are safe inside SPL quoted strings.
         or_chain=""
+        # DEFECT N L3: `where ==` compares the projected field EXACTLY -
+        # phrase matching tokenizes colon-bearing keys loosely (probe E:
+        # ":1:splunk_user" matched an OLDER record lacking the literal), and
+        # loose candidates could flood `head 500` and truncate the true
+        # matches out.
+        where_exact=""
         for k in "${chunk_keys[@]}"; do
-            or_chain+="(\"${k}\" OR "
+            or_chain+="\"${k}\" OR "
+            where_exact+="event_key==\"${k}\" OR "
         done
-        or_chain="${or_chain:0:((${#or_chain} - 4))}"   # strip the trailing " OR "
-        resp="$(br_search_export "search index=${idx} sourcetype=${st} earliest=-24h ${or_chain} | head 500")" || continue
+        or_chain="${or_chain:0:((${#or_chain} - 4))}"          # strip the trailing " OR "
+        or_chain="(${or_chain})"                               # balanced: ONE close paren
+        where_exact="${where_exact:0:((${#where_exact} - 4))}" # strip the trailing " OR "
+        # DEFECT N L2: the app ships NO props/transforms, so export rows
+        # carried ONLY JSON-ESCAPED _raw and the unescaped matcher could
+        # NEVER hit (probe I 2a/2b: balanced chain, real rows, matcher 0/3).
+        # The spath projection lifts event_key to a top-level UNESCAPED field
+        # (bare spath first = top-level-envelope tolerance - the spool reader
+        # accepts ev=o.get("event",o); the nested path covers the event{}
+        # envelope every observed delivery uses; HEC may flatten - probe I
+        # 2d proved this exact shape: matcher literals 3/3). `dedup` keeps
+        # rows per chunk <= 50, so `head 500` can never truncate true
+        # matches (duplicate copies collapse).
+        resp="$(br_search_export "search index=${idx} sourcetype=${st} earliest=-24h ${or_chain} | spath input=_raw | spath input=_raw output=ekn path=event{}.event_key | eval event_key=coalesce(ekn, event_key) | where ${where_exact} | dedup event_key | head 500")" || continue
         found_any=1
         for k in "${chunk_keys[@]}"; do
-            # envelope-literal match ONLY: the landed record's _raw carries
-            # the event_key in every delivery shape (oneshot/receivers keep
-            # the whole line; HEC may flatten - the event{} object still holds
-            # the key). A bare substring match could false-positive on an
-            # error message echoing the search string. BOTH JSON spacings are
+            # envelope-literal match ONLY - UNCHANGED by design: the spath
+            # projection now puts the UNESCAPED "event_key":"KEY" field in the
+            # export body, so these literals hit. BOTH JSON spacings are
             # matched (F-SOURCETYPE fix): compact build_hec_json/worker
             # envelopes AND spaced json.dumps producers (br_verify.py) - a
             # spaced record that DID land must still confirm, or confirm-
-            # before-truncate would keep it in the spool forever.
+            # before-truncate would keep it in the spool forever. A bare
+            # substring match could false-positive on an error message
+            # echoing the search string.
             if [[ "$resp" == *"\"event_key\":\"${k}\""* || "$resp" == *"\"event_key\": \"${k}\""* ]]; then
                 printf '%s\n' "$k"
             fi
