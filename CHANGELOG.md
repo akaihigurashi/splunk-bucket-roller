@@ -351,6 +351,40 @@ Management Record per run, and restart-lifecycle visibility.
    one of the three layer reverts (verifier hand-simulated all three);
    tests 98-99 stub the transport and are invariant guards holding before
    AND after the fix.
+* **Durable-spool drain: per-row family + bounded confirm retry (DEFECT O,
+  live p1 evidence 2026-12-15 probes 26-28, fixtest round 7)**: the drain
+  path had a family-derivation mismatch that permanently TAILED mixed-family
+  spool files and mis-filed verify records. `dispatch_payload` routes rows by
+  INDEX ONLY, so the snapshot spool file MIXES the CLI `snapshot_rename` rows
+  (`bucket_roller:snapshot`) with br_verify.py's `verify_placement` /
+  `verify_count` / `verify_verdict` rows - yet `oneshot_spool_drain` re-POSTed
+  every row under a FIXED family and `confirm_spool_lines` derived the group
+  family from the FIRST event_key row ("single-family by construction" was
+  false). Live: 9 verify rows re-POSTed under `:snapshot`, never confirmable
+  when confirm's family differed; pass 1's first row was a rename row (23/32
+  confirmed), pass 2's first row was verify_placement (confirm searched
+  `:verify_placement` while the rows sat under `:snapshot` - 0 confirmed
+  FOREVER, same keys across passes). Fixes, mirroring the (already correct)
+  in-run path: (1) the drain re-POSTs EACH row with ITS OWN index/sourcetype
+  (spacing-tolerant parse; the function's parameters become per-ROW FALLBACKS
+  for field-less rows); (2) `confirm_spool_lines` groups the keys by their
+  OWN row's `index|sourcetype` and confirms once per family group (keys not
+  on any row keep the documented defaults); (3) the drain confirm gained the
+  bounded `CONFIRM_RETRIES` retry the in-run path has (ingest lag: the
+  last-POSTed rows may not be searchable yet; retries/sleep overridable via
+  `BUCKET_ROLLER_CONFIRM_RETRIES` / `BUCKET_ROLLER_CONFIRM_RETRY_DELAY`) -
+  truncation stays driven ONLY by confirmed keys. Also: `spool_filter_out_keys`
+  now matches BOTH JSON spacings (a confirmed SPACED verify row could never
+  leave the spool before). Keyless-legacy pinning: pre-event_key rows (v3.0.x
+  era) keep their CURRENT semantics unchanged - re-POSTed, never confirmable,
+  re-POST duplicates every drain - with a new honest per-drain WARN naming the
+  count (a product decision on those rows is PENDING with the user; test 104
+  pins the behavior so that round changes it deliberately). `hec_spool_drain`
+  shares `confirm_spool_lines`, so the grouping fix applies there too (HEC
+  payloads carry per-event index/sourcetype natively). Tests 101-105 pin:
+  per-row POST family + per-family grouping on the live mixed-family fixture
+  shape, the first-row-mismatch regression, bounded retry (lag + dead phase),
+  the keyless-legacy pin, and compact-vs-spaced parse tolerance.
 
 ## v3.0.9
 

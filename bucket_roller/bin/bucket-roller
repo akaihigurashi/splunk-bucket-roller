@@ -149,6 +149,7 @@ EVENT_KEY_CUR=""         # event key of the record being built (read by build_he
 declare -a PENDING_KEYS=()      # event keys awaiting read-back confirmation
 declare -a PENDING_GROUPS=()   # parallel: "<index>|<sourcetype>" group per pending key
 CONFIRM_RETRIES="${BUCKET_ROLLER_CONFIRM_RETRIES:-3}"   # bounded read-back retries (§1.2)
+CONFIRM_RETRY_DELAY="${BUCKET_ROLLER_CONFIRM_RETRY_DELAY:-1}"   # base sleep seconds for the drain confirm retry (doubles per attempt; DEFECT O-2)
 LAST_EVENT_KEY=""       # v3.1.0: event key of the most recent record_dispatch
                          # (diagnostic global; harness-visible)
 LAST_REST_RC=1          # v3.1.0: keyed-REST attempt verdict of most recent dispatch
@@ -1147,7 +1148,12 @@ spool_filter_out_keys() {
         [[ -n "$line" ]] || continue
         drop=0
         for key in "${keys[@]}"; do
-            if [[ "$line" == *"\"event_key\":\"${key}\""* ]]; then
+            # BOTH JSON spacings matched (DEFECT O): compact build_hec_json /
+            # worker envelopes AND spaced json.dumps producers (br_verify.py) -
+            # a confirmed SPACED line must leave the spool, or the read-back
+            # confirmation could never truncate it (re-POST duplicates every
+            # drain). Same dual-literal tolerance as the confirm matcher.
+            if [[ "$line" == *"\"event_key\":\"${key}\""* || "$line" == *"\"event_key\": \"${key}\""* ]]; then
                 drop=1
                 removed=$((removed + 1))
                 break
@@ -1165,38 +1171,94 @@ spool_filter_out_keys() {
     printf '%d\n' "$removed"
 }
 
-# confirm_spool_lines FILE KEY... -> read-back-confirm the given keys (they
-# belong to FILE's index/sourcetype family); remove the confirmed lines from
-# FILE; echo the confirmed count. Returns non-zero when NO confirmation was
-# possible (the caller keeps the spool - honest, never a fake confirm).
+# confirm_spool_lines FILE KEY... -> read-back-confirm the given keys; remove
+# the confirmed lines from FILE; echo the confirmed count. Returns non-zero
+# when NO confirmation was possible (the caller keeps the spool - honest,
+# never a fake confirm).
+# DEFECT O fix (live p1 evidence 2026-12-15, probes 26-28): the spool file is
+# NOT single-family. dispatch_payload routes rows by INDEX ONLY, so the
+# snapshot spool file MIXES the CLI snapshot_rename rows (bucket_roller:snapshot)
+# with br_verify.py's verify_placement/verify_count/verify_verdict rows
+# (spaced json.dumps envelopes WITH event_key). The OLD first-row group
+# derivation - "the stream is single-family by construction: one file per
+# index/sourcetype target" - was FALSE: it searched EVERY key under the FIRST
+# event_key row's family, so verify keys were never confirmable when the
+# first row's family differed (pass 2's first row was verify_placement ->
+# confirm searched :verify_placement while the rows sat under :snapshot ->
+# 0 confirmed FOREVER), and even a "confirmed" verify key would be MIS-FILED
+# (the UI/handler reads verify records by their OWN sourcetypes). Now: group
+# the passed keys by their OWN row's index|sourcetype (spacing-tolerant parse -
+# mirrors confirm_pending_records' per-family grouping and the in-run
+# immediate-delivery per-record tidx/st); one confirm_landed_keys call per
+# family group; union the landed keys; filter them out of the spool. Keys not
+# found on ANY row of FILE fall back to the documented family defaults.
 confirm_spool_lines() {
     local file="$1"; shift
     local -a keys=("$@")
-    local idx st line landed key confirmed=0
-    # the group's index/sourcetype come from the FIRST spool line (the stream
-    # is single-family by construction: one file per index/sourcetype target)
-    line="$(grep -m1 '"event_key"' "$file" 2>/dev/null)" || line=""
-    # spacing-tolerant parse (F-SOURCETYPE fix): a SPACED json.dumps envelope
-    # collapsed the old compact-only strip to '{' - the group's index/
-    # sourcetype became '{', no confirmation could ever succeed and confirmed
-    # lines never left the spool. json_field_first keeps BOTH producers'
-    # envelopes parseable; empty -> the documented family defaults.
-    idx="$(json_field_first "$line" index)"
-    st="$(json_field_first "$line" sourcetype)"
-    [[ -n "$idx" ]] || idx="${HEC_INDEX:-bucket_roller}"
-    [[ -n "$st" ]] || st="bucket_roller:cli"
-    landed="$(confirm_landed_keys "$idx" "$st" "${keys[@]}")" || return 1
-    [[ -n "$landed" ]] || return 1
-    while IFS= read -r key; do
+    local -A group_of=()      # event_key -> "<index>|<sourcetype>" of its row
+    declare -A seen_groups=()
+    local -a groups=()        # group ids, first-seen order
+    local line key idx st g landed
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || continue
+        key="$(json_field_first "$line" event_key)"
         [[ -n "$key" ]] || continue
-        confirmed=$((confirmed + 1))
-    done <<< "$landed"
+        idx="$(json_field_first "$line" index)"
+        st="$(json_field_first "$line" sourcetype)"
+        # row lacks a field -> the documented family defaults (same fallbacks
+        # the OLD first-row code used; keeps the group shape-safe)
+        [[ -n "$idx" ]] || idx="${HEC_INDEX:-bucket_roller}"
+        [[ -n "$st" ]] || st="bucket_roller:cli"
+        g="${idx}|${st}"
+        group_of["$key"]="$g"
+        if [[ -z "${seen_groups[$g]:-}" ]]; then
+            seen_groups["$g"]=1
+            groups+=("$g")
+        fi
+    done < "$file"
+    # one bounded-confirm call per family group (the grouping, not the retry,
+    # is this function's job - callers wrap retries around it)
+    local -a landed_all=() gk=()
+    for g in "${groups[@]}"; do
+        gk=()
+        for key in "${keys[@]}"; do
+            [[ "${group_of[$key]:-}" == "$g" ]] && gk+=("$key")
+        done
+        (( ${#gk[@]} == 0 )) && continue
+        landed="$(confirm_landed_keys "${g%%|*}" "${g#*|}" "${gk[@]}")" || landed=""
+        [[ -n "$landed" ]] || continue
+        while IFS= read -r key; do
+            [[ -n "$key" ]] && landed_all+=("$key")
+        done <<< "$landed"
+    done
+    # keys not found on any row of FILE -> the documented family defaults
+    gk=()
+    for key in "${keys[@]}"; do
+        [[ -n "${group_of[$key]:-}" ]] || gk+=("$key")
+    done
+    if (( ${#gk[@]} > 0 )); then
+        landed="$(confirm_landed_keys "${HEC_INDEX:-bucket_roller}" "bucket_roller:cli" "${gk[@]}")" || landed=""
+        if [[ -n "$landed" ]]; then
+            while IFS= read -r key; do
+                [[ -n "$key" ]] && landed_all+=("$key")
+            done <<< "$landed"
+        fi
+    fi
+    (( ${#landed_all[@]} == 0 )) && return 1
+    # dedup (a duplicate spool line re-POSTs the same key twice) then filter
+    local -a uniq_keys=()
+    declare -A seen_uniq=()
+    for key in "${landed_all[@]}"; do
+        [[ -n "${seen_uniq[$key]:-}" ]] && continue
+        seen_uniq["$key"]=1
+        uniq_keys+=("$key")
+    done
     # shellcheck disable=SC2046  # word-split of the landed key list is intended
-    spool_filter_out_keys "$file" $(printf '%s\n' "$landed") >/dev/null || true
+    spool_filter_out_keys "$file" $(printf '%s\n' "${uniq_keys[@]}") >/dev/null || true
     # NB: NO DELIVERED_COUNT increment here - this function's output is
     # consumed via command substitution (subshell): the callers count the
     # confirmed lines in THEIR scope.
-    printf '%d\n' "$confirmed"
+    printf '%d\n' "${#uniq_keys[@]}"
 }
 
 # br_search_export SPL -> echo the raw JSON answer (rc 0) or rc 1 (no answer /
@@ -3266,12 +3328,20 @@ oneshot_spool_append() {
 #   * CONFIRM-BEFORE-TRUNCATE: a line leaves the spool only after its
 #     read-back confirmation (§1.2); unconfirmed lines stay (durable spool;
 #     the next run retries - the event_key marks any at-least-once duplicate).
+# v3.1.0 DEFECT O (live p1 evidence 2026-12-15): the FILE's index/sourcetype
+# PARAMETERS are now PER-ROW FALLBACKS only - dispatch_payload routes rows by
+# INDEX ONLY, so one spool file can MIX families (the snapshot file carries
+# bucket_roller:snapshot rows AND br_verify.py's verify_* rows). Each row is
+# re-POSTed with ITS OWN index/sourcetype (mirroring the in-run immediate-
+# delivery per-record tidx/st); confirm_spool_lines groups the read-back per
+# family. The drain's confirm also gained the bounded retry the in-run path
+# has (CONFIRM_RETRIES idiom): the LAST-POSTed rows may not be searchable yet.
 # Called next to hec_spool_drain on the normal path only - once for the audit
 # stream, once for the v3.0.6 bucket-state inventory spool.
 oneshot_spool_drain() {
     local file="${1:-${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/oneshot.ndjson}" \
           idx="${2:-${ONESHOT_INDEX:-$HEC_INDEX}}" st="${3:-bucket_roller:cli}"
-    local line tmpfile total=0 posted=0 key confirmed=0
+    local line tmpfile total=0 posted=0 key confirmed=0 ridx rst keyless=0
     local -a lines=() posted_keys=()
     [[ -s "$file" ]] || return 0
     [[ -x "$SPLUNK_BIN" ]] || { log WARN oneshot_spool "spool kept at ${file} (splunk CLI unavailable); the durable spool re-delivers on the next run"; return 0; }
@@ -3285,24 +3355,53 @@ oneshot_spool_drain() {
         tmpfile="$(mktemp "${ONESHOT_SPOOL_DIR:-$APP_ROOT/state/spool}/br_drain_event.XXXXXX" 2>/dev/null)" || {
             log WARN oneshot_spool "spool drain aborted (temp file unavailable); remaining lines KEPT at ${file}"; return 0; }
         printf '%s\n' "$line" > "$tmpfile" 2>/dev/null || true
-        if oneshot_ingest "$tmpfile" "$idx" "$st"; then
+        # DEFECT O: per-ROW family (spacing-tolerant parse; the function's
+        # idx/st parameters are FALLBACKS for rows lacking those fields).
+        ridx="$(json_field_first "$line" index)"
+        [[ -n "$ridx" ]] || ridx="$idx"
+        rst="$(json_field_first "$line" sourcetype)"
+        [[ -n "$rst" ]] || rst="$st"
+        if oneshot_ingest "$tmpfile" "$ridx" "$rst"; then
             posted=$((posted + 1))
             key="$(json_field_first "$line" event_key)"   # spacing-tolerant (F-SOURCETYPE fix)
-            [[ -n "$key" ]] && posted_keys+=("$key")
+            if [[ -n "$key" ]]; then
+                posted_keys+=("$key")
+            else
+                keyless=$((keyless + 1))   # legacy row: POSTed, never confirmable
+            fi
         fi
         rm -f "$tmpfile" 2>/dev/null || true
     done
     if [[ "$posted" -lt "$total" ]]; then
         log WARN oneshot_spool "spool drain incomplete (${posted}/${total} re-delivered); unconfirmed lines KEPT at ${file} (durable; retried on the next run)"
     fi
+    # DEFECT O diagnostics ONLY (semantics UNCHANGED - pending product decision
+    # for pre-event_key legacy rows): keyless rows are re-POSTed but never
+    # enter posted_keys -> never read-back confirmable; they stay in the spool
+    # and re-POST on every drain. Name the count honestly, once per drain.
+    if [[ "$keyless" -gt 0 ]]; then
+        log WARN oneshot_spool "${file}: ${keyless} row(s) carry NO event_key (pre-v3.1.0 legacy shape) - re-POSTed but never read-back confirmable; they stay in the durable spool and re-POST on every drain (pending product decision)"
+    fi
     if [[ ${#posted_keys[@]} -gt 0 ]]; then
-        confirmed="$(confirm_spool_lines "$file" "${posted_keys[@]}")" || confirmed=0
+        # DEFECT O-2 (ingest lag): the confirm runs ONCE right after the
+        # re-POST loop and the LAST-POSTed rows may not be searchable yet
+        # (live proof: pass 1's misses were the last-POSTed rows under a
+        # matching family). Mirror confirm_pending_records' bounded
+        # CONFIRM_RETRIES idiom (backing-off sleep; env-overridable so tests
+        # stay fast). Truncation stays driven ONLY by confirmed keys - a
+        # retry never fabricates a landing.
+        local attempt delay="$CONFIRM_RETRY_DELAY"
+        for (( attempt=1; attempt<=CONFIRM_RETRIES; attempt++ )); do
+            confirmed="$(confirm_spool_lines "$file" "${posted_keys[@]}")" && break
+            confirmed=0
+            (( attempt < CONFIRM_RETRIES )) && sleep "$delay" && delay=$((delay * 2))
+        done
     fi
     DRAINED_COUNT=$((DRAINED_COUNT + confirmed))
     DELIVERED_COUNT=$((DELIVERED_COUNT + confirmed))   # §1.3: confirmed = landed
     if [[ "$confirmed" -eq "$total" && "$total" -gt 0 ]]; then
         : > "$file" 2>/dev/null || true   # truncate; the file stays for reuse
-        log INFO oneshot_spool "drained spool: ${total} event(s) re-delivered per-record AND read-back confirmed (index=${idx})"
+        log INFO oneshot_spool "drained spool: ${total} event(s) re-delivered per-record AND read-back confirmed (per-row index/sourcetype; fallback default index=${idx})"
     elif [[ "$confirmed" -gt 0 ]]; then
         log INFO oneshot_spool "spool partially drained: ${confirmed}/${total} confirmed; the rest KEPT at ${file} (retried on the next run)"
     else

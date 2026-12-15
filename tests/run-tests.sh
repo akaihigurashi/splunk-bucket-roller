@@ -7790,6 +7790,363 @@ test_confirm_pending_e2e_v310() {
 
 run_test "99. v3.1.0 DEFECT N fix: confirm_pending_records end-to-end (stubbed projected-shape export + real spool fixture file, NOT the search-cmd seam) - confirmed keys leave the spool file AND the pending list, the key absent from the index stays in both, DELIVERED_COUNT counts confirmed-only" test_confirm_pending_e2e_v310
 
+# ----------------------------------------------------------------------------
+# Shared DEFECT O harness pieces (tests 101-105): the splunk stub records
+# EVERY oneshot call as "CALL <index>|<sourcetype>|<event_key>" (the per-row
+# family the drain POSTed) and the br_search_export stub is a FAMILY-AWARE
+# mini-index: it logs "SEARCH <index>|<sourcetype>" per read-back search and
+# confirms a key ONLY if that key was actually POSTed under the SAME family
+# ("LANDED idx|st|key" in the transport log). This makes the old first-row /
+# fixed-family mis-filing OBSERVABLE: a key searched under the wrong family
+# is never confirmed (exactly the live p1 behaviour, probe 27/28).
+# ----------------------------------------------------------------------------
+
+# write_splunk_family_stub DIR -> splunk stub recording per-call family + key
+write_splunk_family_stub() {
+    local dir="$1"
+    cat > "$dir/splunk-stub" <<'STUB'
+#!/bin/sh
+# add oneshot <file> -index X -sourcetype Y (run_splunk shape; see test 89)
+if [ "$1 $2" = "add oneshot" ] && [ -n "${BR_TRANSPORT_LOG:-}" ]; then
+    idx=""; st=""; prev=""
+    for a in "$@"; do
+        [ "$prev" = "-index" ] && idx="$a"
+        [ "$prev" = "-sourcetype" ] && st="$a"
+        prev="$a"
+    done
+    k="$(sed -n 's/.*"event_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$3" 2>/dev/null | head -1)"
+    printf 'CALL %s|%s|%s\n' "$idx" "$st" "$k" >> "$BR_TRANSPORT_LOG"
+fi
+exit 0
+STUB
+    chmod +x "$dir/splunk-stub"
+}
+
+# run_defect_o_env DIR BODY... -> source the CLI in a nested subshell with the
+# drain-chain environment pinned and run BODY (a bash function) inside it.
+# The family-aware br_search_export stub is defined here so BODY can call the
+# real confirm path (confirm_landed_keys -> br_search_export) with the
+# LANDED registry as the index truth.
+run_defect_o_env() {
+    local W="$1"; shift
+    local rc=0 want_retries="${CONFIRM_RETRIES:-}" want_delay="${CONFIRM_RETRY_DELAY:-}"
+    (
+        # shellcheck source=/dev/null
+        source "$REPO_ROOT/bucket_roller/bin/bucket-roller"; trap - ERR EXIT; set +e
+        SPLUNK_USER="$(id -un)"
+        SPLUNK_BIN="$W/splunk-stub"
+        ONESHOT_SPOOL_DIR="$W/spool"
+        HEC_INDEX="bucket_roller"; SNAPSHOT_INDEX="bucket_roller_snapshot"
+        HEC_URL=""; HEC_TOKEN=""; HEC_SPOOL_DIR=""
+        LOG_FILE="$W/run.log"; : > "$LOG_FILE"
+        RUN_ID="t-do"; REC_SEQ=0
+        DELIVERED_COUNT=0; SPOOLED_COUNT=0; DRAINED_COUNT=0
+        PENDING_KEYS=(); PENDING_GROUPS=()
+        SESSION_KEY=""
+        # the CLI source RESETS these to their defaults - re-apply the test's
+        # intent AFTER sourcing (fast tests: no sleeps unless asked)
+        if [[ -n "$want_retries" ]]; then CONFIRM_RETRIES="$want_retries"; fi
+        if [[ -n "$want_delay" ]]; then CONFIRM_RETRY_DELAY="$want_delay"; else CONFIRM_RETRY_DELAY=0; fi
+        export BR_TRANSPORT_LOG="$W/transport.log"
+        export BR_CONFIRM_LOG="$W/confirm.log"
+        : > "$BR_TRANSPORT_LOG"; : > "$BR_CONFIRM_LOG"
+        # FAMILY-AWARE confirm stub: confirm a key ONLY when it was POSTed
+        # (CALL line) under the SAME index|sourcetype the search carries.
+        # BR_FAIL_PHASE simulates ingest lag: the first N searches of a family
+        # find nothing (rc 1, zero rows - the honest warm-up shape).
+        br_search_export() {
+            local spl="$1" idx st k hit=0 attempts
+            idx="$(printf '%s' "$spl" | sed -n 's/.* index=\([^ ]*\) sourcetype=.*/\1/p')"
+            st="$(printf '%s' "$spl" | sed -n 's/.* sourcetype=\([^ ]*\) earliest=.*/\1/p')"
+            printf 'SEARCH %s|%s\n' "$idx" "$st" >> "$BR_CONFIRM_LOG"
+            attempts="$(grep -cxF "SEARCH ${idx}|${st}" "$BR_CONFIRM_LOG")"
+            (( attempts <= ${BR_FAIL_PHASE:-0} )) && return 1
+            for k in $(printf '%s' "$spl" | grep -oE '"[^"]+"' | tr -d '"' | grep ':'); do
+                if grep -qxF "CALL ${idx}|${st}|${k}" "$BR_TRANSPORT_LOG" 2>/dev/null; then
+                    printf 'HIT %s\n' "$k" >> "$BR_CONFIRM_LOG"
+                    printf '{"preview":false,"offset":0,"result":{"_bkt":"x~1~Y","event_key":"%s","_raw":"{\\"event_key\\":\\"%s\\"}"}}\n' "$k" "$k"
+                    hit=1
+                fi
+            done
+            (( hit == 1 )) || return 1   # honest: zero rows => unconfirmed
+            return 0
+        }
+        "$@"
+    ) || rc=$?
+    return "$rc"
+}
+
+# ----------------------------------------------------------------------------
+# Test 101: v3.1.0 DEFECT O fix - oneshot_spool_drain re-POSTs EACH row with
+# ITS OWN index/sourcetype (the function's parameters are per-ROW FALLBACKS
+# only). Fixture = the live p1 mixed-family snapshot spool (probe 28): a
+# COMPACT CLI rename row (:snapshot) sharing the file with SPACED br_verify.py
+# rows (:verify_placement / :verify_count). Pins: per-row POST family,
+# per-family read-back grouping (a verify key is NEVER searched under the
+# first row's family nor under :snapshot - the old fixed-family mis-filing),
+# all confirmed -> file truncated EMPTY (incl. the spaced rows: the filter is
+# spacing-tolerant now), DELIVERED_COUNT counts confirmed-only; and a
+# field-less row falls back to the function parameters. FAILS against
+# pre-fix code (fixed family on every row; confirm under first-row family).
+# ----------------------------------------------------------------------------
+test_drain_multifamily_v310() {
+    local W="$TMPDIR_TEST/t101" rc=0
+    rm -rf "$W"; mkdir -p "$W/spool"
+    write_splunk_family_stub "$W"
+
+    # (1) mixed-family snapshot fixture: rename (compact) + verify rows (spaced)
+    cat > "$W/spool/oneshot_snapshot.ndjson" <<'EOF'
+{"time":1,"host":"h","index":"bucket_roller_snapshot","source":"bucket-roller","sourcetype":"bucket_roller:snapshot","event":{"run_id":"t101","action":"snapshot_rename","event_key":"t101:1:snapshot_rename"}}
+{"time": 1, "host": "h", "index": "bucket_roller_snapshot", "source": "bucket-roller", "sourcetype": "bucket_roller:verify_placement", "event": {"run_id": "t101", "event_key": "t101:2:verify_placement"}}
+{"time": 1, "host": "h", "index": "bucket_roller_snapshot", "source": "bucket-roller", "sourcetype": "bucket_roller:verify_count", "event": {"run_id": "t101", "event_key": "t101:3:verify_count"}}
+EOF
+
+    t101_drain() {
+        oneshot_spool_drain "$W/spool/oneshot_snapshot.ndjson" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
+    }
+    run_defect_o_env "$W" t101_drain || { printf '  mixed-family drain failed\n' >&2; return 1; }
+
+    # each row POSTed with ITS OWN family (not the fixed :snapshot parameter)
+    grep -qxF 'CALL bucket_roller_snapshot|bucket_roller:snapshot|t101:1:snapshot_rename' "$W/transport.log" \
+        || { printf '  rename row lost its own family\n' >&2; return 1; }
+    grep -qxF 'CALL bucket_roller_snapshot|bucket_roller:verify_placement|t101:2:verify_placement' "$W/transport.log" \
+        || { printf '  verify_placement row POSTed under the WRONG (fixed) family\n' >&2; return 1; }
+    grep -qxF 'CALL bucket_roller_snapshot|bucket_roller:verify_count|t101:3:verify_count' "$W/transport.log" \
+        || { printf '  verify_count row POSTed under the WRONG (fixed) family\n' >&2; return 1; }
+    # per-family read-back: each family searched ONCE, with its OWN key only -
+    # the old first-row code searched ALL keys under :snapshot (first row's
+    # family) and the family-aware stub could never confirm verify keys there.
+    [[ "$(grep -cxF 'SEARCH bucket_roller_snapshot|bucket_roller:snapshot' "$W/confirm.log")" == "1" ]] \
+        || { printf '  :snapshot family not searched exactly once\n' >&2; return 1; }
+    [[ "$(grep -cxF 'SEARCH bucket_roller_snapshot|bucket_roller:verify_placement' "$W/confirm.log")" == "1" ]] \
+        || { printf '  verify_placement family not searched exactly once\n' >&2; return 1; }
+    [[ "$(grep -cxF 'SEARCH bucket_roller_snapshot|bucket_roller:verify_count' "$W/confirm.log")" == "1" ]] \
+        || { printf '  verify_count family not searched exactly once\n' >&2; return 1; }
+    if ! { grep -qxF 'HIT t101:1:snapshot_rename' "$W/confirm.log" \
+        && grep -qxF 'HIT t101:2:verify_placement' "$W/confirm.log" \
+        && grep -qxF 'HIT t101:3:verify_count' "$W/confirm.log"; }; then
+        printf '  a verify key was never confirmed under its own family\n' >&2; return 1
+    fi
+    # all confirmed -> file truncated EMPTY (spaced rows included: the spool
+    # filter is spacing-tolerant) + honest DELIVERED_COUNT
+    [[ ! -s "$W/spool/oneshot_snapshot.ndjson" ]] \
+        || { printf '  confirmed lines left the spool (truncate broken):\n%s\n' "$(cat "$W/spool/oneshot_snapshot.ndjson")" >&2; return 1; }
+    grep -Eq '3 event\(s\) re-delivered per-record AND read-back confirmed' "$W/run.log" \
+        || { printf '  drained-spool INFO missing/wrong\n' >&2; return 1; }
+
+    # (2) field-less row -> the function PARAMETERS are the per-row fallback
+    cat > "$W/spool/oneshot_snapshot.ndjson" <<'EOF'
+{"time":1,"host":"h","event":{"run_id":"t101f","event_key":"t101f:1:nofields"}}
+EOF
+    : > "$W/transport.log"; : > "$W/confirm.log"
+    t101_drain2() { oneshot_spool_drain "$W/spool/oneshot_snapshot.ndjson" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"; }
+    run_defect_o_env "$W" t101_drain2 || { printf '  fallback-field drain failed\n' >&2; return 1; }
+    grep -qxF 'CALL bucket_roller_snapshot|bucket_roller:snapshot|t101f:1:nofields' "$W/transport.log" \
+        || { printf '  field-less row did not fall back to the function parameters\n' >&2; return 1; }
+    # honest: the fallback family (:snapshot) is where it POSTed, but the
+    # confirm grouping of a field-less row uses the DOCUMENTED defaults - the
+    # family-aware stub cannot confirm it there -> the row STAYS (never fake).
+    [[ "$(grep -c 'event_key' "$W/spool/oneshot_snapshot.ndjson")" == "1" ]] \
+        || { printf '  unconfirmable row was dropped (durability broken)\n' >&2; return 1; }
+    return 0
+}
+
+run_test "101. v3.1.0 DEFECT O fix: oneshot_spool_drain re-POSTs EACH row with ITS OWN index/sourcetype (parameters = per-ROW fallbacks only) - mixed-family snapshot fixture (compact :snapshot rename row + spaced :verify_placement/:verify_count rows, live p1 probe-28 shape): per-row POST family, per-family read-back grouping (no verify key under the first row's family / under :snapshot), all confirmed -> truncated EMPTY incl. spaced rows, field-less row falls back to the parameters" test_drain_multifamily_v310
+
+# ----------------------------------------------------------------------------
+# Test 102: v3.1.0 DEFECT O regression - the file's FIRST event_key row is a
+# verify_placement row while the OTHER rows sit under :snapshot. The OLD
+# first-row derivation ("single-family by construction") searched EVERY key
+# under verify_placement: the rename keys could never confirm there (the
+# family-aware stub mirrors live p1: probe 27 - 0 confirmed FOREVER, same 9
+# keys across passes). Pins that the per-group confirm finds each key under
+# its OWN family instead, so this cannot happen. FAILS against pre-fix code.
+# ----------------------------------------------------------------------------
+test_drain_firstrow_mismatch_v310() {
+    local W="$TMPDIR_TEST/t102" rc=0
+    rm -rf "$W"; mkdir -p "$W/spool"
+    write_splunk_family_stub "$W"
+
+    # FIRST event_key row = verify_placement (spaced); the rest = :snapshot
+    cat > "$W/spool/oneshot_snapshot.ndjson" <<'EOF'
+{"time": 1, "host": "h", "index": "bucket_roller_snapshot", "source": "bucket-roller", "sourcetype": "bucket_roller:verify_placement", "event": {"run_id": "t102", "event_key": "t102:1:verify_placement"}}
+{"time":1,"host":"h","index":"bucket_roller_snapshot","source":"bucket-roller","sourcetype":"bucket_roller:snapshot","event":{"run_id":"t102","action":"snapshot_rename","event_key":"t102:2:snapshot_rename"}}
+{"time":1,"host":"h","index":"bucket_roller_snapshot","source":"bucket-roller","sourcetype":"bucket_roller:snapshot","event":{"run_id":"t102","action":"snapshot_rename","event_key":"t102:3:snapshot_rename"}}
+EOF
+
+    t102_drain() {
+        oneshot_spool_drain "$W/spool/oneshot_snapshot.ndjson" "$SNAPSHOT_INDEX" "bucket_roller:snapshot"
+    }
+    run_defect_o_env "$W" t102_drain || { printf '  mismatch drain failed\n' >&2; return 1; }
+
+    # the old first-row behaviour is IMPOSSIBLE: no verify-family search may
+    # carry a :snapshot key, and the :snapshot family MUST be searched with
+    # both rename keys (the old code never searched it at all).
+    grep -qxF 'HIT t102:2:snapshot_rename' "$W/confirm.log" \
+        || { printf '  a :snapshot key was never confirmed\n' >&2; return 1; }
+    if awk '/^SEARCH /{fam=$2} /^HIT /{if (fam ~ /verify/ && $2 ~ /snapshot_rename/) bad=1} END{exit bad?1:0}' "$W/confirm.log"; then
+        :
+    else
+        printf '  a :snapshot key was searched under the verify family (old first-row bug)\n' >&2; return 1
+    fi
+    [[ "$(grep -cxF 'SEARCH bucket_roller_snapshot|bucket_roller:snapshot' "$W/confirm.log")" == "1" ]] \
+        || { printf '  the :snapshot family was never searched (old first-row bug)\n' >&2; return 1; }
+    if ! { grep -qxF 'HIT t102:1:verify_placement' "$W/confirm.log" \
+        && grep -qxF 'HIT t102:2:snapshot_rename' "$W/confirm.log" \
+        && grep -qxF 'HIT t102:3:snapshot_rename' "$W/confirm.log"; }; then
+        printf '  not every key confirmed under its own family\n' >&2; return 1
+    fi
+    [[ ! -s "$W/spool/oneshot_snapshot.ndjson" ]] \
+        || { printf '  confirmed lines left the spool:\n%s\n' "$(cat "$W/spool/oneshot_snapshot.ndjson")" >&2; return 1; }
+    return 0
+}
+
+run_test "102. v3.1.0 DEFECT O regression: first event_key row is :verify_placement while the others are :snapshot - per-group confirm finds each key under its OWN family (the old first-row code searched all under verify_placement -> 0 confirmed FOREVER, live p1 probe 27); no :snapshot key is ever searched under the verify family" test_drain_firstrow_mismatch_v310
+
+# ----------------------------------------------------------------------------
+# Test 103: v3.1.0 DEFECT O-2 - the drain confirm gained the bounded retry
+# the in-run path has (CONFIRM_RETRIES idiom; ingest lag: the LAST-POSTed
+# rows may not be searchable yet). Pins: attempts are BOUNDED (a failing
+# confirm stops at CONFIRM_RETRIES, never beyond), truncation happens ONLY
+# after a confirmation lands (lag phase: fail x2 then succeed -> confirmed,
+# truncated; dead phase: always fail -> kept, attempts == CONFIRM_RETRIES),
+# and retries/sleep are env-overridable (BUCKET_ROLLER_CONFIRM_RETRIES /
+# BUCKET_ROLLER_CONFIRM_RETRY_DELAY - this test runs with delay 0).
+# ----------------------------------------------------------------------------
+test_drain_confirm_retry_v310() {
+    local W="$TMPDIR_TEST/t103" rc=0
+    rm -rf "$W"; mkdir -p "$W/spool"
+    write_splunk_family_stub "$W"
+    printf '{"time":1,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t103","action":"guid_append","event_key":"t103:1:guid_append"}}\n' > "$W/spool/oneshot.ndjson"
+    t103_drain() { oneshot_spool_drain; }
+
+    # (1) lag phase: the first TWO confirm attempts find nothing (warm-up
+    # lag), the third succeeds -> bounded attempts observed (3 SEARCH lines,
+    # == CONFIRM_RETRIES), truncation only after the confirmation.
+    CONFIRM_RETRIES=3; CONFIRM_RETRY_DELAY=0; BR_FAIL_PHASE=2
+    run_defect_o_env "$W" t103_drain || { printf '  lag-phase drain failed\n' >&2; return 1; }
+    [[ "$(grep -cxF 'SEARCH bucket_roller|bucket_roller:cli' "$W/confirm.log")" == "3" ]] \
+        || { printf '  want 3 bounded attempts, saw %s\n' "$(grep -cxF 'SEARCH bucket_roller|bucket_roller:cli' "$W/confirm.log")" >&2; return 1; }
+    grep -qxF 'HIT t103:1:guid_append' "$W/confirm.log" \
+        || { printf '  lag-phase key never confirmed\n' >&2; return 1; }
+    [[ ! -s "$W/spool/oneshot.ndjson" ]] \
+        || { printf '  confirmed line did not leave the spool\n' >&2; return 1; }
+
+    # (2) dead phase: confirm NEVER succeeds -> attempts stop exactly at
+    # CONFIRM_RETRIES (2 here), the row STAYS (truncation is never fabricated)
+    printf '{"time":1,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t103b","action":"guid_append","event_key":"t103b:1:guid_append"}}\n' > "$W/spool/oneshot.ndjson"
+    CONFIRM_RETRIES=2; CONFIRM_RETRY_DELAY=0; BR_FAIL_PHASE=99
+    run_defect_o_env "$W" t103_drain || { printf '  dead-phase drain failed rc\n' >&2; return 1; }
+    [[ "$(grep -cxF 'SEARCH bucket_roller|bucket_roller:cli' "$W/confirm.log")" == "2" ]] \
+        || { printf '  attempts not bounded at CONFIRM_RETRIES=2, saw %s\n' "$(grep -cxF 'SEARCH bucket_roller|bucket_roller:cli' "$W/confirm.log")" >&2; return 1; }
+    [[ "$(grep -c 'event_key' "$W/spool/oneshot.ndjson")" == "1" ]] \
+        || { printf '  unconfirmed line was DROPPED (fabricated truncation)\n' >&2; return 1; }
+    return 0
+}
+
+run_test "103. v3.1.0 DEFECT O-2: drain confirm bounded retry (CONFIRM_RETRIES idiom, env-overridable retries+sleep) - lag phase (fail x2 then land) confirms within the bound and truncates ONLY after confirmation; dead phase stops at exactly CONFIRM_RETRIES attempts and KEEPS the row (never fabricated)" test_drain_confirm_retry_v310
+
+# ----------------------------------------------------------------------------
+# Test 104: v3.1.0 DEFECT O diagnostics pin - pre-event_key LEGACY rows
+# (v3.0.x era): semantics UNCHANGED by design (a product decision is pending
+# with the user). Pins the CURRENT behaviour exactly: the keyless row IS
+# re-POSTed (delivery spirit kept), it NEVER enters posted_keys (so it is
+# never confirmed), it STAYS in the spool after the drain (re-POST duplicates
+# every drain - tolerated until the decision), and ONE honest per-drain WARN
+# names the count. FAILS if the future decision round changes the semantics
+# without updating this pin deliberately.
+# ----------------------------------------------------------------------------
+test_drain_keyless_pin_v310() {
+    local W="$TMPDIR_TEST/t104" rc=0
+    rm -rf "$W"; mkdir -p "$W/spool"
+    write_splunk_family_stub "$W"
+    # one keyed row + one v3.0.x-era keyless legacy row (no event_key at all)
+    cat > "$W/spool/oneshot.ndjson" <<'EOF'
+{"time":1,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t104","action":"guid_append","index":"main","bucket":"","guid":"","event_key":"t104:1:guid_append","message":"keyed"}}
+{"time":1,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t104","level":"INFO","action":"guid_append","index":"main","bucket":"","guid":"","message":"legacy row, no event_key"}}
+EOF
+
+    t104_drain() { oneshot_spool_drain; }
+    run_defect_o_env "$W" t104_drain || { printf '  keyless drain failed\n' >&2; return 1; }
+
+    # BOTH rows re-POSTed (delivery spirit unchanged)
+    [[ "$(grep -c '^CALL ' "$W/transport.log")" == "2" ]] \
+        || { printf '  want 2 re-POSTs (keyed + keyless), saw %s\n' "$(grep -c '^CALL ' "$W/transport.log")" >&2; return 1; }
+    # the keyless row NEVER entered posted_keys: only the keyed one confirmed
+    # (a key can appear twice in the search text - or_chain + where clause -
+    # so count DISTINCT hits)
+    [[ "$(grep '^HIT ' "$W/confirm.log" | sort -u | wc -l)" == "1" ]] \
+        || { printf '  keyless row leaked into the confirm keys\n' >&2; return 1; }
+    # the keyless row STAYS in the spool; the keyed row left (filter) - count
+    # JSON event_key FIELDS only (the legacy message text must not confuse it)
+    [[ "$(grep -c '"event_key"' "$W/spool/oneshot.ndjson")" == "0" ]] \
+        || { printf '  keyed row did not leave the spool\n' >&2; return 1; }
+    [[ "$(grep -c 'legacy row, no event_key' "$W/spool/oneshot.ndjson")" == "1" ]] \
+        || { printf '  keyless legacy row was DROPPED (semantics changed without the decision)\n' >&2; return 1; }
+    # ONE honest per-drain WARN naming the count of unconfirmable keyless rows
+    [[ "$(grep -c 'NO event_key' "$W/run.log")" == "1" ]] \
+        || { printf '  keyless diagnostics WARN missing/not once\n' >&2; return 1; }
+    grep -Eq '1 row\(s\) carry NO event_key' "$W/run.log" \
+        || { printf '  keyless WARN does not name the count\n' >&2; return 1; }
+    # honest tally: delivered=1 (confirmed only), kept=1
+    grep -Eq 'spool partially drained: 1/2' "$W/run.log" \
+        || { printf '  partial-drain accounting not honest:\n%s\n' "$(cat "$W/run.log")" >&2; return 1; }
+    return 0
+}
+
+run_test "104. v3.1.0 DEFECT O diagnostics pin (semantics UNCHANGED - pending product decision): pre-event_key legacy rows are re-POSTed, never enter posted_keys, stay in the spool after the drain, and ONE per-drain WARN names the unconfirmable count" test_drain_keyless_pin_v310
+
+# ----------------------------------------------------------------------------
+# Test 105: v3.1.0 DEFECT O + F-SOURCETYPE - the spacing-tolerant parse is
+# the SINGLE source for the drain family AND the confirm grouping:
+# (1) json_field_first extracts index/sourcetype/event_key from BOTH compact
+# build_hec_json envelopes AND spaced json.dumps envelopes (first occurrence
+# wins; empty when absent); (2) confirm_spool_lines groups a mixed-spacing
+# file's keys into their OWN families (one search per family, both keys
+# confirmed, file truncated) - the grouping never collapses on a spaced row.
+# ----------------------------------------------------------------------------
+test_drain_spacing_parse_v310() {
+    local W="$TMPDIR_TEST/t105" rc=0
+    rm -rf "$W"; mkdir -p "$W/spool"
+
+    t105_body() {
+        # (1) json_field_first: both spacings, first-occurrence, absent-empty
+        local compact='{"time":1,"host":"h","index":"bucket_roller","source":"s","sourcetype":"bucket_roller:cli","event":{"run_id":"r","event_key":"r:1:a"}}'
+        local spaced='{"time": 1, "host": "h", "index": "bucket_roller_snapshot", "source": "s", "sourcetype": "bucket_roller:verify_count", "event": {"run_id": "r", "event_key": "r:2:b"}}'
+        [[ "$(json_field_first "$compact" index)" == "bucket_roller" ]] || return 1
+        [[ "$(json_field_first "$compact" sourcetype)" == "bucket_roller:cli" ]] || return 1
+        [[ "$(json_field_first "$compact" event_key)" == "r:1:a" ]] || return 1
+        [[ "$(json_field_first "$spaced" index)" == "bucket_roller_snapshot" ]] || return 1
+        [[ "$(json_field_first "$spaced" sourcetype)" == "bucket_roller:verify_count" ]] || return 1
+        [[ "$(json_field_first "$spaced" event_key)" == "r:2:b" ]] || return 1
+        # first occurrence wins (top-level index over the event{} one)
+        [[ "$(json_field_first '{"index":"outer","event":{"index":"inner"}}' index)" == "outer" ]] || return 1
+        [[ -z "$(json_field_first "$compact" no_such_field)" ]] || return 1
+        # (2) confirm grouping over a MIXED-SPACING file: pre-seed the LANDED
+        # registry (the POSTs happened in test 101's shape), then group.
+        printf 'CALL bucket_roller_snapshot|bucket_roller:verify_count|t105:1\n' > "$BR_TRANSPORT_LOG"
+        printf 'CALL bucket_roller|bucket_roller:cli|t105:2\n' >> "$BR_TRANSPORT_LOG"
+        cat > "$W/spool/oneshot.ndjson" <<'EOF'
+{"time": 1, "host": "h", "index": "bucket_roller_snapshot", "source": "bucket-roller", "sourcetype": "bucket_roller:verify_count", "event": {"run_id": "t105", "event_key": "t105:1"}}
+{"time":1,"host":"h","index":"bucket_roller","source":"bucket-roller","sourcetype":"bucket_roller:cli","event":{"run_id":"t105","event_key":"t105:2"}}
+EOF
+        local confirmed
+        confirmed="$(confirm_spool_lines "$W/spool/oneshot.ndjson" "t105:1" "t105:2")" || return 1
+        [[ "$confirmed" == "2" ]] || return 1
+        [[ ! -s "$W/spool/oneshot.ndjson" ]] || return 1
+        # one search per family - the spaced row's family never collapsed to '{'
+        grep -qxF 'SEARCH bucket_roller_snapshot|bucket_roller:verify_count' "$BR_CONFIRM_LOG" || return 1
+        grep -qxF 'SEARCH bucket_roller|bucket_roller:cli' "$BR_CONFIRM_LOG" || return 1
+        grep -qxF 'HIT t105:1' "$BR_CONFIRM_LOG" || return 1
+        grep -qxF 'HIT t105:2' "$BR_CONFIRM_LOG" || return 1
+        return 0
+    }
+    run_defect_o_env "$W" t105_body || { printf '  spacing-parse test failed\n' >&2; return 1; }
+    return 0
+}
+
+run_test "105. v3.1.0 DEFECT O + F-SOURCETYPE: spacing-tolerant parse drives BOTH the drain family and the confirm grouping - json_field_first handles compact AND spaced envelopes (first-occurrence wins, absent=empty); confirm_spool_lines groups a mixed-spacing file into its own families (one search per family, never '{'), both keys confirmed, file truncated" test_drain_spacing_parse_v310
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then
