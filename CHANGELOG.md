@@ -375,11 +375,13 @@ Management Record per run, and restart-lifecycle visibility.
   `BUCKET_ROLLER_CONFIRM_RETRIES` / `BUCKET_ROLLER_CONFIRM_RETRY_DELAY`) -
   truncation stays driven ONLY by confirmed keys. Also: `spool_filter_out_keys`
   now matches BOTH JSON spacings (a confirmed SPACED verify row could never
-  leave the spool before). Keyless-legacy pinning: pre-event_key rows (v3.0.x
-  era) keep their CURRENT semantics unchanged - re-POSTed, never confirmable,
-  re-POST duplicates every drain - with a new honest per-drain WARN naming the
-  count (a product decision on those rows is PENDING with the user; test 104
-  pins the behavior so that round changes it deliberately). `hec_spool_drain`
+  leave the spool before). Keyless-legacy rows - DECIDED 2026-12-15 (option
+  c): documented as a KNOWN LIMITATION rather than pending: pre-event_key
+  rows (v3.0.x era) keep their CURRENT semantics - re-POSTed, never
+  confirmable, kept in spool with one honest per-drain WARN naming the count;
+  fresh installs are unaffected (empty spool), only a v3.0.x->v3.1.0 upgrade
+  performed with pending spool records is affected, and test 104 pins the
+  current semantics. `hec_spool_drain`
   shares `confirm_spool_lines`, so the grouping fix applies there too (HEC
   payloads carry per-event index/sourcetype natively). Tests 101-105 pin:
   per-row POST family + per-family grouping on the live mixed-family fixture
