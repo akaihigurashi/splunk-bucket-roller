@@ -1338,7 +1338,14 @@ def _join_verify(reg_rows, ver_rows):
             # first peer (v3.0.9 F1 lesson runs the OTHER way here) - read the
             # raw field and normalize list/str/None explicitly.
             "peers_found": _mv(pl.get("peers_found")) if pl else None,
-            "note": _pick(pl, "note") or _pick(ct, "note") or _pick(vd, "note"),
+            # v3.2.1 note precedence: VERDICT leg first. On member nodes the
+            # ack-mode placement note ("cluster master acknowledged bucket; ...")
+            # is ALWAYS present, so ack-first masked the verdict leg's honesty
+            # notes (br_verify LEGACY_SCOPE_NOTE / mismatch alarms): legacy pills
+            # stayed dead and _run_verify_summary saw only ack text. Match rows
+            # carry vd.note="" (falsy) -> falls through to ct/pl, ack context
+            # still shows; rows without a verdict record fall back as before.
+            "note": _pick(vd, "note") or _pick(ct, "note") or _pick(pl, "note"),
             # member-mode placement fields (None on master-mode records -
             # the UI branches on cluster_ack != null, never on a guess)
             "cluster_ack": cluster_ack,

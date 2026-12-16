@@ -10742,6 +10742,72 @@ PYEOF
 
 run_test "159. v3.2.0 census title parsing + releases mirror lockstep: parse_title mirrors the stanza component extraction (full title -> upper guid; short title -> honest None guid, never invented; empty/missing index -> None = skipped+counted); savedsearches.conf + br-cluster-guard.sh + br_census.py byte-identical across source / releases/classic / releases/webapp" test_census_title_parse_and_mirrors_v320
 
+# ----------------------------------------------------------------------------
+# v3.2.1: verify-note merge precedence (p1 clicktest finding 2026-12-16):
+# _join_verify merged proof notes ack-FIRST, so the member-node ack-mode
+# placement note ("cluster master acknowledged bucket; ...") is ALWAYS present
+# and ALWAYS masked the verdict leg's honesty notes - proofs.js legacy pills
+# stayed dead on member nodes and run_verify reported not_measured instead of
+# legacy_pending. Verdict leg now wins; match rows (vd.note="") fall through
+# to the ack context; rows without a verdict record fall back as before.
+# ----------------------------------------------------------------------------
+
+test_v321_note_merge_precedence() {
+    python3 - "$APP_DIR/bin/br_api.py" "$APP_DIR/bin/br_verify.py" <<'PYEOF' || return 1
+import importlib.util, sys
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+ba = load("br_api", sys.argv[1]); bv = load("br_verify", sys.argv[2])
+LEGACY = bv.LEGACY_SCOPE_NOTE   # the REAL note text - matching must survive it
+ACK = ("cluster master acknowledged bucket; per-indexer replica count is only "
+       "measurable on the master node (see README placement section)")
+
+reg = [{"run_id": "r160", "index": "main", "bucket_old": "db_300_90_1",
+        "bucket_new": "db_300_90_1_GUID160", "earliest": "90", "latest": "150",
+        "pre_count": "4", "guid": "guid160", "_time": "1"}]
+
+def rows(bn, vd_note):
+    # member-node shape: ack placement note present on EVERY row-set
+    return [
+        {"sourcetype": "bucket_roller:verify_verdict", "bucket_new": bn,
+         "pre": "4", "post": "1", "delta": "-3", "verdict": "pending",
+         "note": vd_note, "_time": "1797400000"},
+        {"sourcetype": "bucket_roller:verify_count", "bucket_new": bn,
+         "post_count": "1", "_time": "1797400001"},
+        {"sourcetype": "bucket_roller:verify_placement", "bucket_new": bn,
+         "cluster_ack": "true", "search_state": "Searchable", "status": "Complete",
+         "note": ACK, "_time": "1797400002"},
+    ]
+
+BN = "db_300_90_1_GUID160"
+# (1) the SUPERSEDED-SCOPE honesty note WINS over the ack note (the bug:
+#     ack-first masked it -> legacy pills dead on member nodes) ...
+recs = ba._join_verify(reg, rows(BN, LEGACY))
+assert recs[0]["note"] == LEGACY, recs[0]["note"]
+# ... and the run-history consequence: legacy_pending counts it, not 0
+s = ba._run_verify_summary([dict(recs[0], run_id="r160")])
+assert s["r160"]["legacy_pending"] == 1 and s["r160"]["not_measured"] == 0, s["r160"]
+
+# (2) match row: vd.note="" (falsy) -> falls through to the ack context
+recs = ba._join_verify(reg, rows(BN, ""))
+assert recs[0]["note"] == ACK, recs[0]["note"]
+
+# (3) no verdict record at all -> falls back to the placement note as before
+recs = ba._join_verify(reg, [r for r in rows(BN, LEGACY)
+                             if r["sourcetype"] != "bucket_roller:verify_verdict"])
+assert recs[0]["note"] == ACK, recs[0]["note"]
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "160. v3.2.1 verify-note merge precedence (_join_verify): verdict leg WINS over placement/ack notes - the member-node ack note never masks the SUPERSEDED-SCOPE honesty note (run-history consequence pinned too: legacy_pending=1 / not_measured=0), match rows (vd.note='') fall through to the ack context, rows without a verdict record fall back to the placement note as before (p1 clicktest finding 2026-12-16)" test_v321_note_merge_precedence
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then
