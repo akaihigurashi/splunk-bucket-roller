@@ -1,5 +1,19 @@
 # Changelog
 
+## v3.2.0
+
+**CM census (owner hard requirement 3, 2026-12-16).** Suite 153/153 - tests
+150-159 added (role gating both directions, stanza↔br_census lockstep, scope
+decision + title-parsing honesty, never-fabricate idioms, releases mirror
+lockstep). Merges fix/v320-census onto the v3.1.3 line.
+
+* v3.2.0: CM census — measured ≥2-indexer placement proof (owner hard
+  requirement 3): role-gated `[bucket_roller_census]` stanza (CM-only, local
+  `master/buckets` REST, */10, collect → `bucket_roller_snapshot` as
+  `bucket_roller:census_placement`) + `bin/br_census.py` with documented EMIT
+  seam (owner decision 2026-12-16: indexes only, no HEC — rows land CM-local
+  by design; the requirement-3 proof is searched on the CM at audit time).
+
 ## v3.1.3
 
 **Fix round (owner-visible complaints, 2026-12-16).** Developed as "v3.2.0
