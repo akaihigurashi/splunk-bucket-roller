@@ -34,10 +34,25 @@
     return '<span class="chip warn" title="the indexes are unreachable - proofs are index-only by construction; nothing is fabricated while they are down">INDEX UNREACHABLE</span>';
   }
 
+  // v3.1.3 legacy-scope delta suppression (owner: "delta=-1/-3 on pending rows
+  // looks like data loss"): a pre-v3.1.2 registration stored the CO-RANGE SUM
+  // as pre_count, so the per-dir post minus it is a SCOPE ARTIFACT (br_verify
+  // LEGACY_SCOPE_NOTE). Match the note robustly (case-insensitive substring
+  // "superseded scope") and render "n/a · legacy scope" instead of any number.
+  // Match / mismatch / other-pending rendering is UNCHANGED.
+  function isLegacyScope(r) {
+    return String((r && r.note) || "").toLowerCase().indexOf("superseded scope") >= 0;
+  }
+
   function verdictPill(r) {
     if (r.verdict === "match") return '<span class="chip ok">match · Δ' + (r.delta == null ? "?" : r.delta) + '</span>';
     if (r.verdict === "mismatch") return '<span class="chip err">MISMATCH · Δ' + (r.delta == null ? "?" : r.delta) + '</span>';
-    if (r.verdict === "pending") return '<span class="chip warn">pending</span>';
+    if (r.verdict === "pending") {
+      if (isLegacyScope(r)) {
+        return '<span class="chip warn" title="' + window.BR.esc(r.note || "") + '">pending · n/a · legacy scope</span>';
+      }
+      return '<span class="chip warn">pending</span>';
+    }
     return '<span class="chip warn">not yet measured</span>';
   }
 

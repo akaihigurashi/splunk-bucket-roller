@@ -81,6 +81,24 @@
 
   function gb(bytes) { return ((Number(bytes) || 0) / 1e9).toFixed(1); }
 
+  // v3.1.3 volume auto-scaling (owner: "always 0.0 GB" was a lie below ~50 MB):
+  // B below 1 KB · X.X KB below 1 MB · X.X MB below 1 GB · X.X GB above.
+  // SI (1000-based, same family as gb()'s 1e9) and LOCALE-STABLE: toFixed is
+  // always "."-decimal, never toLocaleString (which drifts by browser locale).
+  // Non-numeric/negative-coerced input reads "0 B" - unavailable != a number.
+  function vol(bytes) {
+    var b = Number(bytes);
+    if (!isFinite(b)) b = 0;
+    var neg = b < 0;
+    b = Math.abs(b);
+    var s;
+    if (b < 1e3) s = Math.round(b) + " B";
+    else if (b < 1e6) s = (b / 1e3).toFixed(1) + " KB";
+    else if (b < 1e9) s = (b / 1e6).toFixed(1) + " MB";
+    else s = (b / 1e9).toFixed(1) + " GB";
+    return (neg ? "-" : "") + s;
+  }
+
   function sums(indexes) {
     var s = { legacyDb: 0, legacyCold: 0, migrated: 0, pendingBytes: 0, migratedBytes: 0 };
     indexes.forEach(function (r) {
@@ -95,5 +113,5 @@
     return s;
   }
 
-  window.BRData = { api: api, post: post, gb: gb, sums: sums, endpoint: ENDPOINT };
+  window.BRData = { api: api, post: post, gb: gb, vol: vol, sums: sums, endpoint: ENDPOINT };
 })();

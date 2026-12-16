@@ -29,7 +29,7 @@
   function selStats(s, selIdxs) {
     var bk = 0, by = 0;
     selIdxs.forEach(function (i) { bk += Number(s.indexes[i][1]) || 0; by += Number(s.indexes[i][2]) || 0; });
-    return { n: selIdxs.length, buckets: bk, gbText: D.gb(by) };
+    return { n: selIdxs.length, buckets: bk, gbText: D.vol(by) };
   }
 
   window.BRScreens = window.BRScreens || {};
@@ -97,7 +97,7 @@
         s.indexes.forEach(function (ix, i) {
           var r = document.createElement("div"); r.className = "row";
           r.innerHTML = '<label><input type="checkbox" data-i="' + i + '" aria-label="' + window.BR.esc(ix[0]) + '"></label>' +
-            '<span class="nm">' + window.BR.esc(ix[0]) + '</span><span class="lg">' + ix[1] + ' legacy</span><span class="gb">' + D.gb(ix[2]) + ' GB</span>' +
+            '<span class="nm">' + window.BR.esc(ix[0]) + '</span><span class="lg">' + ix[1] + ' legacy</span><span class="gb">' + D.vol(ix[2]) + '</span>' +
             '<span class="tag chip ' + ix[3] + '">' + window.BR.esc(ix[4]) + '</span>';
           rows.appendChild(r);
         });
@@ -111,12 +111,12 @@
         var sel = cbs.filter(function (c) { return c.checked; });
         var st = selStats(s, sel.map(function (c) { return +c.dataset.i; }));
         var n = st.n;
-        qbtn.textContent = n ? "Queue selected (" + n + ") — " + st.gbText + " GB" : "Queue selected (0)";
+        qbtn.textContent = n ? "Queue selected (" + n + ") — " + st.gbText : "Queue selected (0)";
         qbtn.disabled = !n;
         // O1 (§6.9): dry/test disable with 0 selection too - an enabled button
         // that would queue "(0)" is an honest no-op waiting to confuse.
         dry.disabled = !n; test.disabled = !n;
-        selsum.innerHTML = n ? "<b>" + n + "</b> index" + (n > 1 ? "es" : "") + " · <b>" + st.buckets + "</b> buckets · <b>" + st.gbText + " GB</b> pending"
+        selsum.innerHTML = n ? "<b>" + n + "</b> index" + (n > 1 ? "es" : "") + " · <b>" + st.buckets + "</b> buckets · <b>" + st.gbText + "</b> pending"
           : "no indexes selected — tick rows in the scanned-index table";
         all.checked = n === cbs.length; all.indeterminate = n > 0 && n < cbs.length;
       }

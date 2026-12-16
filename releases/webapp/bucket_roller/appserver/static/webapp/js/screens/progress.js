@@ -25,7 +25,7 @@
         // ever shown; the poll below keeps it current in place).
         '<div><div class="num">' + Number(s.pct).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + '%</div>' +
         '<div class="cap">of volume migrated</div>' +
-        '<div class="sub">' + s.movedGb + ' GB of ' + s.totalGb + ' GB crossed over.<br>' + s.migrated + ' of ' + s.total + ' legacy buckets verified in colddb/.</div></div></div>' +
+        '<div class="sub">' + s.movedGb + ' of ' + s.totalGb + ' crossed over.<br>' + s.migrated + ' of ' + s.total + ' legacy buckets verified in colddb/.</div></div></div>' +
         '<style>@keyframes gsweep{from{stroke-dashoffset:527.8}to{stroke-dashoffset:' + off + '}}</style>' +
         '<div style="margin-top:18px">' +
         // m6 (v2.9.4) copy honesty: these counts come from the FILESYSTEM scan
@@ -35,11 +35,11 @@
         // redundant third column is gone rather than implied-verified.
         '<div class="kv"><span class="k">verdict</span><span class="v">filesystem scan — complete once GUID-suffixed in colddb/</span></div>' +
         '<div class="kv"><span class="k">total / migrated</span><span class="v">' + s.total + ' · ' + s.migrated + '</span></div>' +
-        '<div class="kv"><span class="k">pending</span><span class="v warnv">' + s.pending + ' buckets · ' + s.remainGb + ' GB remaining</span></div>' +
+        '<div class="kv"><span class="k">pending</span><span class="v warnv">' + s.pending + ' buckets · ' + s.remainGb + ' remaining</span></div>' +
         '<div class="hint" style="margin-top:8px">counts are the db/ vs colddb/ filesystem scan; peer replication is NOT queried from the webapp — expected_peers 1, the standalone honest default</div></div></section>' +
         '<section class="panel" style="animation-delay:.15s"><div class="ph"><h2>Pending volume</h2><span class="sub">remaining in db/</span></div>' +
         '<div class="meter"><i style="width:' + s.pct + '%"></i></div>' +
-        '<div class="mlab"><span>0 GB</span><span>' + s.pct + '% moved · ' + s.remainGb + ' GB remain · ' + s.pending + ' buckets</span><span>' + s.totalGb + ' GB</span></div></section>' +
+        '<div class="mlab"><span>' + D.vol(0) + '</span><span>' + s.pct + '% moved · ' + s.remainGb + ' remain · ' + s.pending + ' buckets</span><span>' + s.totalGb + '</span></div></section>' +
         '</div><div class="col">' +
         '<section class="panel" style="animation-delay:.1s"><div class="ph"><h2>In-flight bucket</h2><span class="sub">last rename in the log tail</span></div>' +
         '<div class="kv"><span class="k">bucket</span><span class="v">' + window.BR.esc(s.inflight.bucket) + '</span></div>' +
@@ -72,7 +72,7 @@
           if (nums.length) nums[0].textContent = s2.pct + "%";
           var subs = root.querySelectorAll(".gauge .sub");
           if (subs.length) {
-            subs[0].innerHTML = s2.movedGb + " GB of " + s2.totalGb + " GB crossed over.<br>" +
+            subs[0].innerHTML = s2.movedGb + " of " + s2.totalGb + " crossed over.<br>" +
               s2.migrated + " of " + s2.total + " legacy buckets verified in colddb/.";
           }
           return d2;
@@ -176,8 +176,8 @@
     // substituting the newest run id would misattribute an old rename.
     return {
       pct: Math.round(pct * 10) / 10,
-      movedGb: D.gb(s.migratedBytes), totalGb: D.gb(totalBytes),
-      remainGb: D.gb(s.pendingBytes),
+      movedGb: D.vol(s.migratedBytes), totalGb: D.vol(totalBytes),
+      remainGb: D.vol(s.pendingBytes),
       total: total, migrated: s.migrated,
       pending: pending,
       runId: run,

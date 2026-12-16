@@ -335,6 +335,10 @@ function loadScreen(path, extra) {
       querySelector: () => null, querySelectorAll: () => [] },
     setInterval: () => 0, clearInterval: () => {} }, extra || {});
   ctx.window.BRData = { api: () => Promise.resolve(payload), gb: (b) => (Number(b) / 1e9).toFixed(1),
+    // v3.2.0: faithful replica of the real D.vol (run-tests.sh test 140 pins it)
+    vol: (b) => { b = Number(b); if (!isFinite(b)) b = 0;
+      return b < 1e3 ? Math.round(b) + " B" : b < 1e6 ? (b / 1e3).toFixed(1) + " KB"
+        : b < 1e9 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(1) + " GB"; },
     sums: (ix) => { const s = { legacyDb: 0, legacyCold: 0, migrated: 0, pendingBytes: 0, migratedBytes: 0 };
       (ix || []).forEach((r) => { s.legacyDb += Number(r.legacy_db) || 0; s.legacyCold += Number(r.legacy_colddb) || 0;
         s.migrated += Number(r.migrated) || 0; s.pendingBytes += Number(r.pending_bytes) || 0; s.migratedBytes += Number(r.migrated_bytes) || 0; }); return s; } };
@@ -380,7 +384,11 @@ function loadScreen(path, extra) {
   // re-load with cached payload by overriding api
   const src = fs.readFileSync(process.argv[2], "utf8");
   const ctx = { window: {}, Promise, matchMedia: () => ({ matches: true }), document: { createElement: () => ({ style: {} }) } };
-  ctx.window.BRData = { api: () => Promise.resolve(cached), gb: (b) => (Number(b) / 1e9).toFixed(1), sums: () => ({ legacyDb: 0, legacyCold: 0, migrated: 0, pendingBytes: 0, migratedBytes: 0 }) };
+  ctx.window.BRData = { api: () => Promise.resolve(cached), gb: (b) => (Number(b) / 1e9).toFixed(1),
+    vol: (b) => { b = Number(b); if (!isFinite(b)) b = 0;
+      return b < 1e3 ? Math.round(b) + " B" : b < 1e6 ? (b / 1e3).toFixed(1) + " KB"
+        : b < 1e9 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(1) + " GB"; },
+    sums: () => ({ legacyDb: 0, legacyCold: 0, migrated: 0, pendingBytes: 0, migratedBytes: 0 }) };
   ctx.window.BR = { esc: (s) => String(s) };
   vm.runInNewContext(src, ctx);
   const cs = await ctx.window.BRScreens.history.load();

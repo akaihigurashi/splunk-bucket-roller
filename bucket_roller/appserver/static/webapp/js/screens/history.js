@@ -28,7 +28,7 @@
         '<div class="frow"><button class="pill on" data-f="all">all</button><button class="pill" data-f="ok">ok</button><button class="pill" data-f="warn">warn</button>' +
         '<span class="sp">30-day window · run ids group the log window</span></div>' +
         '<div class="scroll"><table class="runs"><thead><tr><th>time</th><th>run_id</th><th>duration</th><th>buckets</th><th>index</th><th>skipped (run_end)</th><th>mode · status</th><th>events (pre → post)</th></tr></thead><tbody id="tbody"></tbody></table></div>' +
-        '<div class="hint">skipped_indexes=&lt;index&gt;:&lt;reason&gt; token from run_end · zero-legacy picks report nothing_to_migrate · pre-v2.7.1 events show (not recorded) · events column: v3.0.4 PRE/POST audit, Δ 0 = pass, mismatch flagged, unavailable grey · TEST rows are synthetic rehearsals — nothing real was touched · DRY RUN rows are previews — NOTHING changed; REAL rows show the actual renamed count (or the refusal/error in the audit stream)</div></section>' +
+        '<div class="hint">skipped_indexes=&lt;index&gt;:&lt;reason&gt; token from run_end · zero-legacy picks report nothing_to_migrate · pre-v2.7.1 events show (not recorded) · events column: v3.0.4 PRE/POST audit, Δ 0 = pass, mismatch flagged, unavailable grey · v3.1.3 BACKFILLED = settled per-dir verification verdicts joined per run (registry + verify_verdict records), not the run_end token — legacy-scope buckets are counted, never summed · TEST rows are synthetic rehearsals — nothing real was touched · DRY RUN rows are previews — NOTHING changed; REAL rows show the actual renamed count (or the refusal/error in the audit stream)</div></section>' +
         /* v3.0.9 browser-E2E F3: the footer was position:fixed over the scroll
            container and collided with table rows; it flows normally now (the
            .wrap flex column places it under the Runs panel). */
@@ -69,9 +69,15 @@
           // v3.0.9 browser-E2E F4: an uncounted run (no audit record, e.g.
           // pre-v2.7.1) renders "(not recorded)" to match the footnote legend;
           // "—" stays reserved for genuinely N/A cells (e.g. skipped=none).
-          var ea = r[7];
+          // v3.1.3: the settled-verification BACKFILL cell takes precedence
+          // when the run has registered buckets with honest per-dir verdicts
+          // (the run_end token can never prove POST counts - replication had
+          // not settled when the run ended).
+          var bf = backfillCell(s, r);
+          var ea = bf ? null : r[7];
           var eaChip = !ea ? "" : ea.verdict === "pass" ? "ok" : ea.verdict === "mismatch" ? "err" : "warn";
-          var eaTxt = !ea ? '<span class="dim">(not recorded)</span>'
+          var eaTxt = bf ? bf
+            : !ea ? '<span class="dim">(not recorded)</span>'
             : ea.delta == null ? "count unavailable"
             : window.BR.esc(ea.before + " → " + ea.after + " (Δ " + ea.delta + ")");
           // v3.1.0 §6.2: the run_id cell links to the Management Record.
@@ -99,20 +105,58 @@
       window.BRShell.poll(10000, function () {
         return D.api(true).then(function (d2) {
           var s2 = map(d2);
-          var next = JSON.stringify(s2.runs);
+          // v3.1.3: the backfill summaries ride the signature too - verdicts
+          // settle AFTER the run rows stop changing, and the events column
+          // must refresh when they do.
+          var next = JSON.stringify([s2.runs, s2.runVerify]);
           if (next !== sig) {
             sig = next;
             s.runs = s2.runs; s.source = s2.source; s.median = s2.median;
+            s.runVerify = s2.runVerify;
             s.sparkLn = s2.sparkLn; s.sparkLn2 = s2.sparkLn2;
             fillRuns();
           }
           return d2;
         });
       });
-      sig = JSON.stringify(s.runs);
+      sig = JSON.stringify([s.runs, s.runVerify]);
     },
     teardown: function () { window.BRShell.stopPoll(); }
   };
+
+  // v3.1.3 RUN-HISTORY BACKFILL cell: the run_verify payload (br_api joins the
+  // §3.1 registry with the SETTLED verify_verdict/verify_count records) gives
+  // an honest per-run summary the run_end token can never carry. Renders:
+  //   >=1 honest per-dir verdict -> "N buckets · Δ<total>" + BACKFILLED marker
+  //     (distinguishing it from the run-end token; mismatched buckets flip the
+  //     chip and get named - never hidden inside a sum);
+  //   ALL legacy-scope / never-measured -> honest "count unavailable" with the
+  //     breakdown - NEVER a fabricated 0 (legacy-scope buckets are counted,
+  //     never summed: their delta is a scope artifact, not data loss);
+  //   TEST rows keep "(not recorded)" by design (synthetic rehearsals).
+  // Returns null when the legacy run-end path should render instead.
+  function backfillCell(s, r) {
+    if (r[8] === "test") return null;
+    var vs = s.runVerify ? s.runVerify[r[1]] : null;
+    if (!vs || !vs.registered) return null;
+    var bfChip = '<span class="chip" title="joined from the verification registry + settled per-dir verdict records - not the run_end token">BACKFILLED</span>';
+    if (vs.measured >= 1) {
+      var body = vs.measured + " buckets" +
+        (vs.delta_sum != null ? " · Δ" + vs.delta_sum : "") +
+        (vs.mismatched > 0 ? ' · <span class="badv">' + vs.mismatched + " mismatch</span>" : "");
+      return '<span class="chip ' + (vs.mismatched > 0 ? "err" : "ok") + '">' +
+        (vs.mismatched > 0 ? "MISMATCH" : "VERIFIED") + "</span> " + body + " " + bfChip;
+    }
+    // measured == 0: a REAL run-end token still renders when it measured
+    // something (index-range evidence is honest too); only the placeholder
+    // texts are replaced by the more descriptive honest state.
+    if (r[7] && r[7].delta != null) return null;
+    var parts = [];
+    if (vs.legacy_pending) parts.push(vs.legacy_pending + " legacy scope");
+    if (vs.not_measured) parts.push(vs.not_measured + " not yet measured");
+    return '<span class="dim">count unavailable' +
+      (parts.length ? " · " + parts.join(" · ") : "") + "</span>";
+  }
 
   // v3.0.4: per-run aggregate of the event-count audit records (joined by
   // run_id). Null numbers stay null (unavailable != 0); worst verdict wins.
@@ -150,6 +194,8 @@
     if (!runs.length) ln = "M 10,100 L 1190,100", ln2 = "M 10,110 L 1190,110";
     return {
       runs: runs.map(function (r) { return [r.time, r.run_id, r.duration_str, r.buckets, (r.indexes || []).join(" ") || "-", r.status, r.skipped, eventAgg(d.event_audit, r), r.mode, r.renamed]; }),
+      // v3.1.3 backfill: per-run settled-verification summaries (run_id keyed)
+      runVerify: d.run_verify || {},
       failed: failed,
       source: d.read_source || "local-cache",
       median: (med != null ? "median " + Math.floor(med / 60) + " m " + ("0" + (med % 60)).slice(-2) + " s · " : "") + "oldest " + oldest,

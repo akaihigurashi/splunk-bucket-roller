@@ -166,7 +166,7 @@
     if (s.mode === "clustered") {
       tds.push('<td>' + r.verified + '</td>', '<td>' + r.unverified + '</td>');
     }
-    tds.push('<td class="mono">' + r.gb + ' GB</td>',
+    tds.push('<td class="mono">' + r.vol + '</td>',
       '<td class="' + (r.lastRun ? "" : "dim") + ' mono">' + window.BR.esc(r.lastRun || "—") + '</td>',
       '<td>' + r.verdict + '</td>');
     return "<tr>" + tds.join("") + "</tr>";
@@ -307,7 +307,10 @@
           migrated: num(r.migrated),
           verified: verified,
           unverified: unverified,
-          gb: D.gb(num(r.pending_bytes) + num(r.migrated_bytes)),
+          // v3.1.3: auto-scaled volume (D.vol) - the old GB-with-1-decimal lied
+          // "0.0 GB" below ~50 MB; the pending_bytes+migrated_bytes INPUT is
+          // unchanged, only the formatting scales.
+          vol: D.vol(num(r.pending_bytes) + num(r.migrated_bytes)),
           lastRun: lastRun[r.index]
             ? lastRun[r.index].time + " (" + (lastRun[r.index].mode === "test" ? "test"
                 : lastRun[r.index].mode === "dry" ? "dry" : "REAL") + ")"

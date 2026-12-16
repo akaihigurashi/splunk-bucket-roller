@@ -1350,6 +1350,61 @@ def _join_verify(reg_rows, ver_rows):
     return out
 
 
+def _run_verify_summary(recs):
+    """v3.1.3 RUN-HISTORY EVENT BACKFILL (owner: "counts are never available?").
+
+    The CLI's run_end event_audit token is captured BEFORE replication
+    settles, so a REAL run's POST count is legitimately unknown at run end -
+    and nothing ever backfilled it. The §3.1 verify registry + the scheduled
+    verification stanzas DO settle later (per-bucket verify_verdict/
+    verify_count records). This joins the already-joined proof records
+    (_join_verify output: registry run_id/bucket_new + latest verdict rows)
+    into a per-run honest summary:
+
+      registered      - verify_target rows carrying this run_id
+      measured        - buckets with an HONEST per-dir verdict (match or
+                        genuine mismatch) that are NOT legacy-scope
+      delta_sum       - sum of deltas over measured buckets ONLY (None when
+                        no measured bucket carries a delta - never 0-invented)
+      mismatched      - measured buckets whose verdict is mismatch
+      legacy_pending  - buckets whose note marks the superseded legacy scope
+                        (br_verify LEGACY_SCOPE_NOTE): counted, NEVER summed
+                        (the co-range pre vs per-dir post delta is a scope
+                        artifact, not data loss)
+      not_measured    - registered buckets without a verdict yet
+
+    Honesty contract: a legacy-scope or never-measured bucket NEVER
+    contributes a number; a run whose buckets are ALL legacy-scope/
+    never-measured reads "unavailable" in the UI, never a fabricated 0.
+    Pure function over the proof records (harness-testable)."""
+    out = {}
+    for r in recs or []:
+        if not isinstance(r, dict):
+            continue
+        rid = r.get("run_id")
+        if not rid:
+            continue
+        s = out.setdefault(str(rid), {
+            "registered": 0, "measured": 0, "delta_sum": None,
+            "mismatched": 0, "legacy_pending": 0, "not_measured": 0})
+        s["registered"] += 1
+        verdict = r.get("verdict")
+        note = str(r.get("note") or "")
+        legacy = "superseded scope" in note.lower()   # br_verify LEGACY_SCOPE_NOTE
+        delta = _coerce_int(r.get("delta"))
+        if verdict in ("match", "mismatch") and not legacy:
+            s["measured"] += 1
+            if verdict == "mismatch":
+                s["mismatched"] += 1
+            if delta is not None:
+                s["delta_sum"] = (s["delta_sum"] or 0) + delta
+        elif legacy:
+            s["legacy_pending"] += 1        # counted, never summed (fix-3 rule)
+        else:
+            s["not_measured"] += 1          # pending-without-legacy / no verdict
+    return out
+
+
 def _lifecycle(session_key=None):
     """§6A restart lifecycle visibility. Returns:
       {"transitions": [state-file lines, oldest-first],
@@ -1669,6 +1724,12 @@ def build_payload(session_key=None):
         "verify": {"records": verify_recs, "source": verify_src,
                    "error": verify_err,
                    "node_role": _node_role(session_key=session_key)["role"]},
+        # v3.1.3 run-history backfill (additive): per-run honest verification
+        # summary over the verify registry + settled verdict records. The UI's
+        # history EVENTS column renders it when a run has >=1 honest per-dir
+        # verdict (BACKFILLED marker); all-legacy/never-measured runs stay
+        # "unavailable" - the run_end token alone can never prove POST counts.
+        "run_verify": _run_verify_summary(verify_recs),
         "lifecycle": lifecycle,
         # v3.1.0 delivery-gap fix (additive): stuck-spool visibility - the
         # Setup screen names the count + the restart-free recovery when > 0.

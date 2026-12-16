@@ -3169,6 +3169,10 @@ const ctx = {
 };
 ctx.window.BRData = {
   api: () => Promise.resolve(payload), gb: (b) => (b / 1e9).toFixed(1),
+  // v3.2.0: faithful replica of the real D.vol (test 140 pins it)
+  vol: (b) => { b = Number(b); if (!isFinite(b)) b = 0;
+    return b < 1e3 ? Math.round(b) + " B" : b < 1e6 ? (b / 1e3).toFixed(1) + " KB"
+      : b < 1e9 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(1) + " GB"; },
   sums: (ix) => ({ legacyDb: 1, legacyCold: 0, migrated: 0, pendingBytes: 10, migratedBytes: 0 }),
 };
 ctx.window.BR = { esc: (s) => String(s) };
@@ -3445,6 +3449,10 @@ mctx.window.BRData = {
   api: () => Promise.resolve(fixture),
   sums: () => ({ legacyDb: 0, legacyCold: 0, migrated: 0, pendingBytes: 0, migratedBytes: 0 }),
   gb: (b) => ((Number(b) || 0) / 1e9).toFixed(1),
+  // v3.2.0: faithful replica of the real D.vol (test 140 pins it)
+  vol: (b) => { b = Number(b); if (!isFinite(b)) b = 0;
+    return b < 1e3 ? Math.round(b) + " B" : b < 1e6 ? (b / 1e3).toFixed(1) + " KB"
+      : b < 1e9 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(1) + " GB"; },
 };
 vm.runInNewContext(migSrc, mctx);
 const mig = mctx.window.BRScreens.migration;
@@ -3458,15 +3466,16 @@ mig.load().then(function (s) {
   const sum = s.indexes.reduce(function (a, x) { return a + x[2]; }, 0);
   if (typeof sum !== "number" || !isFinite(sum)) { console.error("migration FAIL: GB reduce not numeric"); process.exit(1); }
   if (sum !== 1734567890) { console.error("migration FAIL: sum=" + sum); process.exit(1); }
-  // the display path formats the NUMBER through D.gb (rows are built in
-  // init, so render() itself carries no GB text)
+  // the display path formats the NUMBER through D.vol (v3.2.0 auto-scaling;
+  // rows are built in init, so render() itself carries no volume text)
   const shown = mctx.window.BRData.gb(s.indexes[0][2]);
   if (!/^\d+\.\d$/.test(shown)) { console.error("migration FAIL: GB display '" + shown + "'"); process.exit(1); }
   // unit contract (v3.0.0 lab bug: sync() printed toFixed on RAW BYTES -
-  // "10870754501.0 GB"): selStats must divide through D.gb, not stringify bytes
+  // "10870754501.0 GB"): selStats must scale through D.vol, not stringify
+  // bytes (v3.2.0: the text now carries its own auto-scaled unit)
   const st = mig.selStats(s, [0, 1]);
   if (st.n !== 2 || st.buckets !== 46) { console.error("migration FAIL: selStats counts " + JSON.stringify(st)); process.exit(1); }
-  if (st.gbText !== "1.7") { console.error("migration FAIL: selStats GB text '" + st.gbText + "' (want '1.7' from 1734567890 bytes)"); process.exit(1); }
+  if (st.gbText !== "1.7 GB") { console.error("migration FAIL: selStats volume text '" + st.gbText + "' (want '1.7 GB' from 1734567890 bytes)"); process.exit(1); }
   const html = mig.render(s);
   if (html.indexOf("idxrows") < 0) { console.error("migration FAIL: render lost the table host"); process.exit(1); }
   console.log("migration map types OK");
@@ -4015,6 +4024,7 @@ const posts = [];
 const win = {
   BRData: { api() { return Promise.resolve({ indexes: [], buckets: [], runs: [], audit: [] }); },
             gb(n) { return String(n); },
+            vol(n) { n = Number(n) || 0; return (n / 1e9).toFixed(1) + " GB"; },
             post(a, p) { posts.push(p); return Promise.resolve({ ok: true, job_id: "j" }); } },
   BR: { esc: (s) => String(s) }, BRScreens: {},
   BRShell: { poll() {}, stopPoll() {}, markKnownRun() {} },  // v3.1.0 §6A.5 shell hooks
@@ -5683,7 +5693,11 @@ const fixture = {
 };
 const win = {
   BRData: { api: () => Promise.resolve(fixture), post: null,
-            gb: (b) => ((Number(b) || 0) / 1e9).toFixed(1) },
+            gb: (b) => ((Number(b) || 0) / 1e9).toFixed(1),
+            // v3.2.0: faithful replica of the real D.vol (test 140 pins it)
+            vol: (b) => { b = Number(b); if (!isFinite(b)) b = 0;
+              return b < 1e3 ? Math.round(b) + " B" : b < 1e6 ? (b / 1e3).toFixed(1) + " KB"
+                : b < 1e9 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(1) + " GB"; } },
   BR: { esc: (s) => String(s) }, BRScreens: {},
   BRShell: { poll() {}, stopPoll() {}, markKnownRun() {} },
 };
@@ -5706,7 +5720,7 @@ mig.load().then(function (s) {
     fail("0-legacy row shape wrong: " + JSON.stringify(r));
   }
   const st = mig.selStats(s, [1]);
-  if (st.n !== 1 || st.buckets !== 0 || st.gbText !== "0.0") fail("selStats on 0-legacy: " + JSON.stringify(st));
+  if (st.n !== 1 || st.buckets !== 0 || st.gbText !== "0 B") fail("selStats on 0-legacy: " + JSON.stringify(st));
   const html = mig.render(s);
   // honesty: no claim that contradicts the selectable 0-legacy rows
   if (html.indexOf("nothing to migrate") >= 0) fail("render still claims 'nothing to migrate'");
@@ -6426,7 +6440,11 @@ const fixture = {
 };
 const win = {
   BRData: { api: () => Promise.resolve(fixture), post: null,
-            gb: (b) => ((Number(b) || 0) / 1e9).toFixed(1) },
+            gb: (b) => ((Number(b) || 0) / 1e9).toFixed(1),
+            // v3.2.0: faithful replica of the real D.vol (test 140 pins it)
+            vol: (b) => { b = Number(b); if (!isFinite(b)) b = 0;
+              return b < 1e3 ? Math.round(b) + " B" : b < 1e6 ? (b / 1e3).toFixed(1) + " KB"
+                : b < 1e9 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e9).toFixed(1) + " GB"; } },
   BR: { esc: (s) => String(s) }, BRScreens: {},
   BRShell: { poll() {}, stopPoll() {}, markKnownRun() {} },
 };
@@ -9018,7 +9036,9 @@ function runCase(lc) {
   const ctx = { console, Promise };
   ctx.window = ctx;
   ctx.BRData = { api: () => syn(Object.assign({ lifecycle: lc }, payload)),
-                 gb: (b) => String(b), sums: () => ({ legacyDb: 0, legacyCold: 0, migrated: 0, pendingBytes: 0, migratedBytes: 0 }) };
+                 gb: (b) => String(b),
+                 vol: (b) => { b = Number(b) || 0; return (b / 1e9).toFixed(1) + " GB"; },
+                 sums: () => ({ legacyDb: 0, legacyCold: 0, migrated: 0, pendingBytes: 0, migratedBytes: 0 }) };
   ctx.BR = { esc: (s) => String(s == null ? "" : s) };
   ctx.BRShell = { poll() {}, stopPoll() {} };
   vm.runInNewContext(src, ctx);
@@ -9684,6 +9704,586 @@ PYEOF
 }
 
 run_test "135. v3.1.2 empty-localid pending path unchanged: null pre_count keeps the byte-identical 'NEVER fabricated' pending note (pre-None branch precedes the legacy-scope branch even on legacy-shaped rows); dir invisible to dbinspect keeps 'not measurable' pending - the per-dir rewrite touches neither" test_empty_localid_pending_v312
+
+# ----------------------------------------------------------------------------
+# v3.2.0 round B (fix/v320-history-cosmetics): owner-requested cosmetics with
+# an honesty contract. (1) RUN-HISTORY EVENT BACKFILL: the run_end token is
+# captured before replication settles, so br_api now joins the verify registry
+# with the SETTLED per-dir verdict records into a per-run summary
+# ("run_verify" payload key) and history.js renders it with a BACKFILLED
+# marker. (2) VOLUME AUTO-SCALING: D.vol replaces the GB-with-1-decimal lie
+# ("0.0 GB" below ~50 MB) everywhere volume renders. (3) LEGACY-SCOPE DELTA
+# SUPPRESSION: pending + SUPERSEDED SCOPE note renders "n/a · legacy scope",
+# never the co-range scope-artifact delta. Numbers 136-149 ONLY (census agent
+# owns 150+). Falsification: every test fails pre-fix (no run_verify key, no
+# D.vol, bare pending pill, GB-suffix renders).
+# ----------------------------------------------------------------------------
+
+# shared python loader for br_api (+ br_verify for the REAL legacy note text)
+_v320_load_py() {
+    python3 - "$APP_DIR/bin/br_api.py" "$APP_DIR/bin/br_verify.py" <<'PYEOF'
+import importlib.util, sys
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+ba = load("br_api", sys.argv[1])
+bv = load("br_verify", sys.argv[2])
+
+LEGACY = bv.LEGACY_SCOPE_NOTE   # the REAL note text - matching must survive it
+
+def rec(run_id, verdict, delta=None, note=None):
+    return {"run_id": run_id, "verdict": verdict, "delta": delta, "note": note}
+
+# --- 136: mixed run join semantics -----------------------------------------
+# registry buckets + latest verdicts: 2 match (Δ0 each), 1 genuine mismatch
+# (Δ-5), 1 legacy-scope pending, 1 plain pending. Only the match/mismatch
+# deltas sum: -5. Legacy + never-measured are counted, never summed.
+s = ba._run_verify_summary([
+    rec("r1", "match", 0), rec("r1", "match", 0),
+    rec("r1", "mismatch", -5, "post < pre after settle grace"),
+    rec("r1", "pending", -3, LEGACY),
+    rec("r1", "pending", None, "post_count not measurable on this node"),
+    rec("r2", "match", 7),
+])
+assert s["r1"] == {"registered": 5, "measured": 3, "delta_sum": -5,
+                   "mismatched": 1, "legacy_pending": 1, "not_measured": 1}, s["r1"]
+assert s["r2"]["delta_sum"] == 7 and s["r2"]["measured"] == 1, s["r2"]
+
+# --- 137: all-legacy run NEVER yields a number ------------------------------
+s = ba._run_verify_summary([rec("rl", "pending", -1, LEGACY)] * 3)
+assert s["rl"] == {"registered": 3, "measured": 0, "delta_sum": None,
+                   "mismatched": 0, "legacy_pending": 3, "not_measured": 0}, s["rl"]
+assert s["rl"]["delta_sum"] is not 0, "a fabricated 0 leaked into an all-legacy run"
+
+# --- 138: defensive - legacy never contributes even with a numeric verdict;
+# junk rows tolerated; no-run_id rows skipped; empty input -> {} --------------
+s = ba._run_verify_summary([
+    rec("rx", "mismatch", -9, "SUPERSEDED SCOPE in lower case, other text"),
+    {"run_id": None, "verdict": "match", "delta": 3},
+    "not-a-dict", None,
+])
+assert s["rx"] == {"registered": 1, "measured": 0, "delta_sum": None,
+                   "mismatched": 0, "legacy_pending": 1, "not_measured": 0}, s["rx"]
+assert ba._run_verify_summary([]) == {} and ba._run_verify_summary(None) == {}
+
+print("ok")
+PYEOF
+}
+
+test_v320_summary_join() { _v320_load_py; }
+run_test "136. v3.2.0 history backfill join (br_api._run_verify_summary): a run's registry buckets + latest per-dir verdicts -> measured counts ONLY honest match/mismatch, delta_sum over those ONLY (mixed run: 3 measured, Δ-5, 1 mismatched named, legacy + not-measured counted never summed); second run isolated" test_v320_summary_join
+
+test_v320_summary_all_legacy() {
+    python3 - "$APP_DIR/bin/br_api.py" "$APP_DIR/bin/br_verify.py" <<'PYEOF' || return 1
+import importlib.util, sys
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+ba = load("br_api", sys.argv[1]); bv = load("br_verify", sys.argv[2])
+LEGACY = bv.LEGACY_SCOPE_NOTE
+s = ba._run_verify_summary([
+    {"run_id": "all-legacy", "verdict": "pending", "delta": -3, "note": LEGACY},
+    {"run_id": "all-legacy", "verdict": "pending", "delta": -3, "note": LEGACY},
+    {"run_id": "mixed0", "verdict": "pending", "delta": None,
+     "note": "post_count not measurable on this node (x)"},
+    {"run_id": "mixed0", "verdict": None, "delta": None, "note": None},
+])
+# all-legacy: measured 0, delta_sum None - NEVER a fabricated 0
+assert s["all-legacy"]["measured"] == 0, s["all-legacy"]
+assert s["all-legacy"]["delta_sum"] is None, s["all-legacy"]
+assert s["all-legacy"]["legacy_pending"] == 2, s["all-legacy"]
+# never-measured: same honesty (None, not 0)
+assert s["mixed0"]["measured"] == 0 and s["mixed0"]["delta_sum"] is None, s["mixed0"]
+assert s["mixed0"]["not_measured"] == 2 and s["mixed0"]["legacy_pending"] == 0, s["mixed0"]
+print("ok")
+PYEOF
+}
+run_test "137. v3.2.0 backfill honesty: an ALL-legacy-scope run and an all-never-measured run both read measured=0 / delta_sum=None - the summary can never hand the UI a fabricated 0 (unavailable != 0)" test_v320_summary_all_legacy
+
+test_v320_summary_defensive() {
+    python3 - "$APP_DIR/bin/br_api.py" "$APP_DIR/bin/br_verify.py" <<'PYEOF' || return 1
+import importlib.util, sys
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+ba = load("br_api", sys.argv[1])
+LEGACY = "SUPERSEDED SCOPE (legacy registration): pre_count is the SUM ..."
+# defensive: even a NUMERIC verdict on a legacy-scope row never sums (the
+# co-range delta is a scope artifact whatever the verdict says); substring
+# match is case-insensitive; rows without run_id / junk entries are skipped.
+s = ba._run_verify_summary([
+    {"run_id": "d1", "verdict": "mismatch", "delta": -9, "note": "x sUpErSeDeD sCoPe y"},
+    {"run_id": "d1", "verdict": "match", "delta": 4, "note": None},
+    {"verdict": "match", "delta": 100},          # no run_id: skipped entirely
+    "junk", None, {"run_id": "", "verdict": "match", "delta": 1},
+])
+assert s["d1"] == {"registered": 2, "measured": 1, "delta_sum": 4,
+                   "mismatched": 0, "legacy_pending": 1, "not_measured": 0}, s["d1"]
+assert len(s) == 1, s
+print("ok")
+PYEOF
+}
+run_test "138. v3.2.0 backfill defensive: legacy-scope rows NEVER contribute a delta even with a match/mismatch verdict (case-insensitive substring), no-run_id/junk rows are skipped, never guessed into a run" test_v320_summary_defensive
+
+# --- node harness shared by 139/141/142 (history screen, real module) -------
+_v320_node_bin() {
+    local c
+    for c in node /home/code/.local/share/node-v22/bin/node; do
+        command -v "$c" >/dev/null 2>&1 && { printf '%s' "$c"; return 0; }
+    done
+    return 1
+}
+
+test_v320_history_test_rows() {
+    local node_bin; node_bin="$(_v320_node_bin)" || { printf '  no node binary\n' >&2; return 1; }
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/history.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+function syn(res) {
+  const p = { v: undefined, then(f) { p.v = f(res); return p; }, catch() { return p; } };
+  return p;
+}
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// a TEST run WITH a fully-measured run_verify entry: backfill must NOT touch
+// it - "(not recorded)" stays by design (synthetic rehearsal, nothing real).
+const payload = {
+  runs: [
+    { time: "07:00", date: "2026-12-16", run_id: "r-test", duration_s: 30, duration_str: "30 s", buckets: 2, indexes: ["os"], status: "ok", skipped: "none", mode: "test", renamed: null },
+  ],
+  event_audit: [], read_source: "index",
+  run_verify: { "r-test": { registered: 2, measured: 2, delta_sum: 0, mismatched: 0, legacy_pending: 0, not_measured: 0 } },
+};
+const created = [];
+function fakeEl(tag) {
+  return { tagName: tag, style: {}, className: "", innerHTML: "", dataset: {},
+           appendChild() {}, querySelectorAll: () => [], addEventListener() {},
+           classList: { add() {}, remove() {} } };
+}
+const tb = fakeEl("tbody");
+const root = { querySelector: (sel) => (sel === "#tbody" ? tb : fakeEl("x")),
+               querySelectorAll: () => [] };
+const ctx = { console, Promise };
+ctx.window = ctx;
+ctx.document = { createElement(t) { const e = fakeEl(t); created.push(e); return e; } };
+ctx.BRData = { api: () => syn(payload) };
+ctx.BR = { esc };
+ctx.BRShell = { poll() {}, stopPoll() {} };
+vm.runInNewContext(src, ctx);
+const s = ctx.BRScreens.history.load().v;
+if (!s.runVerify || !s.runVerify["r-test"]) { console.error("map lost runVerify"); process.exit(1); }
+ctx.BRScreens.history.init(root, s);
+const rows = created.filter((e) => e.tagName === "tr").map((e) => e.innerHTML);
+if (rows.length !== 1) { console.error("rows: " + rows.length); process.exit(1); }
+if (rows[0].indexOf("(not recorded)") < 0) { console.error("TEST row lost (not recorded): " + rows[0]); process.exit(1); }
+if (rows[0].indexOf("BACKFILLED") >= 0 || rows[0].indexOf("buckets ·") >= 0) {
+  console.error("backfill leaked into a TEST row: " + rows[0]); process.exit(1);
+}
+console.log("TEST rows untouched OK");
+JSEOF
+}
+run_test "139. v3.2.0 TEST-mode rows unchanged: a test run carrying a fully-measured run_verify entry still renders '(not recorded)' - backfill NEVER touches synthetic rehearsals (pin ii)" test_v320_history_test_rows
+
+test_v320_vol_formatter() {
+    local node_bin; node_bin="$(_v320_node_bin)" || { printf '  no node binary\n' >&2; return 1; }
+    "$node_bin" - "$REPO_ROOT/webapp/js/data.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+const ctx = { console };
+ctx.window = ctx;
+vm.runInNewContext(src, ctx);
+const vol = ctx.BRData.vol;
+if (typeof vol !== "function") { console.error("BRData.vol missing"); process.exit(1); }
+// unit boundaries (SI family, locale-stable toFixed): the "always 0.0 GB" lie
+// is dead - every magnitude renders at its own scale.
+const cases = [
+  [0, "0 B"], [512, "512 B"], [999, "999 B"],
+  [1000, "1.0 KB"], [1500, "1.5 KB"], [31_500_000, "31.5 MB"],
+  [999_999, "1000.0 KB"],           // last KB step: no gap, no lie
+  [1e6, "1.0 MB"], [2_500_000, "2.5 MB"], [999_999_999, "1000.0 MB"],
+  [1e9, "1.0 GB"], [3_140_000_000, "3.1 GB"], [12_000_000_000, "12.0 GB"],
+];
+for (const [inp, want] of cases) {
+  const got = vol(inp);
+  if (got !== want) { console.error("vol(" + inp + ") = " + got + ", want " + want); process.exit(1); }
+}
+// hostile inputs coerce honestly (never NaN-leak, never a fabricated number)
+if (vol(undefined) !== "0 B" || vol("abc") !== "0 B" || vol(null) !== "0 B") {
+  console.error("vol hostile-input coercion wrong"); process.exit(1);
+}
+if (vol(-512) !== "-512 B") { console.error("vol negative wrong: " + vol(-512)); process.exit(1); }
+// locale stability: the decimal separator is always "." regardless of locale
+if (/[0-9],[0-9]/.test(vol(1500))) { console.error("vol drifted to a comma decimal"); process.exit(1); }
+console.log("vol boundaries OK");
+JSEOF
+}
+run_test "140. v3.2.0 volume formatter unit boundaries (D.vol): 999 B / 1 KB / 1 MB / 1 GB edges + the sub-KB, sub-MB and sub-GB bands, SI decimals, hostile input coerces to '0 B', negative keeps sign, locale-stable '.' decimal (pin iii)" test_v320_vol_formatter
+
+test_v320_history_all_legacy_row() {
+    local node_bin; node_bin="$(_v320_node_bin)" || { printf '  no node binary\n' >&2; return 1; }
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/history.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+function syn(res) {
+  const p = { v: undefined, then(f) { p.v = f(res); return p; }, catch() { return p; } };
+  return p;
+}
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const payload = {
+  runs: [
+    // p1 08:11 REAL run shape: 6 registered buckets, ALL legacy-scope pending
+    { time: "08:11", date: "2026-12-16", run_id: "3e9571fe-527b-4b78-8ea0-6b37693ade46", duration_s: 240, duration_str: "4 m", buckets: 6, indexes: ["os"], status: "ok", skipped: "none", mode: "real", renamed: 6 },
+    // all-legacy BUT a real run_end token measured something: the token is
+    // honest index-range evidence and still renders (backfill only replaces
+    // the placeholder texts).
+    { time: "06:00", date: "2026-12-16", run_id: "r-token", duration_s: 60, duration_str: "1 m", buckets: 1, indexes: ["os"], status: "ok", skipped: "none", mode: "real", renamed: 1 },
+  ],
+  event_audit: [
+    { run_id: "r-token", index: "os", verdict: "pass", events_before: 10, events_after: 12, delta: 2 },
+  ],
+  read_source: "index",
+  run_verify: {
+    "3e9571fe-527b-4b78-8ea0-6b37693ade46": { registered: 6, measured: 0, delta_sum: null, mismatched: 0, legacy_pending: 6, not_measured: 0 },
+    "r-token": { registered: 1, measured: 0, delta_sum: null, mismatched: 0, legacy_pending: 1, not_measured: 0 },
+  },
+};
+const created = [];
+function fakeEl(tag) {
+  return { tagName: tag, style: {}, className: "", innerHTML: "", dataset: {},
+           appendChild() {}, querySelectorAll: () => [], addEventListener() {},
+           classList: { add() {}, remove() {} } };
+}
+const tb = fakeEl("tbody");
+const root = { querySelector: (sel) => (sel === "#tbody" ? tb : fakeEl("x")),
+               querySelectorAll: () => [] };
+const ctx = { console, Promise };
+ctx.window = ctx;
+ctx.document = { createElement(t) { const e = fakeEl(t); created.push(e); return e; } };
+ctx.BRData = { api: () => syn(payload) };
+ctx.BR = { esc };
+ctx.BRShell = { poll() {}, stopPoll() {} };
+vm.runInNewContext(src, ctx);
+const s = ctx.BRScreens.history.load().v;
+ctx.BRScreens.history.init(root, s);
+const rows = created.filter((e) => e.tagName === "tr").map((e) => e.innerHTML);
+if (rows.length !== 2) { console.error("rows: " + rows.length); process.exit(1); }
+// all-legacy REAL run: honest unavailability with the breakdown, NO number
+const leg = rows[0];
+if (leg.indexOf("count unavailable · 6 legacy scope") < 0) {
+  console.error("all-legacy row wrong: " + leg); process.exit(1);
+}
+if (leg.indexOf("Δ") >= 0 || leg.indexOf("BACKFILLED") >= 0 || /[^-]\b0\b buckets/.test(leg)) {
+  console.error("a number leaked into the all-legacy row: " + leg); process.exit(1);
+}
+// all-legacy + real token: the token renders (honest evidence stays)
+if (rows[1].indexOf("(Δ 2)") < 0 || rows[1].indexOf("count unavailable") >= 0) {
+  console.error("real token displaced on measured-at-run-end row: " + rows[1]); process.exit(1);
+}
+console.log("all-legacy honesty OK");
+JSEOF
+}
+run_test "141. v3.2.0 history all-legacy row: the p1 08:11 shape (6 registered, all legacy-scope) renders 'count unavailable · 6 legacy scope' - NEVER Δ0/BACKFILLED (pin i/v); a run whose run_end token DID measure keeps rendering the token when measured=0" test_v320_history_all_legacy_row
+
+test_v320_history_backfill_row() {
+    local node_bin; node_bin="$(_v320_node_bin)" || { printf '  no node binary\n' >&2; return 1; }
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/history.js" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+function syn(res) {
+  const p = { v: undefined, then(f) { p.v = f(res); return p; }, catch() { return p; } };
+  return p;
+}
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const payload = {
+  runs: [
+    // settled AFTER the run ended: 4 honest per-dir verdicts (3 match + 1
+    // mismatch Δ-5) -> "4 buckets · Δ-5" + BACKFILLED marker, mismatch named.
+    { time: "09:00", date: "2026-12-16", run_id: "r-mixed", duration_s: 120, duration_str: "2 m", buckets: 5, indexes: ["os"], status: "ok", skipped: "none", mode: "real", renamed: 5 },
+    // all-match settled run: Δ0 is an honest SUM here (four Δ0 verdicts),
+    // not a fabrication - VERIFIED chip.
+    { time: "05:00", date: "2026-12-16", run_id: "r-clean", duration_s: 90, duration_str: "1 m", buckets: 4, indexes: ["os"], status: "ok", skipped: "none", mode: "real", renamed: 4 },
+  ],
+  event_audit: [], read_source: "index",
+  run_verify: {
+    "r-mixed": { registered: 5, measured: 4, delta_sum: -5, mismatched: 1, legacy_pending: 1, not_measured: 0 },
+    "r-clean": { registered: 4, measured: 4, delta_sum: 0, mismatched: 0, legacy_pending: 0, not_measured: 0 },
+  },
+};
+const created = [];
+function fakeEl(tag) {
+  return { tagName: tag, style: {}, className: "", innerHTML: "", dataset: {},
+           appendChild() {}, querySelectorAll: () => [], addEventListener() {},
+           classList: { add() {}, remove() {} } };
+}
+const tb = fakeEl("tbody");
+const root = { querySelector: (sel) => (sel === "#tbody" ? tb : fakeEl("x")),
+               querySelectorAll: () => [] };
+const ctx = { console, Promise };
+ctx.window = ctx;
+ctx.document = { createElement(t) { const e = fakeEl(t); created.push(e); return e; } };
+ctx.BRData = { api: () => syn(payload) };
+ctx.BR = { esc };
+ctx.BRShell = { poll() {}, stopPoll() {} };
+vm.runInNewContext(src, ctx);
+const s = ctx.BRScreens.history.load().v;
+ctx.BRScreens.history.init(root, s);
+const rows = created.filter((e) => e.tagName === "tr").map((e) => e.innerHTML);
+if (rows.length !== 2) { console.error("rows: " + rows.length); process.exit(1); }
+const mixed = rows[0];
+if (mixed.indexOf("4 buckets · Δ-5") < 0) { console.error("backfill text wrong: " + mixed); process.exit(1); }
+if (mixed.indexOf("BACKFILLED") < 0) { console.error("BACKFILLED marker missing: " + mixed); process.exit(1); }
+if (mixed.indexOf("MISMATCH") < 0 || mixed.indexOf("1 mismatch") < 0) {
+  console.error("mismatch not named: " + mixed); process.exit(1);
+}
+const clean = rows[1];
+if (clean.indexOf("4 buckets · Δ0") < 0 || clean.indexOf("BACKFILLED") < 0) {
+  console.error("clean backfill wrong: " + clean); process.exit(1);
+}
+if (clean.indexOf("VERIFIED") < 0 || clean.indexOf("MISMATCH") >= 0) {
+  console.error("clean chip wrong: " + clean); process.exit(1);
+}
+console.log("backfill row OK");
+JSEOF
+}
+run_test "142. v3.2.0 history backfill row: >=1 honest per-dir verdict renders 'N buckets · Δ<total>' + BACKFILLED marker (distinguishing it from the run_end token); a mismatched bucket flips the chip and is NAMED, never hidden in the sum; all-match Δ0 is an honest sum (pin i)" test_v320_history_backfill_row
+
+test_v320_proofs_legacy_pill() {
+    local node_bin; node_bin="$(_v320_node_bin)" || { printf '  no node binary\n' >&2; return 1; }
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/proofs.js" "$APP_DIR/bin/br_verify.py" <<'JSEOF' || return 1
+const fs = require("fs"), vm = require("vm"), cp = require("child_process");
+const src = fs.readFileSync(process.argv[2], "utf8");
+// the REAL br_verify note text (python one-liner): matching must survive it
+const LEGACY = cp.execFileSync("python3", ["-c",
+  "import importlib.util,sys; s=importlib.util.spec_from_file_location('bv',sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.LEGACY_SCOPE_NOTE)",
+  process.argv[3]], { encoding: "utf8" }).trim();
+function syn(res) {
+  const p = { v: undefined, then(f) { p.v = f(res); return p; }, catch() { return p; } };
+  return p;
+}
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const payload = { runs: [], verify: { source: "index", records: [
+  // legacy-scope pending (the p1 shape): delta -3 is a SCOPE ARTIFACT
+  { bucket_old: "db_a", bucket_new: "db_a_G", index: "os", run_id: "r1", pre: 4, post: 1,
+    delta: -3, verdict: "pending", indexers_count: 2, threshold: 2, ok: true,
+    peers_found: [], verified_at: 1797400000, via: "scheduled", note: LEGACY },
+  // genuine mismatch: Δ STILL renders (fix touches legacy-scope only)
+  { bucket_old: "db_b", bucket_new: "db_b_G", index: "os", run_id: "r1", pre: 30, post: 28,
+    delta: -2, verdict: "mismatch", indexers_count: 2, threshold: 2, ok: true,
+    peers_found: [], verified_at: 1797400000, via: "cli", note: "post < pre after settle grace" },
+  // match + other-pending unchanged
+  { bucket_old: "db_c", bucket_new: "db_c_G", index: "os", run_id: "r1", pre: 10, post: 10,
+    delta: 0, verdict: "match", indexers_count: 2, threshold: 2, ok: true,
+    peers_found: [], verified_at: 1797400000, via: "scheduled", note: null },
+  { bucket_old: "db_d", bucket_new: "db_d_G", index: "os", run_id: "r1", pre: 5, post: null,
+    delta: null, verdict: "pending", indexers_count: 2, threshold: 2, ok: true,
+    peers_found: [], verified_at: 1797400000, via: "scheduled",
+    note: "post_count not measurable on this node" },
+] }, lifecycle: {}, guard: {} };
+const s2 = { console, location: { hash: "#/proofs" } };
+s2.window = s2;
+s2.document = { querySelectorAll: () => [], getElementById: () => null };
+s2.BR = { esc };
+s2.BRShell = { poll() {}, stopPoll() {} };
+s2.BRData = { api: () => syn(payload), post: () => syn({}), gb: (b) => (Number(b) / 1e9).toFixed(1),
+  sums: () => ({}), endpoint: "/x" };
+s2.BRScreens = {};
+vm.runInNewContext(src, s2);
+const html = s2.BRScreens.proofs.render(s2.BRScreens.proofs.load().v);
+// legacy-scope pending: "n/a · legacy scope" instead of the artifact number
+if (html.indexOf("pending · n/a · legacy scope") < 0) {
+  console.error("legacy pill missing: " + html.slice(0, 400)); process.exit(1);
+}
+if (/pending[^<]*Δ\s*-3/.test(html)) { console.error("artifact Δ-3 still rendered"); process.exit(1); }
+// genuine mismatch keeps its delta; match + other pending untouched
+if (html.indexOf("MISMATCH · Δ-2") < 0) { console.error("mismatch Δ lost"); process.exit(1); }
+if (html.indexOf("match · Δ0") < 0) { console.error("match pill changed"); process.exit(1); }
+if (html.indexOf('>pending</span>') < 0) { console.error("other-pending pill changed"); process.exit(1); }
+console.log("legacy pill OK");
+JSEOF
+}
+run_test "143. v3.2.0 legacy-scope delta suppression (Proofs): verdict pending + note matching 'superseded scope' (case-insensitive, REAL br_verify note text) renders 'pending · n/a · legacy scope' instead of the co-range artifact; genuine mismatch Δ-2, match Δ0 and other-pending rendering UNCHANGED (pin iv)" test_v320_proofs_legacy_pill
+
+test_v320_no_fabricated_zeros() {
+    # (a) python: a run whose verdicts carry NO delta can never yield a number
+    python3 - "$APP_DIR/bin/br_api.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+s = ba._run_verify_summary([
+    {"run_id": "nd", "verdict": "match", "delta": None},
+    {"run_id": "nd", "verdict": "mismatch", "delta": None},
+])
+assert s["nd"]["measured"] == 2, s["nd"]
+assert s["nd"]["delta_sum"] is None, "None-deltas must not sum to 0"
+print("ok")
+PYEOF
+    # (b) source: NO screen calls D.gb( anymore - every volume render goes
+    # through the auto-scaling D.vol (the GB-1-decimal lie is gone, not hidden)
+    if grep -rn "D\.gb(" "$REPO_ROOT/webapp/js/screens/" >/dev/null 2>&1; then
+        printf '  D.gb( still called in a screen - volume render not scaled\n' >&2
+        return 1
+    fi
+    grep -q "D\.vol(s\.migratedBytes)" "$REPO_ROOT/webapp/js/screens/progress.js" \
+        || { printf '  progress.js not on D.vol\n' >&2; return 1; }
+    grep -q "D\.vol(by)" "$REPO_ROOT/webapp/js/screens/migration.js" \
+        || { printf '  migration.js not on D.vol\n' >&2; return 1; }
+    grep -q "D\.vol(num(r\.pending_bytes) + num(r\.migrated_bytes))" \
+        "$REPO_ROOT/webapp/js/screens/overview.js" \
+        || { printf '  overview.js volume column not on D.vol\n' >&2; return 1; }
+    # (c) the raw pending_bytes/migrated_bytes INPUTS are unchanged (only the
+    # formatting scales - spec: inputs stay as-is)
+    grep -q "r\.vol" "$REPO_ROOT/webapp/js/screens/overview.js" \
+        || { printf '  overview volume cell not reading r.vol\n' >&2; return 1; }
+    return 0
+}
+run_test "144. v3.2.0 no fabricated zeros: measured-without-delta sums to None (never 0); every screen renders volume through D.vol (no D.gb( left in screens) while the pending_bytes/migrated_bytes inputs stay verbatim (pins ii/v)" test_v320_no_fabricated_zeros
+
+test_v320_p1_shape_end_to_end() {
+    # the p1 read-only evidence shape (2026-12-16): run 3e9571fe's 6 buckets,
+    # each legacy-scope pending with pre=4 post=1 delta=-3 against the REAL
+    # br_verify note -> summary is honest-unavailable; the mixed shape with
+    # per-dir verdicts sums ONLY those.
+    python3 - "$APP_DIR/bin/br_api.py" "$APP_DIR/bin/br_verify.py" <<'PYEOF' || return 1
+import importlib.util, sys
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+ba = load("br_api", sys.argv[1]); bv = load("br_verify", sys.argv[2])
+RID = "3e9571fe-527b-4b78-8ea0-6b37693ade46"
+# _join_verify output shape for the six p1 buckets (registry run_id + latest
+# verdict row: pre 4 / post 1 / delta -3 / LEGACY_SCOPE_NOTE)
+recs = [{"run_id": RID, "verdict": "pending", "delta": -3,
+         "pre": 4, "post": 1, "note": bv.LEGACY_SCOPE_NOTE} for _ in range(6)]
+s = ba._run_verify_summary(recs)
+assert s[RID] == {"registered": 6, "measured": 0, "delta_sum": None,
+                  "mismatched": 0, "legacy_pending": 6, "not_measured": 0}, s[RID]
+# the SAME run once per-dir verdicts settle: only those sum
+recs[0]["verdict"] = "match"; recs[0]["delta"] = 0; recs[0]["note"] = None
+recs[1]["verdict"] = "mismatch"; recs[1]["delta"] = -3; recs[1]["note"] = "post < pre"
+s2 = ba._run_verify_summary(recs)
+assert s2[RID]["measured"] == 2 and s2[RID]["delta_sum"] == -3, s2[RID]
+assert s2[RID]["legacy_pending"] == 4, s2[RID]   # counted, never summed
+print("ok")
+PYEOF
+}
+run_test "145. v3.2.0 p1 08:11-run shape end-to-end (br_api only): the six legacy-scope buckets (pre 4 / post 1 / Δ-3, REAL LEGACY_SCOPE_NOTE) summarize to registered=6 / measured=0 / delta_sum=None; the same run once two per-dir verdicts settle sums ONLY those two (Δ-3), the four legacy stay counted-not-summed (pin i)" test_v320_p1_shape_end_to_end
+
+test_v320_lockstep() {
+    local f
+    # br_api.py: app source + BOTH release mirrors byte-identical
+    cmp "$APP_DIR/bin/br_api.py" "$REPO_ROOT/releases/classic/bucket_roller/bin/br_api.py" \
+        || { printf '  br_api.py classic mirror drift\n' >&2; return 1; }
+    cmp "$APP_DIR/bin/br_api.py" "$REPO_ROOT/releases/webapp/bucket_roller/bin/br_api.py" \
+        || { printf '  br_api.py webapp mirror drift\n' >&2; return 1; }
+    # the six edited JS files: webapp source + app mirror + releases/webapp
+    for f in data.js screens/history.js screens/migration.js screens/overview.js \
+             screens/progress.js screens/proofs.js; do
+        cmp "$REPO_ROOT/webapp/js/$f" "$APP_DIR/appserver/static/webapp/js/$f" \
+            || { printf '  JS mirror drift: %s (app)\n' "$f" >&2; return 1; }
+        cmp "$REPO_ROOT/webapp/js/$f" \
+            "$REPO_ROOT/releases/webapp/bucket_roller/appserver/static/webapp/js/$f" \
+            || { printf '  JS mirror drift: %s (releases/webapp)\n' "$f" >&2; return 1; }
+    done
+    return 0
+}
+run_test "146. v3.2.0 lockstep: br_api.py identical across app + releases/classic + releases/webapp; the six edited JS files identical across webapp/ + bucket_roller app mirror + releases/webapp (bundle overwrite cannot desync the UI)" test_v320_lockstep
+
+test_v320_syntax_gates() {
+    local node_bin; node_bin="$(_v320_node_bin)" || { printf '  no node binary\n' >&2; return 1; }
+    local f
+    for f in "$APP_DIR/bin/br_api.py" \
+             "$REPO_ROOT/releases/classic/bucket_roller/bin/br_api.py" \
+             "$REPO_ROOT/releases/webapp/bucket_roller/bin/br_api.py"; do
+        python3 -m py_compile "$f" || { printf '  py_compile failed: %s\n' "$f" >&2; return 1; }
+    done
+    for f in data.js screens/history.js screens/migration.js screens/overview.js \
+             screens/progress.js screens/proofs.js; do
+        "$node_bin" --check "$REPO_ROOT/webapp/js/$f" \
+            || { printf '  node --check failed: webapp/js/%s\n' "$f" >&2; return 1; }
+        "$node_bin" --check "$APP_DIR/appserver/static/webapp/js/$f" \
+            || { printf '  node --check failed: app %s\n' "$f" >&2; return 1; }
+        "$node_bin" --check "$REPO_ROOT/releases/webapp/bucket_roller/appserver/static/webapp/js/$f" \
+            || { printf '  node --check failed: releases %s\n' "$f" >&2; return 1; }
+    done
+    return 0
+}
+run_test "147. v3.2.0 syntax gates: py_compile on all three br_api.py copies + node --check on all 18 edited JS copies (source + both mirror trees)" test_v320_syntax_gates
+
+test_v320_payload_wiring() {
+    python3 - "$APP_DIR/bin/br_api.py" "$APP_DIR/bin/br_verify.py" <<'PYEOF' || return 1
+import importlib.util, json, sys
+
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+spec2 = importlib.util.spec_from_file_location("bv", sys.argv[2])
+bv = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(bv)
+
+# offline: no log file, index read off -> honest empty payload still carries
+# the additive key (JSON-serializable; the datetime-leak guard stays green)
+ba.LOG_FILE = "/nonexistent/br-v320.log"
+ba.INDEX_READ_ENABLED = False
+p = ba.build_payload()
+assert "run_verify" in p, "build_payload lost the run_verify key"
+assert p["run_verify"] == {}, p["run_verify"]   # no records -> honest empty
+json.dumps(p)
+
+# wiring: the summary is computed from the verify records actually returned
+ba.INDEX_READ_ENABLED = True
+ba._verify_records_with_source = lambda session_key=None: (
+    [{"run_id": "rw", "verdict": "match", "delta": 0, "note": None},
+     {"run_id": "rw", "verdict": "pending", "delta": -3, "note": bv.LEGACY_SCOPE_NOTE}],
+    "index", None)
+ba._VERIFY_IDX_CACHE[0] = 0.0
+ba._VERIFY_IDX_CACHE[1] = None
+p2 = ba.build_payload()
+assert p2["run_verify"]["rw"] == {"registered": 2, "measured": 1, "delta_sum": 0,
+                                  "mismatched": 0, "legacy_pending": 1,
+                                  "not_measured": 0}, p2["run_verify"]
+json.dumps(p2)
+print("ok")
+PYEOF
+}
+run_test "148. v3.2.0 payload wiring: build_payload ships the additive 'run_verify' key (honest {} when no records, JSON-serializable), computed from the real _verify_records_with_source output - the history screen's backfill source exists end-to-end" test_v320_payload_wiring
+
+test_v320_source_pins() {
+    # history poll signature carries runVerify (verdicts settle AFTER the run
+    # rows stop changing - the events column must refresh when they do)
+    grep -q 'JSON.stringify(\[s2.runs, s2.runVerify\])' \
+        "$REPO_ROOT/webapp/js/screens/history.js" \
+        || { printf '  history poll signature missing runVerify\n' >&2; return 1; }
+    grep -q 'runVerify: d.run_verify || {}' "$REPO_ROOT/webapp/js/screens/history.js" \
+        || { printf '  history map lost the run_verify passthrough\n' >&2; return 1; }
+    # proofs legacy match is a robust substring test, not a full-text compare
+    grep -q 'indexOf("superseded scope") >= 0' "$REPO_ROOT/webapp/js/screens/proofs.js" \
+        || { printf '  proofs legacy-scope matcher missing\n' >&2; return 1; }
+    # overview volume cell reads the scaled field, no hardcoded GB suffix
+    if ! grep -q "r.vol" "$REPO_ROOT/webapp/js/screens/overview.js" \
+            || grep -q "r.gb + ' GB'" "$REPO_ROOT/webapp/js/screens/overview.js"; then
+        printf '  overview volume cell still GB-suffixed\n' >&2
+        return 1
+    fi
+    return 0
+}
+run_test "149. v3.2.0 source pins: history poll signature + map carry runVerify (backfill refreshes on settle), proofs matcher is the robust 'superseded scope' substring, overview volume cell renders the scaled field with no ' GB' suffix residue" test_v320_source_pins
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
