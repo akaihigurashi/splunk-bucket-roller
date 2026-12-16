@@ -6319,10 +6319,16 @@ conf = sys.argv[1]
 # 'index=bucket_roller' is the DEFECT J dodge BASE - the first pipeline
 # segment leads with the bare index filter (the leading `search` command +
 # base sourcetype combo made saved-search dispatch see 0 events).
+# v3.2.2 census exclusion tally: 'append' + 'makeresults' are both REAL
+# documented commands (SearchReference: append-command, makeresults-command)
+# - the census stanza's summary branch appends ONE synthetic row
+# (makeresults count=1) carrying the eventstats tally; still EXACTLY ONE
+# '| rest' endpoint read in the stanza (the synthetic row reads nothing).
 ALLOW = {"search", "spath", "eval", "fields", "sort", "dedup", "join",
          "dbinspect", "stats", "rename", "tonumber", "case", "isnull", "now",
          "collect", "rest", "mvindex", "split", "upper", "foreach",
-         "where", "eventstats", "table", "index=bucket_roller"}
+         "where", "eventstats", "table", "index=bucket_roller",
+         "append", "makeresults"}
 text = open(conf).read()
 # all three verification stanzas must exist (counts + placement + placement_ack;
 # the */5 cron + UI dispatch run them)
@@ -10409,9 +10415,13 @@ assert 'ok=if(peers_total>=2, "true", "false")' in s, \
 # honest status fallback: count-derived status with an UNKNOWN branch, never fabricated
 assert 'isnull(search_ct) OR isnull(rep_ct), "unknown"' in s, \
     "census status must fall back to \"unknown\" when the count fields are absent"
-# scope rule: non-internal indexes (registry NOT CM-readable - recon 2026-12-16)
-assert 'where isnotnull(m_index) AND NOT match(m_index, "^_")' in s, \
-    "census scope must be the stanza-configured non-internal rule (valid where-form, DEFECT E)"
+# scope rule (v3.2.2): the skip_class classification drives BOTH the tally
+# and the row filter - non-internal user indexes only (registry NOT
+# CM-readable - recon 2026-12-16; valid where-form, DEFECT E)
+assert 'eval skip_class=case(isnull(m_index) OR m_index="", "unparsable", match(m_index, "^_"), "internal", true(), "in_scope")' in s, \
+    "census must classify rows with the skip_class case (reference-impl tally parity)"
+assert 'where skip_class=="in_scope"' in s, \
+    "census rows must filter on skip_class - the SAME pass as the tally"
 # rec_index collect-collision pattern + whitelist table before collect (DEFECT K)
 assert "eval rec_index=m_index" in s, "census must carry rec_index (collect renames `index`)"
 assert "| table bucket_new, index, rec_index, guid, peers_total, status, ok, note |" in s, \
@@ -10429,7 +10439,7 @@ PYEOF
     return 0
 }
 
-run_test "151. v3.2.0 census stanza conf shape: [bucket_roller_census] ships disabled=1 (role probe enables on the CM) + */10 + EXACTLY ONE master/buckets rest + the proven foreach peers.*.server_name counting idiom + DEFECT-I string-branch ok>=2 + honest status \"unknown\" fallback + non-internal scope rule (valid where-form) + rec_index + DEFECT-K whitelist table + _time=now() collect with sourcetype bucket_roller:census_placement; NO run_id (periodic measurement, not a run record), NO registry join, no dead SPL forms" test_census_stanza_conf_v320
+run_test "151. v3.2.0 census stanza conf shape: [bucket_roller_census] ships disabled=1 (role probe enables on the CM) + */10 + EXACTLY ONE master/buckets rest + the proven foreach peers.*.server_name counting idiom + DEFECT-I string-branch ok>=2 + honest status \"unknown\" fallback + skip_class scope rule (v3.2.2: classification drives tally + row filter, valid where-form) + rec_index + DEFECT-K whitelist table + _time=now() collect with sourcetype bucket_roller:census_placement; NO run_id (periodic measurement, not a run record), NO registry join, no dead SPL forms" test_census_stanza_conf_v320
 
 test_census_emit_seam_v320() {
     # The EMIT TARGET is a SINGLE documented seam (one function/constants) in
@@ -10665,19 +10675,22 @@ rows, _ = bc.census_rows([{"name": "os~42", "peers": {}}])
 assert len(rows) == 1 and rows[0]["guid"] is None and rows[0]["index"] == "os", rows
 print("ok")
 PYEOF
-    # the stanza carries the SAME scope rule (configured, not a registry join).
+    # the stanza carries the SAME scope rule (configured, not a registry join;
+    # v3.2.2: the skip_class case IS the rule - it drives tally + filter).
     # Census is the LAST stanza in the conf: header -> EOF (no $d - that would
     # eat the final search line).
     local stanza
     stanza="$(sed -n '/^\[bucket_roller_census\]/,$p' "$APP_DIR/default/savedsearches.conf")"
-    grep -q 'where isnotnull(m_index) AND NOT match(m_index, "^_")' <<< "$stanza" \
+    grep -q 'eval skip_class=case(isnull(m_index) OR m_index="", "unparsable", match(m_index, "^_"), "internal", true(), "in_scope")' <<< "$stanza" \
         || { printf '  census stanza scope rule missing\n' >&2; return 1; }
+    grep -q 'where skip_class=="in_scope"' <<< "$stanza" \
+        || { printf '  census stanza row filter missing (skip_class)\n' >&2; return 1; }
     ! grep -q 'bucket_roller:cli' <<< "$stanza" \
         || { printf '  census stanza must NOT join the registry (not CM-readable)\n' >&2; return 1; }
     return 0
 }
 
-run_test "157. v3.2.0 census target scope decision (recon: registry NOT CM-readable -> stanza-configured rule, not a registry join): default excludes internal ('_'-prefixed) indexes counting every exclusion honestly (internal=2), scope_indexes allow-list wins over the internal rule, include_internal widens to full coverage, unparsable/empty titles skipped+COUNTED (never fabricated), honest short title keeps index with guid=None (never invented); the stanza carries the same where-rule and NO registry read" test_census_scope_decision_v320
+run_test "157. v3.2.0 census target scope decision (recon: registry NOT CM-readable -> stanza-configured rule, not a registry join): default excludes internal ('_'-prefixed) indexes counting every exclusion honestly (internal=2), scope_indexes allow-list wins over the internal rule, include_internal widens to full coverage, unparsable/empty titles skipped+COUNTED (never fabricated), honest short title keeps index with guid=None (never invented); the stanza carries the same skip_class scope rule (v3.2.2: classification drives tally + filter) and NO registry read" test_census_scope_decision_v320
 
 test_census_not_served_honesty_v320() {
     # Endpoint-not-served / no-match honesty (mirror the placement stanza's
@@ -10807,6 +10820,72 @@ PYEOF
 }
 
 run_test "160. v3.2.1 verify-note merge precedence (_join_verify): verdict leg WINS over placement/ack notes - the member-node ack note never masks the SUPERSEDED-SCOPE honesty note (run-history consequence pinned too: legacy_pending=1 / not_measured=0), match rows (vd.note='') fall through to the ack context, rows without a verdict record fall back to the placement note as before (p1 clicktest finding 2026-12-16)" test_v321_note_merge_precedence
+
+# ----------------------------------------------------------------------------
+# v3.2.2: census exclusion tally (census_summary) - the reference impl counts
+# every excluded row (census_rows -> skipped {internal, out_of_scope,
+# unparsable}: "every excluded row is COUNTED ... never silently dropped");
+# the stanza used to filter internally and emit NO tally (CM live proof
+# 2026-12-16: 298 master-view rows -> 75 census rows, the 223 internal
+# exclusions invisible anywhere). The stanza now classifies every row
+# (skip_class), counts the SAME buckets in the SAME pipeline pass (eventstats)
+# and emits ONE summary event per run alongside the bucket rows.
+# ----------------------------------------------------------------------------
+
+test_v322_census_summary_tally() {
+    local conf="$APP_DIR/default/savedsearches.conf" py="$APP_DIR/bin/br_census.py"
+    [[ -f "$conf" && -f "$py" ]] || { printf '  census conf/py missing\n' >&2; return 1; }
+    python3 - "$py" "$conf" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bc", sys.argv[1])
+bc = importlib.util.module_from_spec(spec); spec.loader.exec_module(bc)
+SUM = bc.CENSUS_SUMMARY_SOURCETYPE
+assert SUM == "bucket_roller:census_summary", SUM
+text = open(sys.argv[2]).read()
+stanza = text[text.index("[bucket_roller_census]"):]
+# the summary collect rides the EMIT-seam index + the documented sourcetype
+# (lockstep with br_census.py, same pattern as test 152 for the row seam)
+assert ("collect index=bucket_roller_snapshot sourcetype=%s" % SUM) in stanza, \
+    "stanza must emit the census_summary collect (lockstep with br_census.py)"
+# the three skip-count evals (reference-impl parity: SAME three buckets)
+for ev in ('sum(tally_unparsable) as unparsable_excluded',
+           'sum(tally_internal) as internal_excluded',
+           'sum(tally_out_of_scope) as out_of_scope_excluded'):
+    assert ev in stanza, "missing skip-count eval: %s" % ev
+# ... plus the total, the emitted rows and the ok true/false split
+assert 'eventstats count as total_master_rows' in stanza, "missing total_master_rows"
+assert 'sum(tally_in_scope) as emitted_rows' in stanza, "missing emitted_rows"
+assert 'sum(tally_ok_true) as ok_true_count' in stanza, "missing ok_true_count"
+assert 'sum(tally_ok_false) as ok_false_count' in stanza, "missing ok_false_count"
+# no fabricated numbers: ONE endpoint read, counts ride the SAME classified
+# pass (eventstats) - never a second search/subsearch of the endpoint
+assert stanza.count("| rest ") == 1, "tally must come from the SAME pipeline pass"
+assert "| append [ | makeresults count=1 |" in stanza, "summary branch missing"
+assert stanza.count("skip_class") >= 3, "classification must drive tally + filter"
+# the summary whitelist table (DEFECT-K pattern) before its collect
+assert ("| table total_master_rows, unparsable_excluded, internal_excluded, "
+        "out_of_scope_excluded, emitted_rows, ok_true_count, ok_false_count, "
+        "note |") in stanza, "summary whitelist table missing"
+# reference-impl parity wording rides the summary note (the token the
+# reference docstring/census_rows contract uses)
+assert "never silently dropped" in stanza, \
+    "summary note must carry the reference tally wording"
+assert "CM live proof 2026-12-16: 298 master rows -> 75 census rows" in stanza, \
+    "summary note must carry the CM evidence"
+print("ok")
+PYEOF
+    # ×3 trees byte-identical (lockstep - test 159 covers conf too; pinned
+    # here explicitly so a tally drift can never ride one tree alone)
+    local v
+    for v in classic webapp; do
+        cmp -s "$APP_DIR/default/savedsearches.conf" \
+                  "$REPO_ROOT/releases/$v/bucket_roller/default/savedsearches.conf" \
+            || { printf '  mirror drift: releases/%s/bucket_roller/default/savedsearches.conf\n' "$v" >&2; return 1; }
+    done
+    return 0
+}
+
+run_test "161. v3.2.2 census exclusion tally (census_summary): the stanza emits ONE summary event per run (sourcetype bucket_roller:census_summary on the EMIT-seam index - br_census.py CENSUS_SUMMARY_SOURCETYPE lockstep) carrying total_master_rows + the reference impl's SAME three skip buckets (the three skip-count evals: unparsable/internal/out_of_scope) + emitted_rows + the ok true/false split, counted in the SAME pipeline pass (eventstats over the classified stream, EXACTLY ONE rest - no second search, no fabricated numbers); out_of_scope=0 is honest (the stanza configures no scope_indexes allow-list); reference-impl wording 'never silently dropped' + the CM 298->75 evidence ride the note; savedsearches.conf byte-identical ×3 trees" test_v322_census_summary_tally
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

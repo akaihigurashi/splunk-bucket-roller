@@ -45,8 +45,11 @@ Target scope decision (v3.2.0 recon, CM 172.20.20.91, 2026-12-16):
   new user indexes (never silently skips them). Overrides: scope_indexes
   (explicit allow-list = the documented narrow alternative) /
   include_internal=True (full coverage). Unparsable titles are SKIPPED
-  (counted, never fabricated) - the stanza mirrors with
-  `where isnotnull(m_index)`.
+  (counted, never fabricated) - the stanza mirrors with the skip_class
+  classification (`where skip_class=="in_scope"`) AND, since v3.2.2, emits
+  this very tally as a bucket_roller:census_summary event per run: the
+  operator sees what left the census on BOTH paths (CENSUS_SUMMARY_
+  SOURCETYPE = the lockstep constant).
 
 Status: per-peer search_state/status values live in GUID-named peers.*
 fields. SPL foreach CANNOT safely EXTRACT values from such field names
@@ -99,6 +102,16 @@ THRESHOLD = 2          # owner hard requirement 3: >= 2 different indexers
 # --- EMIT SEAM constants (the single documented destination decision) -------
 CENSUS_EMIT_INDEX = "bucket_roller_snapshot"
 CENSUS_SOURCETYPE = "bucket_roller:census_placement"
+# v3.2.2 EXCLUSION-TALLY parity hook (the minimal seam extension - the row
+# seam above is UNCHANGED): the [bucket_roller_census] stanza emits ONE
+# summary event per run ALONGSIDE the bucket rows - same emit index,
+# sourcetype CENSUS_SUMMARY_SOURCETYPE - carrying the SAME three skip
+# buckets census_rows() returns (internal / out_of_scope / unparsable) +
+# total_master_rows / emitted_rows / the ok true/false split. The stanza's
+# summary collect clause MUST match this constant (harness test 161 pins
+# the lockstep, same pattern as test 152 for the row seam) - changing it =
+# changing BOTH sides together, never one side alone.
+CENSUS_SUMMARY_SOURCETYPE = "bucket_roller:census_summary"
 
 # DELIVERY HOOK - None is FINAL (owner decision 2026-12-16, verbatim:
 # "everything needs to be inside of indexes. no hec"): census rows are
@@ -150,8 +163,9 @@ def census_emit_target():
 def parse_title(title):
     """Master-view title "<index>~<gen>~<guid>" -> (index, gen, guid|None).
 
-    Mirrors the stanza scope EXACTLY: the stanza keeps any row whose first
-    title component is present (`where isnotnull(m_index)`), so this returns
+    Mirrors the stanza scope EXACTLY: the stanza's skip_class case returns
+    "unparsable" for exactly this shape (the row filter is
+    `where skip_class=="in_scope"`), so this returns
     None ONLY when the index component is empty/unparsable (no honest bucket
     identity -> census_rows SKIPS and COUNTS it, never fabricates one). gen
     and guid may be absent on a malformed/short title: gen -> "" and
@@ -276,7 +290,9 @@ def census_rows(entries, scope_indexes=None, include_internal=False):
     Returns (rows, skipped) where skipped is an honest tally
     {"internal": n, "out_of_scope": n, "unparsable": n} - every excluded row
     is COUNTED (the operator sees what left the census), never silently
-    dropped and never fabricated back in.
+    dropped and never fabricated back in. v3.2.2 parity: the stanza emits
+    this tally as ONE bucket_roller:census_summary event per run (same
+    three buckets, same pipeline pass - CENSUS_SUMMARY_SOURCETYPE).
     """
     rows = []
     skipped = {"internal": 0, "out_of_scope": 0, "unparsable": 0}
