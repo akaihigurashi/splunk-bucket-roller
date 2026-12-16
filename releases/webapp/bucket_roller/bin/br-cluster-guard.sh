@@ -245,6 +245,14 @@ br_cluster_refusal() {
 #   master     (localhost master/buckets -> 200): full placement measurement
 #   member     (localhost peer/buckets   -> 200): cluster-ack records only
 #   standalone (neither endpoint serves):         both placement variants off
+# v3.2.0 CM CENSUS: the [bucket_roller_census] stanza (measured >=2-indexer
+# proof from master/buckets - owner hard requirement 3) rides the SAME
+# overlay: enabled ONLY on role=master (the CM); members keep placement_ack;
+# standalone/unknown keep it disabled=1. Role-detection note (CM recon
+# 2026-12-16): an UNAUTH master/buckets probe on the CM answers 401 (auth
+# wall) - br_role_probe retries ONCE with a threaded session key (the CLI's
+# EXISTING channels); only a confirmed 200 reads as master. Inconclusive =>
+# role unknown => overlay UNTOUCHED => census stays disabled=1 (fail-safe).
 # The DEFAULT conf ships BOTH placement stanzas disabled=1; this probe +
 # br_apply_role_overlay enable exactly the right one via a managed block in
 # local/savedsearches.conf (btool-proved: the local overlay wins over the
@@ -398,15 +406,19 @@ br_detect_node_role() {
 # preserved as foreign. The writer never emits orphan markers (its block
 # template is always a complete begin->end pair), so this is a pathological
 # manual-corruption edge only; deliberately left as-is. Role -> disabled mapping
-# (locked): master=(placement 0, ack 1); member=(placement 1, ack 0);
-# standalone=(1, 1).
+# (locked; v3.2.0 adds the census stanza): master=(placement 0, ack 1, census 0);
+# member=(placement 1, ack 0, census 1); standalone=(1, 1, 1). The census
+# ([bucket_roller_census], v3.2.0 CM census = measured >=2-indexer proof) rides
+# the SAME overlay: enabled ONLY where master/buckets serves 200 (role=master =
+# the CM - the census is the CM-position supplement); members keep placement_ack
+# (today's behavior); standalone/unknown keep it disabled=1.
 br_apply_role_overlay() {
     local role="${1:-}" home="" dir="" overlay="" tmp="" old="" foreign="" new="" block=""
-    local pl=0 ack=0
+    local pl=0 ack=0 cen=0
     case "$role" in
-        master)     pl=0; ack=1 ;;
-        member)     pl=1; ack=0 ;;
-        standalone) pl=1; ack=1 ;;
+        master)     pl=0; ack=1; cen=0 ;;
+        member)     pl=1; ack=0; cen=1 ;;
+        standalone) pl=1; ack=1; cen=1 ;;
         *) printf 'apply failed: unknown role "%s"\n' "$role"; return 1 ;;
     esac
     home="${BUCKET_ROLLER_SPLUNK_HOME:-${SPLUNK_HOME:-}}"
@@ -429,8 +441,8 @@ br_apply_role_overlay() {
         index($0, b) { inb=1; next }
         inb { if (index($0, e)) inb=0; next }
         { print }')"
-    block="$(printf '%s\n[bucket_roller_verification_placement]\ndisabled = %s\n[bucket_roller_verification_placement_ack]\ndisabled = %s\n%s\n' \
-        "$BR_ROLE_MARK_BEGIN" "$pl" "$ack" "$BR_ROLE_MARK_END")"
+    block="$(printf '%s\n[bucket_roller_verification_placement]\ndisabled = %s\n[bucket_roller_verification_placement_ack]\ndisabled = %s\n[bucket_roller_census]\ndisabled = %s\n%s\n' \
+        "$BR_ROLE_MARK_BEGIN" "$pl" "$ack" "$cen" "$BR_ROLE_MARK_END")"
     new="$block"
     if [[ -n "$foreign" ]]; then
         new="${foreign%$'\n'}"$'\n'"$block"
@@ -463,7 +475,7 @@ br_apply_role_overlay() {
         printf 'apply failed: cannot move temp file onto %s\n' "$overlay"
         return 1
     fi
-    printf 'wrote role-managed block (placement disabled=%s; ack disabled=%s) for role=%s\n' "$pl" "$ack" "$role"
+    printf 'wrote role-managed block (placement disabled=%s; ack disabled=%s; census disabled=%s) for role=%s\n' "$pl" "$ack" "$cen" "$role"
     return 0
 }
 
@@ -481,7 +493,7 @@ br_role_self_configure() {
             out="${out:+$out; }$e"
         done
         printf 'unknown\n'
-        printf 'probe inconclusive (%s) - role-managed overlay UNTOUCHED (fail-safe); placement stanzas keep their conf defaults (disabled=1)\n' "${out:-no evidence}"
+        printf 'probe inconclusive (%s) - role-managed overlay UNTOUCHED (fail-safe); placement + census stanzas keep their conf defaults (disabled=1)\n' "${out:-no evidence}"
         return 0
     fi
     summary="$(br_apply_role_overlay "$role")" || rc=1
