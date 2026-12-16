@@ -22,7 +22,9 @@ tally-carrying row table.
   CARRIES the seven tally fields on the census rows through the `collect`
   PASS-THROUGH (collect is non-transforming — live-proved on p1 Splunk
   9.4.16: tallies arrive intact after collect) and aggregates them with a
-  `stats max()` into ONE summary event per run (`collect ...
+  `stats max()` into ONE summary event per run WHEN at least one row
+  survives the scope filter (all-rows-excluded → no summary event: honest
+  empty census — see the stanza comment), via `collect ...
   sourcetype=bucket_roller:census_summary` on the EMIT-seam index):
   total_master_rows + unparsable/internal/out_of_scope exclusions +
   emitted_rows + the ok_true/ok_false split. Counts are DERIVED, never

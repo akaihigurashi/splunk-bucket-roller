@@ -47,7 +47,9 @@ Target scope decision (v3.2.0 recon, CM 172.20.20.91, 2026-12-16):
   include_internal=True (full coverage). Unparsable titles are SKIPPED
   (counted, never fabricated) - the stanza mirrors with the skip_class
   classification (`where skip_class=="in_scope"`) AND, since v3.2.2, emits
-  this very tally as ONE bucket_roller:census_summary event per run: the
+  this very tally as ONE bucket_roller:census_summary event per run WHEN at
+  least one row survives the scope filter (all-rows-excluded -> no summary
+  event: honest empty census - see the stanza comment): the
   counts are DERIVED from the same classified pass (eventstats tallies ride
   the census_placement rows through the collect pass-through; a stats
   max() aggregates them - never a subsearch, never seeded zeros), so the
@@ -107,7 +109,9 @@ CENSUS_EMIT_INDEX = "bucket_roller_snapshot"
 CENSUS_SOURCETYPE = "bucket_roller:census_placement"
 # v3.2.2 EXCLUSION-TALLY parity hook (the minimal seam extension - the row
 # seam above is UNCHANGED): the [bucket_roller_census] stanza emits ONE
-# summary event per run ALONGSIDE the bucket rows - same emit index,
+# summary event per run ALONGSIDE the bucket rows WHEN at least one row
+# survives the scope filter (all-rows-excluded -> no summary event: honest
+# empty census - see the stanza comment) - same emit index,
 # sourcetype CENSUS_SUMMARY_SOURCETYPE - carrying the SAME three skip
 # buckets census_rows() returns (internal / out_of_scope / unparsable) +
 # total_master_rows / emitted_rows / the ok true/false split. The counts
@@ -297,9 +301,10 @@ def census_rows(entries, scope_indexes=None, include_internal=False):
     {"internal": n, "out_of_scope": n, "unparsable": n} - every excluded row
     is COUNTED (the operator sees what left the census), never silently
     dropped and never fabricated back in. v3.2.2 parity: the stanza emits
-    this tally as ONE bucket_roller:census_summary event per run, DERIVED
-    from the same classified pass (same three buckets - CENSUS_SUMMARY_
-    SOURCETYPE).
+    this tally as ONE bucket_roller:census_summary event per run WHEN at
+    least one row survives the scope filter (all-rows-excluded -> none:
+    honest empty census), DERIVED from the same classified pass (same
+    three buckets - CENSUS_SUMMARY_SOURCETYPE).
     """
     rows = []
     skipped = {"internal": 0, "out_of_scope": 0, "unparsable": 0}
