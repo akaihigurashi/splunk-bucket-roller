@@ -1,5 +1,37 @@
 # Changelog
 
+## v3.1.2
+
+**Micro-fix release (v3.1.1 click-through findings, 2026-12-15).** Two
+honesty/robustness fixes from the p1 full click-through; no behaviour
+changes beyond the two pinned areas. Suite 122/122.
+
+* **Member caveat for the test-mode stop window**: the migration UI claimed
+  test mode never stops Splunk - true on standalone, FALSE on cluster
+  members (the M3 fixture path seeds legacy-format buckets through a brief
+  verified splunkd stop, the same machinery REAL runs use; live p1 E2E
+  proved the restart). Both surfaces now qualify the claim per topology:
+  standalone keeps "Splunk is NOT stopped"; cluster members get the clause
+  "a brief verified splunkd restart to seed fixtures (required, and the run
+  recovers automatically)" - calm, precise, no fear language. Webapp JS +
+  classic view XML, releases trees in lockstep; test 118 pins every surface.
+  The CLI's standalone-branch echo was already correct by construction.
+* **Node-role probe falls back to the cached local session for keyless API
+  contexts**: splunkd hands the handler a session key only for cookie-auth
+  dispatch - header-auth REST (`Authorization: Splunk <key>`) left it falsy,
+  so the status/verify role probe ate the auth wall and reported
+  `node_role=unknown` even though the node HAD a valid cached CLI session.
+  When the caller provides no operator session key, `_node_role` now falls
+  back to the node's cached local session (`~<service user>/.splunk/
+  authToken_*`, the SAME established identity the CLI autoloads for local
+  ops - a minimal Python reader mirroring the CLI's read rules: newest by
+  mtime, defensive XML/raw-key parse, operator-key charset validation) and
+  passes it through the SAME `BR_ROLE_SESSION_KEY` env channel. The operator
+  key keeps precedence; the key never rides argv, logs, notes, or payloads;
+  with neither key the var stays absent -> unchanged honest `unknown`
+  fail-safe. Memo semantics unchanged. Tests 119-122 pin precedence,
+  fallback, fail-safe, and the no-leak contract.
+
 ## v3.1.1
 
 **Hygiene + cosmetics release (v3.1.0 rehearsal findings).** Session-key

@@ -8471,6 +8471,10 @@ ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
 fx = sys.argv[2]
 SECRET = "SECRET-SESSION-KEY-t109-do-not-leak"
 os.environ.pop("BR_ROLE_SESSION_KEY", None)   # determinism: no ambient key
+# v3.1.2 hermeticity: the cached-session fallback reads the process home's
+# ~/.splunk/authToken_* - point the seam at an absent fixture dir so an
+# ambient cached session on the test machine can never feed the no-key leg.
+ba._cached_session_home = lambda: os.path.join(fx, "no-cached-home")
 
 def seen_key():
     with open(os.path.join(fx, "keyecho")) as f:
@@ -9154,6 +9158,233 @@ PYEOF
 }
 
 run_test "118. v3.1.2 member caveat - test-mode wording qualifies the stop claim per topology: EVERY surface keeps 'Splunk is NOT stopped' for standalone ONLY and adds the cluster-member clause (brief verified splunkd restart to seed fixtures; required, and the run recovers automatically) - webapp JS (source + mirror + releases/webapp) + classic view XML (source + releases/classic, well-formed); the CLI's standalone-branch echo is correct by construction and untouched" test_testmode_member_caveat_v312
+
+# ----------------------------------------------------------------------------
+# Tests 119-122: v3.1.2 node-role cached-session fallback. splunkd's
+# dispatch hands the handler a sessionKey ONLY for cookie-auth contexts;
+# header-auth REST ("Authorization: Splunk <key>") leaves self.sessionKey
+# falsy -> the probe ate 401x2 -> "unknown" while the node HAD a valid
+# cached CLI session (live p1 2026-12-15). _node_role now falls back to
+# _cached_session_key (the CLI's autoload read rules, minimal Python mirror)
+# through the SAME BR_ROLE_SESSION_KEY env channel. Harness idiom = test
+# 62/109's stub guard lib (env capture) + the v3.1.2 _cached_session_home
+# seam pointed at a fixture dir (hermetic).
+# ----------------------------------------------------------------------------
+_role_fx_setup() {   # _role_fx_setup <dir> <keyecho-file> -> fixture app tree + stub
+    local fx="$1" kecho="$2"
+    rm -rf "$fx"; mkdir -p "$fx/etc/apps/br/bin" "$fx/etc" "$fx/bin"
+    printf 'guid = role119\n' > "$fx/etc/instance.cfg"
+    printf '#!/bin/sh\nexit 0\n' > "$fx/bin/splunk"; chmod +x "$fx/bin/splunk"
+    cp "$APP_DIR/bin/br_api.py" "$APP_DIR/bin/br_logparse.py" \
+       "$APP_DIR/bin/br_eventcount.py" "$fx/etc/apps/br/bin/"
+    cat > "$fx/etc/apps/br/bin/br-cluster-guard.sh" <<'STUB_EOF'
+br_role_self_configure() {
+    printf '%s\n' "${BR_ROLE_SESSION_KEY:-UNSET}" > "$BR_TEST_ROLE_KEY_ECHO"
+    # v3.1.2 test 122: when the harness asks for it, dump the LIVE spawn's
+    # argv (the bash -c process cmdline = the subprocess.run argv) + env.
+    if [[ -n "${BR_TEST_ARGV_DUMP:-}" ]]; then
+        tr '\0' '\n' < "/proc/$$/cmdline" > "$BR_TEST_ARGV_DUMP" 2>/dev/null \
+            || printf '%s\n' "$0" "$1" > "$BR_TEST_ARGV_DUMP"
+        printf '%s\n' "${BR_ROLE_SESSION_KEY:-UNSET}" > "$BR_TEST_ENV_DUMP"
+    fi
+    printf 'member\nstub evidence: master/buckets 200\n'
+}
+br_cluster_report() { printf 'standalone\n'; }
+br_cluster_detail() { printf 'detail-line\n'; }
+STUB_EOF
+}
+
+test_role_probe_cached_precedence_v312() {
+    local fx="$TMPDIR_TEST/role119"
+    _role_fx_setup "$fx" "$fx/keyecho"
+    mkdir -p "$fx/home/.splunk"
+    printf '<auth><username>splunk</username><sessionkey>CACHED-KEY-t119-do-not-leak</sessionkey><cookie>splunkd_8089</cookie></auth>\n' \
+        > "$fx/home/.splunk/authToken_splunk_8089"
+
+    BUCKET_ROLLER_SPLUNK_HOME="$fx" BR_TEST_ROLE_KEY_ECHO="$fx/keyecho" \
+    python3 - "$fx/etc/apps/br/bin/br_api.py" "$fx" <<'PYEOF' || return 1
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+fx = sys.argv[2]
+os.environ.pop("BR_ROLE_SESSION_KEY", None)      # no ambient env key
+ba._cached_session_home = lambda: os.path.join(fx, "home")   # v3.1.2 seam
+# reader sanity: the fixture cache IS usable (XML shape, lab-verified)
+assert ba._cached_session_key() == "CACHED-KEY-t119-do-not-leak"
+# (i) OPERATOR KEY WINS over the cached session: both present -> the probe
+# env carries the operator key (precedence), never the cached one.
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+out = ba._node_role(force=True, session_key="OPERATOR-KEY-t119")
+assert out["role"] == "member", out
+seen = open(os.path.join(fx, "keyecho")).read().strip()
+assert seen == "OPERATOR-KEY-t119", "operator key lost precedence: %r" % seen
+assert "CACHED-KEY-t119-do-not-leak" not in json.dumps(out), "cached key leaked"
+print("ok")
+PYEOF
+
+    rm -rf "$fx"
+    return 0
+}
+
+run_test "119. v3.1.2 node-role cached-session fallback, precedence: operator key WINS over the node's cached local CLI session - both present, the probe env carries the OPERATOR key (stub-lib env capture, test-62/109 idiom); the cached key never rides the probe return" test_role_probe_cached_precedence_v312
+
+test_role_probe_cached_fallback_v312() {
+    local fx="$TMPDIR_TEST/role120"
+    _role_fx_setup "$fx" "$fx/keyecho"
+    mkdir -p "$fx/home/.splunk"
+    printf '<auth><username>splunk</username><sessionkey>CACHED-KEY-t120-do-not-leak</sessionkey><cookie>splunkd_8089</cookie></auth>\n' \
+        > "$fx/home/.splunk/authToken_splunk_8089"
+
+    BUCKET_ROLLER_SPLUNK_HOME="$fx" BR_TEST_ROLE_KEY_ECHO="$fx/keyecho" \
+    python3 - "$fx/etc/apps/br/bin/br_api.py" "$fx" <<'PYEOF' || return 1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+fx = sys.argv[2]
+os.environ.pop("BR_ROLE_SESSION_KEY", None)      # no ambient env key
+ba._cached_session_home = lambda: os.path.join(fx, "home")   # v3.1.2 seam
+
+def seen():
+    with open(os.path.join(fx, "keyecho")) as f:
+        return f.read().strip()
+
+# (ii) NO operator key (header-auth dispatch shape) + cached session present
+# -> the probe env carries the CACHED key (pre-v3.1.2: var absent -> 401x2
+# -> "unknown" on a node that HAD a valid local session).
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+out = ba._node_role()
+assert out["role"] == "member", out
+assert seen() == "CACHED-KEY-t120-do-not-leak", \
+    "cached session not threaded into the probe env: %r" % seen()
+
+# reader contract (the CLI autoload rules mirrored): raw key with a
+# `username:` prefix strips the prefix; an empty <sessionkey> is rejected;
+# NEWEST file by mtime wins. Explicit epochs - never wall-clock-racy.
+home = os.path.join(fx, "home", ".splunk")
+raw = os.path.join(home, "authToken_splunk_8088")
+with open(raw, "w") as f:
+    f.write("splunk:RAW-KEY-t120\n")
+os.utime(raw, (1000, 1000))   # older than the XML fixture -> must NOT win
+assert ba._cached_session_key() == "CACHED-KEY-t120-do-not-leak"
+os.utime(raw, (5000, 5000))   # now newer than 8089 -> newest-by-mtime wins
+os.utime(os.path.join(home, "authToken_splunk_8089"), (2000, 2000))
+assert ba._cached_session_key() == "RAW-KEY-t120", "newest-by-mtime rule broke"
+empty = os.path.join(home, "authToken_splunk_8087")
+with open(empty, "w") as f:
+    f.write("<auth><username>splunk</username><sessionkey></sessionkey></auth>\n")
+os.utime(empty, (9000, 9000))   # newest -> its EMPTY key must be rejected
+assert ba._cached_session_key() == "", "empty <sessionkey> must be rejected"
+print("ok")
+PYEOF
+
+    rm -rf "$fx"
+    return 0
+}
+
+run_test "120. v3.1.2 node-role cached-session fallback: no operator key + cached session present -> the probe env carries the CACHED key (stub-lib env capture, test-62/109 idiom - pre-fix: var absent -> 401x2 -> 'unknown' on a node with a valid local session); reader contract pinned: username:-prefix raw keys strip, empty <sessionkey> rejects, NEWEST-by-mtime wins" test_role_probe_cached_fallback_v312
+
+test_role_probe_cached_absent_v312() {
+    local fx="$TMPDIR_TEST/role121"
+    _role_fx_setup "$fx" "$fx/keyecho"
+    mkdir -p "$fx/home/.splunk"   # present but NO authToken_* file (never logged in)
+
+    BUCKET_ROLLER_SPLUNK_HOME="$fx" BR_TEST_ROLE_KEY_ECHO="$fx/keyecho" \
+    python3 - "$fx/etc/apps/br/bin/br_api.py" "$fx" <<'PYEOF' || return 1
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+fx = sys.argv[2]
+os.environ.pop("BR_ROLE_SESSION_KEY", None)      # no ambient env key
+
+def seen():
+    with open(os.path.join(fx, "keyecho")) as f:
+        return f.read().strip()
+
+# (iii) NEITHER operator key NOR cached session -> var ABSENT -> the unauth
+# probe -> designed unknown fail-safe, byte-identical to pre-v3.1.2.
+home = os.path.join(fx, "home")
+ba._cached_session_home = lambda: home
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+out = ba._node_role()
+assert seen() == "UNSET", "keyless context leaked a key into the probe env: %r" % seen()
+assert "CACHED" not in json.dumps(out), out
+# absent home dir entirely -> same honest outcome (never raises)
+ba._cached_session_home = lambda: os.path.join(fx, "no-such-home")
+assert ba._cached_session_key() == ""
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+ba._node_role()
+assert seen() == "UNSET"
+# unusable cache file (whitespace inside the key) -> rejected -> UNSET
+with open(os.path.join(home, ".splunk", "authToken_splunk_8089"), "w") as f:
+    f.write("BAD KEY WITH SPACES\n")
+ba._cached_session_home = lambda: home
+assert ba._cached_session_key() == ""
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+ba._node_role()
+assert seen() == "UNSET", "an unusable cache file must not reach the probe env"
+print("ok")
+PYEOF
+
+    rm -rf "$fx"
+    return 0
+}
+
+run_test "121. v3.1.2 node-role cached-session fallback, fail-safe: NEITHER operator key NOR cached session -> BR_ROLE_SESSION_KEY stays ABSENT (unauth probe -> designed unknown fail-safe, byte-identical to pre-v3.1.2) across an empty cache dir, an absent home dir, and an unusable (whitespace) cache file - never raises, never invents a key" test_role_probe_cached_absent_v312
+
+test_role_probe_cached_no_leak_v312() {
+    local fx="$TMPDIR_TEST/role122"
+    _role_fx_setup "$fx" "$fx/keyecho"
+    mkdir -p "$fx/home/.splunk"
+    printf '<auth><username>splunk</username><sessionkey>CACHED-KEY-t122-do-not-leak</sessionkey><cookie>splunkd_8089</cookie></auth>\n' \
+        > "$fx/home/.splunk/authToken_splunk_8089"
+
+    BUCKET_ROLLER_SPLUNK_HOME="$fx" BR_TEST_ROLE_KEY_ECHO="$fx/keyecho" \
+    BR_TEST_ARGV_DUMP="$fx/argv.txt" BR_TEST_ENV_DUMP="$fx/env.txt" \
+    python3 - "$fx/etc/apps/br/bin/br_api.py" "$fx" <<'PYEOF' || return 1
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("br_api", sys.argv[1])
+ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)
+fx = sys.argv[2]
+SECRET = "CACHED-KEY-t122-do-not-leak"
+os.environ.pop("BR_ROLE_SESSION_KEY", None)      # no ambient env key
+ba._cached_session_home = lambda: os.path.join(fx, "home")   # v3.1.2 seam
+
+# (iv) NO LEAK on the cached path: the key rides the probe ENV ONLY -
+# never the spawn argv, never the probe return, never the status payload.
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+out = ba._node_role()
+assert out["role"] == "member", out
+argv_dump = open(os.environ["BR_TEST_ARGV_DUMP"]).read()
+env_dump = open(os.environ["BR_TEST_ENV_DUMP"]).read()
+assert SECRET in env_dump, "cached key never reached the probe env"
+assert SECRET not in argv_dump, "cached key leaked into the spawn argv"
+assert SECRET not in json.dumps(out), "cached key leaked into the probe return"
+
+# build_payload (status call site): fresh memo -> REAL spawn carries the
+# cached key; the payload JSON carries ONLY the role string.
+ba._ROLE_CACHE[0] = 0.0; ba._ROLE_CACHE[1] = None
+ba.LOG_FILE = os.path.join(fx, "absent.log")
+ba.LIFECYCLE_FILE = os.path.join(fx, "absent-lifecycle.ndjson")
+ba.INDEX_MGMT_URI = "http://127.0.0.1:1"   # dead endpoint: honest local fallback
+ident = ba._idx_identity()
+for name, vkey in (("audit", "rows"), ("snapshot", "records"),
+                   ("verify", "records"), ("lifecycle", "anchors")):
+    ba._cache_write(name, {"identity": ident, vkey: None,
+                           "error": "management REST unreachable after retry: fixture"})
+payload = ba.build_payload()   # keyless handler context (header-auth shape)
+assert SECRET in open(os.environ["BR_TEST_ENV_DUMP"]).read(), \
+    "build_payload did not thread the cached key into the probe"
+blob = json.dumps(payload)
+assert SECRET not in blob, "cached session key leaked into the status payload"
+assert payload["verify"]["node_role"] in ("master", "member", "standalone", "unknown")
+print("ok")
+PYEOF
+
+    rm -rf "$fx"
+    return 0
+}
+
+run_test "122. v3.1.2 node-role cached-session fallback, hygiene: the cached key rides the probe ENV ONLY - LIVE stub-spawn capture pins it absent from the spawn argv AND the probe returns AND the status payload JSON (build_payload keyless context; env-passing only, same discipline as DEFECT Q)" test_role_probe_cached_no_leak_v312
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

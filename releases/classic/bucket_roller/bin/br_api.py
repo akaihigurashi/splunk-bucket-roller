@@ -468,6 +468,84 @@ def _guard():
 _ROLE_CACHE = [0.0, None]   # [ts, {"role": ..., "note": ...}] - 30 s memo
 
 
+def _key_bad_char(c):
+    """True when c is whitespace or a control character - the CLI's charset
+    rejection rule for session keys (bucket-roller --auth/BUCKET_ROLLER_AUTH
+    validation: any OTHER printable charset is accepted - real Splunk keys
+    carry ^ * + / =)."""
+    return c.isspace() or ord(c) < 32 or ord(c) == 127
+
+
+def _cached_session_home():
+    """v3.1.2 hermeticity seam: the home dir whose ~/.splunk/authToken_* files
+    hold the node's CACHED LOCAL CLI sessions. Mirrors the CLI's service-user
+    resolution (autoload_cached_session reads ~<service user>/.splunk): the
+    BUCKET_ROLLER_SPLUNK_USER env channel wins when set, else the PROCESS
+    user - splunkd handlers run AS the service user, so ~ IS the service
+    user's home there (the same established identity the CLI autoloads for
+    local ops). Tests point it at a fixture dir (same seam idiom as the CLI's
+    splunk_user_home; production behaviour unchanged)."""
+    u = os.environ.get("BUCKET_ROLLER_SPLUNK_USER", "")
+    if u:
+        try:
+            import pwd
+            return pwd.getpwnam(u).pw_dir
+        except (ImportError, KeyError):
+            return "/home/" + u
+    return os.path.expanduser("~")
+
+
+def _cached_session_key():
+    """v3.1.2: the node's CACHED LOCAL CLI session key ("" when none is
+    usable) - a minimal Python reader mirroring the CLI's
+    autoload_cached_session read rules. No such helper existed in br_api or
+    the guard lib (the bash autoload is not callable from the handler), so
+    the rules are mirrored minimally here: glob ~/.splunk/authToken_* and
+    pick the NEWEST by mtime (the CLI's rule); parse defensively (an XML
+    <sessionkey> element, else a raw key with a `username:` prefix stripped
+    when the remainder still looks like a key); strip ONE stray trailing CR;
+    reject via the SAME charset rule as an operator-supplied key (empty /
+    whitespace / control chars / > 1024 chars). NEVER raises, NEVER logs or
+    returns anything but '' or the key (the value never rides notes, argv or
+    payloads). Consumed ONLY as the _node_role fallback when the handler has
+    no operator session; the operator key keeps precedence there."""
+    try:
+        import glob
+        files = glob.glob(os.path.join(_cached_session_home(),
+                                       ".splunk", "authToken_*"))
+        newest, newest_mt = "", -1.0
+        for f in files:
+            try:
+                mt = os.stat(f).st_mtime
+            except OSError:
+                continue
+            if mt >= newest_mt:
+                newest_mt, newest = mt, f
+        if not newest:
+            return ""
+        with open(newest, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+    except (OSError, ValueError):
+        return ""
+    content = content.rstrip("\n")   # the CLI's $(cat) strips trailing newlines
+    key = ""
+    if "<sessionkey>" in content:
+        key = content.split("<sessionkey>", 1)[1].split("</sessionkey>", 1)[0]
+    elif "<" not in content and ">" not in content:
+        key = content
+        if ":" in key:
+            maybe = key.split(":", 1)[1]
+            if maybe and not any(_key_bad_char(c) for c in maybe):
+                key = maybe
+    else:
+        key = ""                     # markup without a sessionkey element
+    if key.endswith("\r"):           # the CLI strips ONE stray trailing CR
+        key = key[:-1]
+    if not key or len(key) > 1024 or any(_key_bad_char(c) for c in key):
+        return ""
+    return key
+
+
 def _node_role(force=False, session_key=None):
     """Node placement role via the shared guard lib (v3.1.0 placement leg):
     master|member|standalone|unknown. ONE subprocess (br_role_self_configure -
@@ -491,7 +569,19 @@ def _node_role(force=False, session_key=None):
     No key (anonymous context) -> var absent -> unauth probe -> honest
     fail-safe, byte-identical to pre-fix behavior. Memo note: a memoized
     "unknown" can persist up to the 30 s TTL after a key becomes available
-    (acceptable - the TTL expiry re-probes with the key)."""
+    (acceptable - the TTL expiry re-probes with the key).
+
+    v3.1.2 fallback: splunkd's dispatch hands the handler a sessionKey ONLY
+    for cookie-auth contexts - header-auth REST ("Authorization: Splunk
+    <key>") leaves self.sessionKey falsy (live p1 2026-12-15: the API under
+    header auth reported verify.node_role=unknown even though the node HAD
+    a valid cached CLI session). When the caller passes no session key,
+    _node_role falls back to the node's CACHED LOCAL session
+    (_cached_session_key - ~/.splunk/authToken_*, the SAME established
+    identity the CLI autoloads for local ops) through the SAME
+    BR_ROLE_SESSION_KEY env channel. The operator key keeps precedence;
+    with neither key the var stays ABSENT -> unchanged honest fail-safe.
+    Memo semantics unchanged."""
     if not force and _ROLE_CACHE[1] and time.time() - _ROLE_CACHE[0] < 30:
         return _ROLE_CACHE[1]
     out = {"role": "unknown", "note": "role probe unavailable from the web UI"}
@@ -502,6 +592,14 @@ def _node_role(force=False, session_key=None):
             # DEFECT Q: operator session key -> probe env ONLY (never logged,
             # never returned); the guard lib reads BR_ROLE_SESSION_KEY first.
             env["BR_ROLE_SESSION_KEY"] = session_key
+        else:
+            # v3.1.2: keyless API context (header-auth dispatch) -> the node's
+            # cached local CLI session instead of an unauth probe (ENV-only;
+            # never logged/returned). No usable cache -> var ABSENT -> the
+            # honest fail-safe, byte-identical to pre-v3.1.2.
+            cached = _cached_session_key()
+            if cached:
+                env["BR_ROLE_SESSION_KEY"] = cached
         proc = subprocess.run(
             ["bash", "-c", 'source "$1"; br_role_self_configure', "bash", GUARD_LIB],
             capture_output=True, text=True, timeout=15, env=env)
