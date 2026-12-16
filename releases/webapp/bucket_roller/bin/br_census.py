@@ -59,29 +59,28 @@ replication-in-flight + server list); the stanza derives a count-based
 status (rep_count_by_site vs search_count_by_site, single default site)
 with an honest "unknown" fallback. NEVER a fabricated status.
 
-EMIT SEAM (single documented decision point - v3.2.0 owner decision):
-  census_emit_target() is THE seam - one function, one place where a
-  census row's destination is decided. Default: CM-local emit into
-  bucket_roller_snapshot (the [bucket_roller_census] stanza's collect
-  target matches these constants; harness test pins the lockstep).
+EMIT SEAM (single documented decision point - owner decision FINAL
+2026-12-16, verbatim: "everything needs to be inside of indexes. no
+hec"): census_emit_target() is THE seam - one function, one place where
+a census row's destination is decided. Default: CM-local emit into
+bucket_roller_snapshot (the [bucket_roller_census] stanza's collect
+target matches these constants; harness test pins the lockstep).
 
-  HONEST NOTE: the CM is NOT in the indexing tier (mode=manager;
-  peer/buckets answers 503 "Cluster peer is not enabled on this node")
-  and carries NO bucket_roller_snapshot index locally (recon evidence
-  2026-12-16) - CM-local census rows are (a) likely to error until an
-  operator creates the index on the CM, and (b) NOT readable through the
-  p1-side audit path even if created (p1 UI/proof-check reads
-  peer-local indexes; the CM is not a search peer there).
+  DELIVERY HOOK - None is FINAL, not a TODO: census rows are INDEXED
+  EVENTS ONLY - no HEC, no cross-node delivery, no firewall exposure.
+  CM-local index + an audit-time search of that index ON THE CM is the
+  chosen requirement-3 proof path. There is NO cross-node delivery,
+  ever, without a new owner order.
 
-  DELIVERY HOOK - TODO(owner decision), NOT WIRED: cross-node delivery
-  (CM -> indexer ingest) is the only way CM-position measurements become
-  p1-readable. It is blocked on an OWNER DECISION: the customer
-  zero-credential constraint forbids indexer->CM remote CLI; the
-  CM->indexer direction still needs an owner call on credential handling
-  + transport (lab recon 2026-12-16: 8088/HEC closed CM->p1, only 8089
-  open; 9997 closed). DO NOT wire cross-node delivery without explicit
-  sign-off. Options table: round report (CM->indexer ingest / proof read
-  on the CM at audit time / footprint change).
+  DESIGN CONSEQUENCE (of the decision above, not an open question): the
+  CM is NOT in the indexing tier (mode=manager; peer/buckets answers 503
+  "Cluster peer is not enabled on this node") and carries NO
+  bucket_roller_snapshot index locally (recon evidence 2026-12-16) -
+  CM-local census rows are (a) likely to error until an operator
+  creates the index on the CM, and (b) NOT readable through the p1-side
+  audit path even if created (p1 UI/proof-check reads peer-local
+  indexes; the CM is not a search peer there). The requirement-3 proof
+  is therefore searched on the CM at proof time.
 
 Exit codes: 0 = computed (rows MAY be zero - that is honest); 1 = input
 or transport failure (honest error JSON on stdout, never a fabricated
@@ -101,22 +100,25 @@ THRESHOLD = 2          # owner hard requirement 3: >= 2 different indexers
 CENSUS_EMIT_INDEX = "bucket_roller_snapshot"
 CENSUS_SOURCETYPE = "bucket_roller:census_placement"
 
-# DELIVERY HOOK - TODO(owner decision), NOT WIRED. See the module docstring:
-# cross-node delivery (CM -> indexer ingest) needs an owner decision (zero-
-# credential constraint + 8088 closed CM->p1 per lab recon 2026-12-16).
-# None = CM-local emit only. Do NOT replace with a delivery mechanism
-# without explicit sign-off.
+# DELIVERY HOOK - None is FINAL (owner decision 2026-12-16, verbatim:
+# "everything needs to be inside of indexes. no hec"): census rows are
+# indexed events only - no HEC, no cross-node delivery, no firewall
+# exposure; the requirement-3 proof is searched on the CM at audit time.
+# See the module docstring. Do NOT replace with a delivery mechanism
+# without a NEW owner order.
 DELIVERY_HOOK = None
 
 EMIT_HONEST_NOTE = (
-    "CM-local emit (default): the census runs on the cluster MANAGER, which "
-    "is NOT in the indexing tier (mode=manager; peer/buckets 503) and "
-    "carries no bucket_roller_snapshot index locally (recon 2026-12-16) - "
-    "CM-local census rows are NOT readable through the p1-side audit path "
-    "(p1 UI/proof-check reads peer-local indexes). Cross-node delivery is an "
-    "OPEN owner decision (zero-credential constraint + 8088 closed CM->p1); "
-    "until then rows stay CM-local and the delivery hook is TODO. This note "
-    "is topology truth, not a measurement."
+    "CM-local emit (FINAL by owner decision 2026-12-16: indexes only, no "
+    "HEC): the census runs on the cluster MANAGER, which is NOT in the "
+    "indexing tier (mode=manager; peer/buckets 503) and carries no "
+    "bucket_roller_snapshot index locally (recon 2026-12-16) - CM-local "
+    "census rows are NOT readable through the p1-side audit path (p1 "
+    "UI/proof-check reads peer-local indexes). That is a DESIGN "
+    "CONSEQUENCE of the decision, not an open question: rows are CM-local "
+    "by design and the requirement-3 proof is searched on the CM at audit "
+    "time. No cross-node delivery, ever, without a new owner order. This "
+    "note is topology truth, not a measurement."
 )
 
 # peer status values that mean replication is IN FLIGHT (mirrors
@@ -128,11 +130,14 @@ STREAMING_STATUSES = {"streamingsource", "streamingtarget", "replicating",
 def census_emit_target():
     """THE emit seam (v3.2.0): where a census row's destination is decided.
 
-    Returns the seam dict: index + sourcetype + delivery_hook (None = CM-local
-    only, TODO owner decision) + the honest note about p1 audit-path
-    visibility. The [bucket_roller_census] stanza's collect clause MUST match
-    index/sourcetype (harness test pins the lockstep). Changing the destination
-    = changing THIS function + the stanza together, never one side alone.
+    Returns the seam dict: index + sourcetype + delivery_hook (None = FINAL
+    CM-local by owner decision 2026-12-16: indexes only, no HEC) + the
+    honest note about p1 audit-path visibility (a DESIGN CONSEQUENCE of the
+    decision, not an open question). The [bucket_roller_census] stanza's
+    collect clause MUST match index/sourcetype (harness test pins the
+    lockstep). Changing the destination = changing THIS function + the
+    stanza together, never one side alone - and never without a NEW owner
+    order.
     """
     return {
         "index": CENSUS_EMIT_INDEX,
@@ -306,9 +311,10 @@ def census_rows(entries, scope_indexes=None, include_internal=False):
                     % (peers_total, THRESHOLD))
         if status_note:
             note += "; " + status_note
-        note += ("; emit: CM-local %s via the br_census.py EMIT seam (p1 "
-                 "audit-path visibility = OPEN owner decision, delivery hook "
-                 "TODO)" % CENSUS_EMIT_INDEX)
+        note += ("; emit: CM-local %s via the br_census.py EMIT seam (owner "
+                 "decision 2026-12-16: indexes only, no HEC - rows are "
+                 "CM-local by design; requirement-3 proof searched on the CM "
+                 "at audit time)" % CENSUS_EMIT_INDEX)
         rows.append({
             "bucket_new": title,          # master-view title VERBATIM (see
                                           # module docstring - not a db-dir)

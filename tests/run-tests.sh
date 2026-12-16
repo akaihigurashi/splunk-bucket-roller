@@ -10434,8 +10434,9 @@ run_test "151. v3.2.0 census stanza conf shape: [bucket_roller_census] ships dis
 test_census_emit_seam_v320() {
     # The EMIT TARGET is a SINGLE documented seam (one function/constants) in
     # br_census.py; the stanza collect clause matches it (lockstep); the
-    # delivery hook is TODO(owner decision), NOT wired. FAILS if either side
-    # drifts or a delivery mechanism gets wired without sign-off.
+    # delivery hook is None FINAL (owner decision 2026-12-16: indexes only,
+    # no HEC). FAILS if either side drifts or a delivery mechanism gets wired
+    # without a NEW owner order.
     local conf="$APP_DIR/default/savedsearches.conf" py="$APP_DIR/bin/br_census.py"
     [[ -f "$py" ]] || { printf '  %s missing\n' "$py" >&2; return 1; }
     python3 - "$py" "$conf" <<'PYEOF' || return 1
@@ -10446,13 +10447,14 @@ bc = importlib.util.module_from_spec(spec); spec.loader.exec_module(bc)
 seam = bc.census_emit_target()
 assert seam["index"] == bc.CENSUS_EMIT_INDEX == "bucket_roller_snapshot", seam
 assert seam["sourcetype"] == bc.CENSUS_SOURCETYPE == "bucket_roller:census_placement", seam
-# delivery hook: TODO(owner decision), NOT wired
+# delivery hook: None is FINAL (owner decision 2026-12-16: indexes only, no HEC)
 assert seam["delivery_hook"] is None and bc.DELIVERY_HOOK is None, \
-    "delivery hook must stay None until the owner decision (no cross-node wiring)"
-# the honest note: CM-local emit is NOT p1-audit-readable (recon 2026-12-16)
+    "delivery hook must stay None - owner decision 2026-12-16: indexes only, no HEC"
+# the honest note: CM-local emit is NOT p1-audit-readable (DESIGN CONSEQUENCE
+# of the owner decision, recon 2026-12-16)
 note = seam["honest_note"]
 for frag in ("NOT in the indexing tier", "NOT readable through the p1-side audit path",
-             "OPEN owner decision"):
+             "DESIGN CONSEQUENCE"):
     assert frag in note, "emit-seam honest note missing %r" % frag
 # lockstep: the stanza collect clause carries the seam index+sourcetype
 conf = open(sys.argv[2]).read()
@@ -10463,7 +10465,7 @@ PYEOF
     return 0
 }
 
-run_test "152. v3.2.0 EMIT seam: census_emit_target() is the single documented destination decision (index=bucket_roller_snapshot + sourcetype=bucket_roller:census_placement constants), delivery_hook stays None (TODO owner decision - cross-node delivery NOT wired without sign-off), honest note carries the CM-not-indexing-tier / p1-not-readable / open-owner-decision topology truth; the stanza collect clause matches the seam (lockstep both directions)" test_census_emit_seam_v320
+run_test "152. v3.2.0 EMIT seam: census_emit_target() is the single documented destination decision (index=bucket_roller_snapshot + sourcetype=bucket_roller:census_placement constants), delivery_hook stays None (FINAL per owner decision 2026-12-16: indexes only, no HEC - no cross-node delivery without a NEW owner order), honest note carries the CM-not-indexing-tier / p1-not-readable topology truth as a DESIGN CONSEQUENCE of the decision; the stanza collect clause matches the seam (lockstep both directions)" test_census_emit_seam_v320
 
 test_census_peers_count_v320() {
     # peers_total counting INCLUDING multi-peer + the not-countable rule.
@@ -10700,14 +10702,14 @@ assert "master-buckets endpoint not served/reachable" in note, note
 import inspect
 src = inspect.getsource(bc)
 for frag in ("status UNKNOWN (honest)", "census UNKNOWN, honest", "never fabricated",
-             "TODO(owner decision)"):
+             "no hec"):
     assert frag in src, "honesty idiom missing: %r" % frag
 print("ok")
 PYEOF
     return 0
 }
 
-run_test "158. v3.2.0 census endpoint-not-served / no-match honesty (placement idiom): zero entries -> ZERO rows (honest empty census, never invented buckets); endpoint_unavailable_note is the honest UNKNOWN naming the failure; the module keeps its never-fabricate idioms (status/scope honesty + delivery TODO(owner decision))" test_census_not_served_honesty_v320
+run_test "158. v3.2.0 census endpoint-not-served / no-match honesty (placement idiom): zero entries -> ZERO rows (honest empty census, never invented buckets); endpoint_unavailable_note is the honest UNKNOWN naming the failure; the module keeps its never-fabricate idioms (status/scope honesty + delivery FINAL per owner decision 2026-12-16: indexes only, no hec)" test_census_not_served_honesty_v320
 
 test_census_title_parse_and_mirrors_v320() {
     # Title parsing (mirrors the stanza's component extraction) + releases
