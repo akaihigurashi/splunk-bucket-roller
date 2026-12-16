@@ -3,9 +3,11 @@
 ## v3.2.2
 
 **Fix round (census exclusion-tally gap, CM live proof 2026-12-16).** Suite
-155/155 - test 161 added (census_summary pins: the three skip-count evals +
-ok split + same-pass eventstats + one-rest guard + ×3-tree lockstep);
-tests 82/151/157 pin wording updated for the skip_class scope rule.
+155/155 - test 161 added (census_summary DERIVATION pins: same-pass
+eventstats + collect pass-through + stats max aggregation +
+literal-zero-init forbidden + one-rest guard + ×3-tree lockstep); tests
+151/157 pin wording updated for the skip_class scope rule + the
+tally-carrying row table.
 
 * v3.2.2: census stanza emits the exclusion tally (census_summary) — no
   silently dropped rows. The reference impl (`br_census.py census_rows`)
@@ -16,11 +18,17 @@ tests 82/151/157 pin wording updated for the skip_class scope rule.
   CM live proof 2026-12-16: 298 master-view rows → 75 census rows; the 223
   internal exclusions were invisible anywhere. Now the stanza classifies
   every row (`skip_class`), counts the SAME three buckets in the SAME
-  pipeline pass (eventstats — one endpoint read, never a second search) and
-  emits ONE summary event per run alongside the bucket rows (`collect ...
+  pipeline pass (`eventstats` — one endpoint read, never a second search),
+  CARRIES the seven tally fields on the census rows through the `collect`
+  PASS-THROUGH (collect is non-transforming — live-proved on p1 Splunk
+  9.4.16: tallies arrive intact after collect) and aggregates them with a
+  `stats max()` into ONE summary event per run (`collect ...
   sourcetype=bucket_roller:census_summary` on the EMIT-seam index):
   total_master_rows + unparsable/internal/out_of_scope exclusions +
-  emitted_rows + the ok_true/ok_false split. out_of_scope=0 is honest (the
+  emitted_rows + the ok_true/ok_false split. Counts are DERIVED, never
+  seeded — a subsearch is a distinct job and CANNOT see parent-stream
+  fields (official docs "About subsearches"), so no literal-zero init
+  exists anywhere in the summary path. out_of_scope=0 is honest (the
   stanza configures no scope_indexes allow-list). `br_census.py` gains the
   CENSUS_SUMMARY_SOURCETYPE lockstep constant; `savedsearches.conf` mirrored
   across all three trees (lockstep tests 159/161).

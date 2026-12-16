@@ -47,7 +47,10 @@ Target scope decision (v3.2.0 recon, CM 172.20.20.91, 2026-12-16):
   include_internal=True (full coverage). Unparsable titles are SKIPPED
   (counted, never fabricated) - the stanza mirrors with the skip_class
   classification (`where skip_class=="in_scope"`) AND, since v3.2.2, emits
-  this very tally as a bucket_roller:census_summary event per run: the
+  this very tally as ONE bucket_roller:census_summary event per run: the
+  counts are DERIVED from the same classified pass (eventstats tallies ride
+  the census_placement rows through the collect pass-through; a stats
+  max() aggregates them - never a subsearch, never seeded zeros), so the
   operator sees what left the census on BOTH paths (CENSUS_SUMMARY_
   SOURCETYPE = the lockstep constant).
 
@@ -107,10 +110,13 @@ CENSUS_SOURCETYPE = "bucket_roller:census_placement"
 # summary event per run ALONGSIDE the bucket rows - same emit index,
 # sourcetype CENSUS_SUMMARY_SOURCETYPE - carrying the SAME three skip
 # buckets census_rows() returns (internal / out_of_scope / unparsable) +
-# total_master_rows / emitted_rows / the ok true/false split. The stanza's
+# total_master_rows / emitted_rows / the ok true/false split. The counts
+# are DERIVED from the same classified pass (eventstats tallies ride the
+# census_placement rows through the collect pass-through; a stats max()
+# aggregates them - never a subsearch, never seeded zeros). The stanza's
 # summary collect clause MUST match this constant (harness test 161 pins
-# the lockstep, same pattern as test 152 for the row seam) - changing it =
-# changing BOTH sides together, never one side alone.
+# the lockstep + the derivation, same pattern as test 152 for the row seam)
+# - changing it = changing BOTH sides together, never one side alone.
 CENSUS_SUMMARY_SOURCETYPE = "bucket_roller:census_summary"
 
 # DELIVERY HOOK - None is FINAL (owner decision 2026-12-16, verbatim:
@@ -291,8 +297,9 @@ def census_rows(entries, scope_indexes=None, include_internal=False):
     {"internal": n, "out_of_scope": n, "unparsable": n} - every excluded row
     is COUNTED (the operator sees what left the census), never silently
     dropped and never fabricated back in. v3.2.2 parity: the stanza emits
-    this tally as ONE bucket_roller:census_summary event per run (same
-    three buckets, same pipeline pass - CENSUS_SUMMARY_SOURCETYPE).
+    this tally as ONE bucket_roller:census_summary event per run, DERIVED
+    from the same classified pass (same three buckets - CENSUS_SUMMARY_
+    SOURCETYPE).
     """
     rows = []
     skipped = {"internal": 0, "out_of_scope": 0, "unparsable": 0}
