@@ -17,7 +17,6 @@
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.history = {
     title: "calaguard · bucket roller — run history",
-    mount: { sceneOpacity: .5, trailsOpacity: .55 },
     load: function () { return D.api().then(map); },
     env: function (s) { return s.runs.length + " runs · " + s.failed + " failed"; },
     render: function (s) {

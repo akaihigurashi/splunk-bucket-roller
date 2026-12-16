@@ -31,6 +31,17 @@ changes beyond the two pinned areas. Suite 122/122.
   with neither key the var stays absent -> unchanged honest `unknown`
   fail-safe. Memo semantics unchanged. Tests 119-122 pin precedence,
   fallback, fail-safe, and the no-leak contract.
+* **Animated background scene removed (owner speed order)**: the webapp's
+  void-scene engine (scene.js + scene.css - nebula glows, the 3D swarm of
+  per-bucket blocks, comet trails + ember focal, dust, the FPS-degrade and
+  hidden-tab pause hooks) is GONE entirely - no default-off flag, no media
+  gate. Every mount/include dropped (index.html, the shell router's per-route
+  mount, all eight screens' scene options; the progress gauge now renders its
+  final value directly instead of the count-up animation); the brand base
+  scene.css carried (fonts, :root tokens, reset) moved into app.css in the
+  same cascade order, so colors/typography/card styling are untouched.
+  Releases trees in lockstep; test 123 pins the absence on every live
+  surface, tests 52/56 retired their scene halves with it.
 
 ## v3.1.1
 

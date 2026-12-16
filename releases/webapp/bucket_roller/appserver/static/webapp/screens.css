@@ -262,12 +262,11 @@ a.rec-link:hover{color:var(--brand-text);border-bottom-style:solid}
 
 /* ---------- print: the Management Record as a paper document ----------
    Brand paper mode (Brand Book tokens): snow ground, granite-950 text,
-   surface-2 table heads, line borders. Chrome (nav/banner/CTAs/scene) goes;
+   surface-2 table heads, line borders. Chrome (nav/banner/CTAs) goes;
    the record keeps every number - it is the audit document. */
 @media print{
   body{background:#faf8f7;color:#1e0f1c;overflow:visible}
-  #nav,#brbanner,.no-print,.ctarow,.crumb,.foot,.livestamp,
-  #stage,#trails,.neb{display:none!important}
+  #nav,#brbanner,.no-print,.ctarow,.crumb,.foot,.livestamp{display:none!important}
   .wrap{padding:0;min-height:0}
   .panel,.doc{background:#fff;border:1px solid #e3d8e0;box-shadow:none;
     backdrop-filter:none;-webkit-backdrop-filter:none;animation:none}

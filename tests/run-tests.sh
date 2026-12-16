@@ -3041,9 +3041,11 @@ run_test "51. webapp data layer: br_logparse fixtures + py gates + restmap/endpo
 # Test 52: v2.9.3 audit fixes. M1 candidate policy against a fixture that
 # mirrors the LIVE lab layout (service stores + audit + "_" stores + two real
 # user indexes) - fails pre-fix; queue-allowlist drift guard; M2 guard detail
-# per mode via the lib's stub probe file; M3 scene.js audit escaping and M4
-# in-flight mapping exercised through the REAL webapp modules under node with
-# minimal DOM stubs (fixture log lines copied from actual CLI output).
+# per mode via the lib's stub probe file; M4 in-flight mapping exercised
+# through the REAL webapp modules under node with minimal DOM stubs (fixture
+# log lines copied from actual CLI output). M3 (scene.js audit-line XSS
+# escaping) retired v3.1.2 WITH the scene engine - no shipped code path builds
+# audit lines from raw fields anymore (test 123 pins the removal).
 # ----------------------------------------------------------------------------
 test_audit_fixes_v293() {
     command -v python3 >/dev/null 2>&1 || { printf '  python3 not installed\n' >&2; return 1; }
@@ -3051,7 +3053,7 @@ test_audit_fixes_v293() {
     for c in node /home/code/.local/share/node-v22/bin/node; do
         command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
     done
-    [[ -n "$node_bin" ]] || { printf '  no node binary for scene/progress fixtures\n' >&2; return 1; }
+    [[ -n "$node_bin" ]] || { printf '  no node binary for progress fixtures\n' >&2; return 1; }
 
     # --- M1: lab-layout fixture (service stores leak pre-fix)
     local fb="$TMPDIR_TEST/m1_db" q
@@ -3146,30 +3148,6 @@ assert "indexer-cluster membership detected" in g["detail"], g
 print("M2 guard detail (clustered) OK")
 PYEOF
 
-    # --- M3: XSS line through scene.js audit must come out escaped (node)
-    "$node_bin" - "$REPO_ROOT/webapp/scene.js" <<'EOF' || return 1
-const fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync(process.argv[2], "utf8");
-const captured = [];
-const ctx = {
-  window: {}, matchMedia: () => ({ matches: true }),
-  document: { createElement: () => ({ style: {}, className: "",
-    set innerHTML(v) { captured.push(v); } }),
-    addEventListener() {} },  // scene.js registers visibilitychange at module level (v3.0.0)
-};
-vm.runInNewContext(src, ctx);
-const el = { prepend(d) {}, appendChild(d) {}, children: { length: 0 }, lastChild: { remove() {} } };
-ctx.window.CalScene.audit(el, [["<script>alert(1)</script>", "r&b", "'x\"y"]], 3, 0);
-const html = captured.join("\n");
-if (html.includes("<script>") || html.includes("'x\"y")) {
-  console.error("M3 FAIL: unescaped XSS payload in audit line: " + html); process.exit(1);
-}
-if (!html.includes("&lt;script&gt;") || !html.includes("&#39;")) {
-  console.error("M3 FAIL: escaping not applied: " + html); process.exit(1);
-}
-console.log("M3 scene audit escaping OK");
-EOF
-
     # --- M4: in-flight mapping from REAL CLI output lines (node)
     "$node_bin" - "$REPO_ROOT/webapp/js/screens/progress.js" <<'EOF' || return 1
 const fs = require("fs"), vm = require("vm");
@@ -3212,7 +3190,7 @@ EOF
     return 0
 }
 
-run_test "52. audit fixes v2.9.3: M1 lab-layout candidate policy + drift guard, M2 guard detail, M3 XSS escape, M4 in-flight mapping" test_audit_fixes_v293
+run_test "52. audit fixes v2.9.3: M1 lab-layout candidate policy + drift guard, M2 guard detail, M4 in-flight mapping (M3 scene.js XSS escape retired v3.1.2 WITH the scene engine - test 123 pins the removal)" test_audit_fixes_v293
 
 # ----------------------------------------------------------------------------
 # Test 53: v2.9.4 polish gates. data.js session-expiry bounce (n6), the
@@ -3297,8 +3275,9 @@ PYEOF
 run_test "53. polish v2.9.4: session-expiry bounce (data.js), log-state m5, tail-bounded read m4" test_polish_v294
 
 # ----------------------------------------------------------------------------
-# Tests 54-57: v3.0.0 gates - variant packaging, POST action policy, scene
-# data honesty + type floor, and the perf guard (scan memo + payload budget).
+# Tests 54-57: v3.0.0 gates - variant packaging, POST action policy, migration
+# map type contract + type floor (v3.1.2: the scene-honesty half retired with
+# the animated background scene), and the perf guard (scan memo + payload budget).
 # ----------------------------------------------------------------------------
 test_variants_v300() {
     local d="$TMPDIR_TEST/dist" f V
@@ -3442,79 +3421,17 @@ PYEOF
 
 run_test "55. v3.0.0 actions: POST-only policy, allowlist + guard + role gates, buttons execute" test_actions_v300
 
-test_scene_and_type_v300() {
+test_migration_types_v300() {
     local node_bin="" c
     for c in node /home/code/.local/share/node-v22/bin/node; do
         command -v "$c" >/dev/null 2>&1 && { node_bin="$c"; break; }
     done
     [[ -n "$node_bin" ]] || { printf '  no node binary\n' >&2; return 1; }
-    "$node_bin" - "$REPO_ROOT/webapp/scene.js" "$REPO_ROOT/webapp/js/screens/migration.js" <<'EOF' || return 1
+    "$node_bin" - "$REPO_ROOT/webapp/js/screens/migration.js" <<'EOF' || return 1
 const fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync(process.argv[2], "utf8");
-const made = [], trailsHtml = [];
-const camStub = { appendChild(el) { made.push(el); } };
-const intervalCbs = [];
-const ctx = {
-  window: { innerWidth: 1440, innerHeight: 900 },
-  matchMedia: () => ({ matches: false }),
-  document: {
-    body: { insertAdjacentHTML(pos, html) { if (html.indexOf("<svg") >= 0) trailsHtml.push(html); } },
-    getElementById(id) { return id === "cam" ? camStub : null; },
-    createElement() { return { style: {}, className: "", innerHTML: "", dataset: {}, appendChild() {} }; },
-    addEventListener() {}, head: { appendChild() {} }, querySelector() { return null; },
-  },
-  requestAnimationFrame() { return 0; }, cancelAnimationFrame() {},
-  performance: { now: () => 0 },
-  setInterval(fn) { intervalCbs.push(fn); return intervalCbs.length; }, clearInterval() {},
-};
-vm.runInNewContext(src, ctx);
-const S = ctx.window.CalScene;
-// data-driven: 3 legacy + 1 migrated = exactly 4 blocks (slots)
-S.mount({ counts: [{ legacy: 3, migrated: 1, pendingBytes: 3e6, migratedBytes: 1e6 }, { legacy: 0, migrated: 0 }] });
-const slots = made.filter(e => e.className === "slot");
-if (slots.length !== 4) { console.error("scene FAIL: slots=" + slots.length); process.exit(1); }
-// central-only scatter: projected offset stays inside the text-clear band
-const W = 1440, H = 900, zoneL = 460, zoneR = W - 620;
-const bandHX = (zoneR - zoneL) / 2 - 24, bandHY = H * 0.30;
-for (const e of made) {
-  if (!e.style || !e.style.transform) continue;
-  const m = /translate3d\((-?\d+)px,(-?\d+)px,(-?\d+)px\)/.exec(e.style.transform);
-  if (!m) continue;
-  const x = +m[1], y = +m[2], z = +m[3], f = 1000 / (1000 - z);
-  if (Math.abs(x) * f > bandHX + 2 || Math.abs(y) * f > bandHY + 2) {
-    console.error("scene FAIL: block outside central band " + e.style.transform); process.exit(1);
-  }
-}
-// empty state: zero buckets -> NO blocks, dust only
-made.length = 0;
-S.mount({ counts: [{ legacy: 0, migrated: 0 }] });
-if (made.some(e => e.className === "slot")) { console.error("scene FAIL: blocks on empty"); process.exit(1); }
-if (!made.some(e => e.className === "dust")) { console.error("scene FAIL: no dust on empty"); process.exit(1); }
-// ember focal only with a run in flight
-trailsHtml.length = 0; made.length = 0;
-S.mount({ counts: [{ legacy: 1, migrated: 0, pendingBytes: 1e6 }], inflight: false });
-if (trailsHtml[0] && trailsHtml[0].indexOf("eglow") >= 0) { console.error("scene FAIL: eglow without inflight"); process.exit(1); }
-S.mount({ counts: [{ legacy: 1, migrated: 0, pendingBytes: 1e6 }], inflight: true });
-if (trailsHtml[trailsHtml.length - 1].indexOf("eglow") < 0) { console.error("scene FAIL: eglow missing with inflight"); process.exit(1); }
-// empty-pool audit ticker (lab bug v3.0.0): pool=[] must idle, not throw.
-// The audit() element stub collects appended lines; fire every captured
-// interval callback and require no exception + no appended garbage.
-const auditLines = [];
-const auditEl = {
-  children: { get length() { return auditLines.length; } },
-  appendChild(el) { auditLines.push(el); },
-  get lastChild() { return { remove() { auditLines.pop(); } }; },
-};
-S.audit(auditEl, [], 3, 100);
-try {
-  for (const cb of intervalCbs) cb();
-} catch (e) {
-  console.error("scene FAIL: empty-pool audit ticker threw: " + e.message); process.exit(1);
-}
-if (auditLines.length !== 0) { console.error("scene FAIL: empty pool appended lines"); process.exit(1); }
 // ---- migration map TYPE contract (v3.0.0 lab bug: a string pending_bytes
 // made sync()'s GB reduce concatenate and gb.toFixed throw) ----
-const migSrc = fs.readFileSync(process.argv[3], "utf8");
+const migSrc = fs.readFileSync(process.argv[2], "utf8");
 const fixture = {
   // hostile types on purpose: strings where numbers belong
   indexes: [{ index: "os", legacy_db: "40", legacy_colddb: "4", migrated: 0, pending_bytes: "1234567890" },
@@ -3554,7 +3471,6 @@ mig.load().then(function (s) {
   if (html.indexOf("idxrows") < 0) { console.error("migration FAIL: render lost the table host"); process.exit(1); }
   console.log("migration map types OK");
 }).catch(function (e) { console.error("migration FAIL: " + e.message); process.exit(1); });
-console.log("scene data honesty OK");
 EOF
     # type floor: nothing below 13px in the shipped webapp css
     if grep -En "font-size:(9|10|11|12|12\.5|13\.5)px" "$REPO_ROOT"/webapp/*.css >/dev/null 2>&1; then
@@ -3566,15 +3482,10 @@ EOF
         || { printf '  type floor (14px) not applied\n' >&2; return 1; }
     grep -q 'font-size:15px' "$REPO_ROOT/webapp/app.css" \
         || { printf '  type floor (15px) not applied\n' >&2; return 1; }
-    # perf hooks present (degraded mode + hidden-tab pause)
-    grep -q 'body.degraded' "$REPO_ROOT/webapp/scene.css" \
-        || { printf '  degraded-mode hooks missing\n' >&2; return 1; }
-    grep -q 'body.scene-paused' "$REPO_ROOT/webapp/scene.css" \
-        || { printf '  hidden-tab pause hooks missing\n' >&2; return 1; }
     return 0
 }
 
-run_test "56. v3.0.0 scene honesty (data-driven blocks, central band, dust, ember gate) + type floor + perf hooks" test_scene_and_type_v300
+run_test "56. v3.0.0 migration map TYPE contract (hostile-type coercion: numeric GB reduce + display) + type floor; the v3.0.0 scene-honesty half retired v3.1.2 WITH the animated background scene (owner speed order - test 123 pins the removal)" test_migration_types_v300
 
 test_perf_v300() {
     python3 - "$APP_DIR/bin" "$TMPDIR_TEST/perf" <<'PYEOF' || return 1
@@ -9385,6 +9296,58 @@ PYEOF
 }
 
 run_test "122. v3.1.2 node-role cached-session fallback, hygiene: the cached key rides the probe ENV ONLY - LIVE stub-spawn capture pins it absent from the spawn argv AND the probe returns AND the status payload JSON (build_payload keyless context; env-passing only, same discipline as DEFECT Q)" test_role_probe_cached_no_leak_v312
+
+# ----------------------------------------------------------------------------
+# Test 123: v3.1.2 owner speed order - the animated background scene is GONE,
+# not hidden (no default-off flag, no media gate): no engine file, no include,
+# no mount, no residual selectors in EVERY live surface (webapp source + app
+# mirror + releases/webapp). The brand base scene.css carried (fonts, :root
+# tokens) lives on in app.css - pinned so the removal can never silently
+# strip typography/colors.
+# ----------------------------------------------------------------------------
+test_scene_removed_v312() {
+    local trees=(
+        "$REPO_ROOT/webapp"
+        "$APP_DIR/appserver/static/webapp"
+        "$REPO_ROOT/releases/webapp/bucket_roller/appserver/static/webapp"
+    )
+    local t
+    for t in "${trees[@]}"; do
+        [[ -d "$t" ]] || { printf '  webapp tree missing: %s\n' "$t" >&2; return 1; }
+        if [[ -e "$t/scene.js" || -e "$t/scene.css" ]]; then
+            printf '  scene file still present under %s\n' "$t" >&2; return 1
+        fi
+        if grep -q "scene\.js\|scene\.css\|CalScene" "$t/index.html"; then
+            printf '  scene include/mount in %s/index.html\n' "$t" >&2; return 1
+        fi
+        if grep -rn "CalScene" "$t/js/" >/dev/null 2>&1; then
+            printf '  CalScene reference under %s/js:\n' "$t" >&2
+            grep -rn "CalScene" "$t/js/" >&2; return 1
+        fi
+        # no scene selector residue in the shipped CSS (stage/trails/nebula/
+        # swirl/cam mounts + the scene perf hooks)
+        if grep -rn "#stage\|#trails\|\.neb\b\|#swirl\|#cam\b\|scene-paused\|body\.degraded" \
+             "$t"/*.css >/dev/null 2>&1; then
+            printf '  scene selector residue under %s:\n' "$t" >&2
+            grep -rn "#stage\|#trails\|\.neb\b\|#swirl\|#cam\b\|scene-paused\|body\.degraded" \
+                "$t"/*.css >&2; return 1
+        fi
+    done
+    # the brand base survived the split: fonts + :root tokens now live in app.css
+    grep -q '@font-face { font-family:"Archivo"' "$REPO_ROOT/webapp/app.css" \
+        || { printf '  brand @font-face lost with scene.css\n' >&2; return 1; }
+    grep -q -- '--aub:#3a1030' "$REPO_ROOT/webapp/app.css" \
+        || { printf '  brand :root aubergine token lost with scene.css\n' >&2; return 1; }
+    grep -q -- '--accent:#d8232a' "$REPO_ROOT/webapp/app.css" \
+        || { printf '  brand :root accent token lost with scene.css\n' >&2; return 1; }
+    # screens.css print rule no longer hides scene selectors
+    if grep -q '#stage\|#trails\|\.neb\b' "$REPO_ROOT/webapp/screens.css"; then
+        printf '  screens.css still references scene selectors\n' >&2; return 1
+    fi
+    return 0
+}
+
+run_test "123. v3.1.2 owner speed order - animated background scene GONE (not hidden): no scene.js/scene.css file, no include/mount, no CalScene reference, no scene selector residue in webapp source + app mirror + releases/webapp; the brand base (fonts/:root tokens) survived the split into app.css" test_scene_removed_v312
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

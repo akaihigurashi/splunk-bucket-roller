@@ -1,9 +1,8 @@
 /* calaguard · bucket roller — shell router (app.js).
    Hash routing over the screens ported from the approved mockups:
-   #/overview (void swarm art) + boxed ops screens. The scene engine is
-   mounted/unmounted per route (scene.js gained unmount() for SPA reuse); the
-   fixed nav fuses with every route except overview, where the mockup's art
-   header takes the top band (nav stays for navigation - shell requirement).
+   #/overview + boxed ops screens. v3.1.2 (owner speed order): the animated
+   background scene is GONE - no engine file, no per-route mount; the fixed
+   nav is the only chrome (nav stays for navigation - shell requirement).
 
    v2.9.1: screens load REAL data (BRData.api -> app REST endpoint). Loading
    and error states are first-class: a failed fetch renders an error panel
@@ -80,11 +79,6 @@
     Promise.resolve(loader).then(function (state) {
       if (seq !== renderSeq) return;
       view.innerHTML = scr.render(state);
-      CalScene.unmount();
-      // v3.0.0: screens may supply scene options as a FUNCTION of state
-      // (overview feeds the swarm real bucket counts); static objects still work.
-      var mopts = typeof scr.mount === "function" ? scr.mount(state) : (scr.mount || {});
-      CalScene.mount(mopts);
       var env = document.querySelector("#nav .env");
       if (env) env.textContent = (scr.env ? scr.env(state) : "") + " · " + window.brVersion();
       scr.init(view, state);

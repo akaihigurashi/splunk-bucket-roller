@@ -3,8 +3,9 @@
    v3.1.0: the void-swarm art layout is REPLACED by the approved boxed state
    surface - KPI row, per-index table, last runs + recent events, standalone
    guard strip - adapted into the existing webapp architecture (panels/tables/
-   chips from app.css + screens.css; the swarm stays as the dimmed backdrop
-   like every other ops screen). §6.6: NO primary CTA here - pure state view,
+   chips from app.css + screens.css; v3.1.2: the swarm backdrop is GONE with
+   the scene engine - plain boxed surface, no animated backdrop). §6.6: NO
+   primary CTA here - pure state view,
    actions live in nav + migration screen. §6A.6: the restart catch-up card
    stays, at the TOP of the overview, ghost actions only. §6.9: 10 s poll via
    BRShell (hidden-tab pause + "live · updated HH:MM:SS" stamp are shell-
@@ -79,11 +80,6 @@
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.overview = {
     title: "calaguard · bucket roller — overview",
-    // the swarm stays DATA (one block per real bucket) but dimmed behind the
-    // boxed panels, like every other ops screen.
-    mount: function (s) {
-      return { counts: s.sceneCounts, inflight: s.inflight, sceneOpacity: .5, trailsOpacity: .55 };
-    },
     load: function () { return D.api().then(map); },
     env: function (s) { return s.envLabel; },
     render: function (s) {
@@ -372,12 +368,6 @@
       events: (d.audit || []).slice(0, 6).map(function (a) {
         return { t: a.t, level: a.level, runid: a.runid, msg: a.msg };
       }),
-      // swarm inputs straight from the payload - no decorative field.
-      sceneCounts: idx.map(function (r) {
-        return { legacy: legacyLeft(r), migrated: num(r.migrated),
-                 pendingBytes: num(r.pending_bytes), migratedBytes: num(r.migrated_bytes) };
-      }),
-      inflight: (d.audit || []).some(function (a) { return /renamed \S+ -> /.test(a.msg); }),
       catchup: catchupData(d),
     };
   }

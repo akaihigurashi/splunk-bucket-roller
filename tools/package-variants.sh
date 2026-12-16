@@ -101,7 +101,7 @@ cat > "$W/default/data/ui/views/launcher.xml" <<EOF
              white Splunk page chrome shows around the card. View-XML-safe:
              only div/p/a/img survive Simple-XML sanitising - no fieldset,
              input, nav, script or meta tags. Palette matches the SPA
-             (scene.css tokens; CTA = .btn.ember gradient). -->
+             (app.css brand base; CTA = .btn.ember gradient). -->
         <div style="position:fixed;top:0;left:0;right:0;bottom:0;z-index:1;background:linear-gradient(180deg,#3a1030 0%,#140812 60%,#0d060c 100%);display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;font-family:'Archivo','Helvetica Neue',Arial,sans-serif">
           <div style="background:linear-gradient(180deg,rgba(58,16,48,.78),rgba(20,8,18,.84));border:1px solid rgba(194,179,191,.2);border-radius:16px;padding:28px 32px;max-width:760px;width:100%;box-sizing:border-box">
             <img src="/static/app/bucket_roller/webapp/logos/calaguard-logo-horizontal-on-dark.svg?v=$VERSION" alt="calaguard" style="height:40px;display:block;margin-bottom:18px" />

@@ -9,7 +9,6 @@
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.progress = {
     title: "calaguard · bucket roller — in flight",
-    mount: { push: 34, sceneOpacity: .5, trailsOpacity: .55, travel: { from: 0.4, to: 5.1, dur: 22 } },
     load: function () { return D.api().then(map); },
     env: function (s) { return s.runId ? "run " + s.runId : "no run in window"; },
     render: function (s) {
@@ -21,7 +20,10 @@
         '<circle cx="105" cy="105" r="84" fill="none" stroke="rgba(194,179,191,.14)" stroke-width="10"/>' +
         '<circle cx="105" cy="105" r="84" fill="none" stroke="url(#gg)" stroke-width="10" stroke-linecap="round" transform="rotate(-90 105 105)" stroke-dasharray="527.8" stroke-dashoffset="' + off + '" style="animation:gsweep 1.8s cubic-bezier(.25,.8,.3,1) .5s backwards;filter:drop-shadow(0 0 10px rgba(255,138,61,.45))"/>' +
         '<defs><linearGradient id="gg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#d8232a"/><stop offset="1" stop-color="#ff8a3d"/></linearGradient></defs></svg>' +
-        '<div><div class="num" data-count="' + s.pct + '" data-dec="1" data-suffix="%">0%</div>' +
+        // v3.1.2: the scene engine (and its KPI count-up animation) is GONE -
+        // the gauge number renders its FINAL value directly (no "0%" placeholder
+        // ever shown; the poll below keeps it current in place).
+        '<div><div class="num">' + Number(s.pct).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + '%</div>' +
         '<div class="cap">of volume migrated</div>' +
         '<div class="sub">' + s.movedGb + ' GB of ' + s.totalGb + ' GB crossed over.<br>' + s.migrated + ' of ' + s.total + ' legacy buckets verified in colddb/.</div></div></div>' +
         '<style>@keyframes gsweep{from{stroke-dashoffset:527.8}to{stroke-dashoffset:' + off + '}}</style>' +
@@ -52,7 +54,6 @@
         '<div class="foot">© 2026 Calaguard · <a href="https://github.com/akaihigurashi/splunk-bucket-roller">github.com/akaihigurashi/splunk-bucket-roller</a> · dbinspect reports what Splunk sees; numbers update after restart + peer replication</div>';
     },
     init: function (root) {
-      CalScene.countUps(root);
       // §6.9: 5 s poll - fast state changes during a run. The stepper rebuilds
       // only when its evidence signature changes; the gauge numbers update in
       // place (no sweep re-animation).
@@ -155,7 +156,7 @@
 
   function map(d) {
     // M1 (v2.9.3): server-side candidate policy is the single source; v3.0.0:
-    // totals/scene read the FULL bucket scan, candidates table reads "indexes"
+    // totals read the FULL bucket scan, candidates table reads "indexes"
     var s = D.sums(d.buckets || d.indexes);
     var total = s.legacyDb + s.legacyCold + s.migrated;
     var pending = s.legacyDb + s.legacyCold;

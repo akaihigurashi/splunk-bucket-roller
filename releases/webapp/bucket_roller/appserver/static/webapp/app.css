@@ -1,4 +1,24 @@
-/* calaguard · bucket roller — app chrome over the swarm scene (app.css) */
+/* calaguard · bucket roller — app chrome + brand base (app.css).
+   v3.1.2 (owner speed order): the animated background scene is GONE -
+   scene.js/scene.css are removed entirely; the brand base scene.css carried
+   (fonts, :root tokens, reset, body ground) lives here now, in the SAME
+   cascade order (the body overflow:hidden ground still precedes the
+   boxed-screen scroll override below). */
+@font-face { font-family:"Archivo"; src:url("fonts/archivo-latin-400-normal.woff2") format("woff2"); font-weight:400; }
+@font-face { font-family:"Archivo"; src:url("fonts/archivo-latin-600-normal.woff2") format("woff2"); font-weight:600; }
+@font-face { font-family:"Archivo"; src:url("fonts/archivo-latin-700-normal.woff2") format("woff2"); font-weight:700; }
+@font-face { font-family:"JetBrains Mono"; src:url("fonts/jetbrains-mono-latin-400-normal.woff2") format("woff2"); font-weight:400; }
+
+:root{
+  --bg:#0d060c; --ink:#faf8f7; --muted:#c2b3bf; --dim:#8d7a89;
+  --brand:#4d2a45; --aub:#3a1030; --brand-text:#cdb8c8; --accent:#d8232a; --ember:#ff8a3d;
+  --f-top1:#ffffff; --f-top2:#f0ebee; --f-front1:#e9e3e7; --f-front2:#c8bdc5;
+  --f-left:#a08d9b; --f-right:#82707f; --f-back:#4d2a45; --f-bot:#3a1030;
+  --sans:"Archivo","Helvetica Neue",Arial,sans-serif; --mono:"JetBrains Mono",ui-monospace,Menlo,monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font-family:var(--sans);overflow:hidden;-webkit-font-smoothing:antialiased}
 body{overflow-x:hidden;overflow-y:auto} /* boxed screens scroll like the shipped app */
 #nav{position:fixed;left:0;right:0;top:0;height:64px;z-index:20;display:flex;align-items:center;gap:18px;
   padding:0 24px;background:rgba(16,8,15,.78);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);

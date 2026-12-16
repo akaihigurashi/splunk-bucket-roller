@@ -54,7 +54,6 @@
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.setup = {
     title: "calaguard · bucket roller — setup",
-    mount: { sceneOpacity: .5, trailsOpacity: .55 },
     load: function () { return D.api().then(map); },
     env: function (s) { return "splunk · " + s.guardLabel; },
     render: function (s) {

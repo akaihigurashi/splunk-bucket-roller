@@ -32,7 +32,6 @@
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.record = {
     title: "calaguard · bucket roller — management record",
-    mount: { sceneOpacity: .45, trailsOpacity: .5 },
     load: function () { return D.api().then(map); },
     env: function (s) { return s.run ? "run " + s.run.run_id.slice(0, 8) : "record"; },
     render: function (s) {

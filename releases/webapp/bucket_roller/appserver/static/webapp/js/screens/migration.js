@@ -35,7 +35,6 @@
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.migration = {
     title: "calaguard · bucket roller — start migration",
-    mount: { sceneOpacity: .5, trailsOpacity: .55 },
     load: function () { return D.api().then(map); },
     env: function (s) { return "splunk · " + s.guardLabel; },
     selStats: selStats, // v3.0.0 harness hook: pins the selection unit contract

@@ -54,7 +54,6 @@
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.proofs = {
     title: "calaguard · bucket roller — proofs",
-    mount: { sceneOpacity: .5, trailsOpacity: .55 },
     load: function () { return D.api().then(map); },
     env: function (s) { return s.records.length + " proof rows"; },
     render: function (s) {

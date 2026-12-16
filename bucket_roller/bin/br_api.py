@@ -1613,7 +1613,7 @@ def build_payload(session_key=None):
     # v3.0.0 candidate honesty (user screenshot: 20+ "0 legacy · clean" rows):
     # an index is a CANDIDATE only when it actually holds legacy buckets
     # (db/ with non-GUID dirs), so "indexes" stays candidate-only. The full
-    # scan ships as "buckets" for the scene/progress totals AND - v3.1.0 -
+    # scan ships as "buckets" for the progress totals AND - v3.1.0 -
     # as the migration screen's row source: test mode must be launchable on
     # a 0-legacy scratch index (its purpose is seeding fixtures into one),
     # so every scanned index renders a selectable row with an honest count.

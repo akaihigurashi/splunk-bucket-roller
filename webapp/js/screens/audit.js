@@ -17,7 +17,6 @@
   window.BRScreens = window.BRScreens || {};
   window.BRScreens.audit = {
     title: "calaguard · bucket roller — audit",
-    mount: { sceneOpacity: .45, trailsOpacity: .5 },
     load: function () { return D.api().then(map); },
     env: function () { return "<app>/log/bucket_roller.log via REST"; },
     render: function (s) {
