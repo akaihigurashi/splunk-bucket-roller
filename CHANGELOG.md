@@ -1,5 +1,24 @@
 # Changelog
 
+## v3.1.3
+
+**Fix round (owner-visible complaints, 2026-12-16).** Developed as "v3.2.0
+round B" (ccca99c) before the ship-first split: this fix round ships as
+v3.1.3; the census round takes v3.2.0 later. Suite 143/143 - tests 136-149
+added (backfill join + honesty gates, vol ladder/edges, legacy suppression,
+lockstep + no-regression pins).
+
+* **Run history backfills event counts**: the verify registry + settled
+  per-dir verdict records now join into a per-run summary - `N buckets ·
+  Δ<total>` with a BACKFILLED marker; legacy-scope/never-measured buckets
+  stay honestly unavailable (never a fabricated 0), TEST rows keep
+  "(not recorded)".
+* **Volume renders auto-scale** (B/KB/MB/GB, 1 decimal) across
+  overview/migration/progress - the "always 0.0 GB" small-volume lie is gone.
+* **Proofs suppress legacy-scope delta artifacts**: `pending · n/a · legacy
+  scope` instead of the co-range scope number; genuine mismatch deltas
+  unchanged.
+
 ## v3.1.2
 
 **Micro-fix release (v3.1.1 click-through findings, 2026-12-15 + live p1
