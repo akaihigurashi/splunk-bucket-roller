@@ -10881,6 +10881,20 @@ i_place = search.index("sourcetype=bucket_roller:census_placement")
 i_stats = search.index("| stats max(")
 assert i_stats > i_place, \
     "the summary stats must run AFTER the placement collect (pass-through)"
+# ORDER pin (CM live evidence 2026-12-16): the summary `eval _time=now()`
+# must ride AFTER the summary table and BEFORE the summary collect -
+# `table` DROPS fields it does not list, so eval-before-table was dropped
+# and collect stamped the dispatch-window earliest (summary _time =
+# info_min_time while the placement rows stamped at dispatch epochs).
+# Mirrors the placement branch's table -> eval -> collect order.
+i_sum_table = search.index("| table total_master_rows, unparsable_excluded, "
+                           "internal_excluded, out_of_scope_excluded, emitted_rows, "
+                           "ok_true_count, ok_false_count, note |")
+i_sum_time = search.find("eval _time=now()", i_sum_table)
+i_sum_collect = search.index("sourcetype=%s" % SUM, i_sum_table)
+assert i_sum_time != -1 and i_sum_table < i_sum_time < i_sum_collect, \
+    "summary eval _time=now() must sit AFTER the summary table and BEFORE the " \
+    "summary collect (table drops unlisted fields - CM live evidence 2026-12-16)"
 # NO literal-zero init anywhere in the summary path (the verifier FAIL: a
 # zeros-init subsearch emits fabricated zeros every run - subsearches are
 # DISTINCT jobs and CANNOT see parent-stream fields)
@@ -10914,7 +10928,7 @@ PYEOF
     return 0
 }
 
-run_test "161. v3.2.2 census exclusion tally (census_summary) - DERIVATION pinned: the stanza emits ONE summary event per run (sourcetype bucket_roller:census_summary on the EMIT-seam index - br_census.py CENSUS_SUMMARY_SOURCETYPE lockstep) whose counts are DERIVED from the same classified pass - eventstats computes total_master_rows + the reference impl's SAME three skip buckets (unparsable/internal/out_of_scope) + emitted_rows + the ok true/false split; the seven tally fields ride the census_placement rows through the collect PASS-THROUGH (non-transforming - live-proved on p1 Splunk 9.4.16 2026-12-16) and stats max() over the surviving stream aggregates them; literal-zero inits FORBIDDEN (no makeresults/append/field=0 - a subsearch is a DISTINCT job and CANNOT see parent-stream fields, so seeded zeros would be fabricated numbers); EXACTLY ONE rest (no second search); out_of_scope=0 is honest (the stanza configures no scope_indexes allow-list); reference-impl wording 'never silently dropped' + the CM 298->75 evidence ride the note; savedsearches.conf byte-identical ×3 trees" test_v322_census_summary_tally
+run_test "161. v3.2.2 census exclusion tally (census_summary) - DERIVATION pinned: the stanza emits ONE summary event per run (sourcetype bucket_roller:census_summary on the EMIT-seam index - br_census.py CENSUS_SUMMARY_SOURCETYPE lockstep) whose counts are DERIVED from the same classified pass - eventstats computes total_master_rows + the reference impl's SAME three skip buckets (unparsable/internal/out_of_scope) + emitted_rows + the ok true/false split; the seven tally fields ride the census_placement rows through the collect PASS-THROUGH (non-transforming - live-proved on p1 Splunk 9.4.16 2026-12-16) and stats max() over the surviving stream aggregates them; literal-zero inits FORBIDDEN (no makeresults/append/field=0 - a subsearch is a DISTINCT job and CANNOT see parent-stream fields, so seeded zeros would be fabricated numbers); EXACTLY ONE rest (no second search); summary eval _time=now() ordered AFTER the summary table + BEFORE the summary collect (table drops unlisted fields - CM live evidence 2026-12-16); out_of_scope=0 is honest (the stanza configures no scope_indexes allow-list); reference-impl wording 'never silently dropped' + the CM 298->75 evidence ride the note; savedsearches.conf byte-identical ×3 trees" test_v322_census_summary_tally
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
