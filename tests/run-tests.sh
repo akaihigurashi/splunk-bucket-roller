@@ -4970,9 +4970,10 @@ run_test "73. v3.1.0 §6/§6A seams: lifecycle NDJSON (CLI+enqueue+dry silence+a
 #      the registry-join subsearch; the placement stanza has none - it reads
 #      the master buckets REST), explicit _time before every collect, the
 #      VALID registered-target scope (where-isnotnull in all three stanzas,
-#      the search-isnotnull form absent everywhere - DEFECT E) and the
-#      validated counts-subsearch shape (index=* / basename join / co-range
-#      eventstats SUM - DEFECTS C/D/F).
+#      the search-isnotnull form absent everywhere - DEFECT E), the v3.1.2
+#      PER-DIR counts-subsearch shape (index=* / basename join / max-per-dir,
+#      NO eventstats co-range SUM - DEFECTS C/F + the Dec-15/16 false-mismatch
+#      fix), the legacy-scope corrective branch and rec_index on all stanzas.
 # ----------------------------------------------------------------------------
 test_v310_verify_logic() {
     local py="$APP_DIR/bin/br_verify.py" conf="$APP_DIR/default/savedsearches.conf"
@@ -4993,7 +4994,10 @@ def fail(msg):
     sys.exit(1)
 
 # ---- A1. verdict math (§3.4) ------------------------------------------------
-tgt = {"bucket_new": BNEW, "index": "os", "pre_count": 10,
+# v3.1.2: comparison targets carry pre_scope="per_dir" (the exact-baseline
+# marker); a target WITHOUT it is a legacy co-range row -> corrective path,
+# pinned separately in test 132.
+tgt = {"bucket_new": BNEW, "index": "os", "pre_count": 10, "pre_scope": "per_dir",
        "registered_at": NOW - 3600}          # 60 min old: past the 30-min grace
 v, d, n = bv.verdict_for_target(tgt, {}, 10, now=NOW)
 if (v, d, n) != ("match", 0, None):
@@ -5044,9 +5048,11 @@ exact = [{"title": BNEW, "peers": {"p": {"server_name": "idx-1"}, "q": {"server_
 if bv.placement_for_target(t, exact)["indexers_count"] != 2:
     fail("no-'~' title must fall back to exact bucket_new match")
 
-# ---- A3. post-count: basename join (C) + replica dedup max + co-range SUM
-#      (D) + index filter + honest None (§3.2b; live p1 DEFECT C/D evidence
-#      2026-12-13 - FAILS against the pre-fix full-path equality / per-dir max) --
+# ---- A3. post-count: basename join (C) + replica dedup max + PER-DIR ONLY
+#      (v3.1.2 - supersedes the v3.1.1 co-range SUM (D): sibling dirs sharing
+#      the range must NOT inflate the renamed bucket's post) + index filter
+#      + honest None (§3.2b; live p1 false-mismatch evidence 2026-12-15/16 -
+#      FAILS against the pre-fix full-path equality / co-range-sum shapes) --
 FULL = "/opt/splunk/var/lib/splunk/os/db/" + BNEW   # dbinspect path = FULL filesystem path
 dbi = [{"path": FULL, "index": "os", "eventCount": "12", "startEpoch": 100, "endEpoch": 200},
        {"path": FULL, "index": "os", "eventCount": "10", "startEpoch": 100, "endEpoch": 200},
@@ -5059,18 +5065,20 @@ c, _ = bv.post_count_for_target(t, [{"path": BNEW, "index": "os", "eventCount": 
                                      "startEpoch": 1, "endEpoch": 2}])
 if c != 7:
     fail("basename-only row must match too: %r" % c)
-# co-range SUM (D fix): distinct dirs sharing (index, range) SUM - pre_count is
-# registered as the co-range sum, so a per-dir post flips match -> FALSE mismatch
+# PER-DIR ONLY (v3.1.2): a co-range sibling dir must NOT inflate post - the
+# renamed bucket's post is its OWN dir count (replica dedup max 5); the
+# co-range dir (4), other ranges and other indexes are all excluded. The
+# pre-fix co-range SUM returned 9 here (false-mismatch source on p1).
 dbi2 = [
     {"path": "/x/db/a_GUID", "index": "os", "eventCount": "3", "startEpoch": 10, "endEpoch": 20},
     {"path": "/x/db/a_GUID", "index": "os", "eventCount": "5", "startEpoch": 10, "endEpoch": 20},   # replica
-    {"path": "/y/db/b_GUID", "index": "os", "eventCount": "4", "startEpoch": 10, "endEpoch": 20},   # co-range
+    {"path": "/y/db/b_GUID", "index": "os", "eventCount": "4", "startEpoch": 10, "endEpoch": 20},   # co-range sibling
     {"path": "/z/db/c_GUID", "index": "os", "eventCount": "50", "startEpoch": 90, "endEpoch": 99},  # other range
     {"path": "/w/db/a_GUID", "index": "other", "eventCount": "77", "startEpoch": 10, "endEpoch": 20},  # other index
 ]
 c, note = bv.post_count_for_target({"bucket_new": "a_GUID", "index": "os"}, dbi2)
-if c != 9 or note is not None:
-    fail("co-range sum must be max-per-dir (5) + co-range dir (4) = 9 (other ranges/indexes excluded): got %r" % c)
+if c != 5 or note is not None:
+    fail("post must be the dir's OWN max (5): co-range sibling/other-range/other-index excluded (v3.1.2 per-dir symmetry): got %r" % c)
 # missing dir -> honest None + note
 c, note = bv.post_count_for_target({"bucket_new": "gone_GUID", "index": "os"}, dbi2)
 if c is not None or not note:
@@ -5150,19 +5158,38 @@ for name, st in (("counts", counts), ("placement", placement),
         fail("%s stanza lacks the VALID registered-target scope (where isnotnull(vbucket) - search isnotnull is a dead literal on 9.4)" % name)
 if "search isnotnull(" in text:
     fail("savedsearches.conf still carries the INVALID 'search isnotnull(' form somewhere")
-# DEFECT C/D/F (live p1 2026-12-13): the counts subsearch must (C) extract the
-# dir BASENAME (dbinspect path is a FULL filesystem path), (D) be range-
-# symmetric with pre_count (max per dir [replica dedup] then eventstats SUM
-# over distinct dirs sharing (index, startEpoch, endEpoch)), and (F) scan
-# index=* (a BARE dbinspect covers the DEFAULT index main only). The exact
-# shape was validated end-to-end on p1 (post_count=2, verdict=match).
+# v3.1.2 per-dir verdict pins (live p1 2026-12-13 DEFECTS C/F + the Dec-15/16
+# false-mismatch fix that SUPERSEDED the old D range-symmetric shape): the
+# counts subsearch must (C) extract the dir BASENAME (dbinspect path is a FULL
+# filesystem path), (v3.1.2) be PER-DIR - max(db_count) per basename ONLY, NO
+# eventstats co-range SUM anywhere in the verdict path - and (F) scan index=*
+# (a BARE dbinspect covers the DEFAULT index main only). Legacy registrations
+# (no pre_scope) must route to the corrective pending branch, never a
+# comparison; every stanza carries rec_index (collect renames a result field
+# named `index` to orig_index on metadata collision).
 for pin in ('dbinspect index=*',
             'eval vbucket=mvindex(split(path,"/"),-1)',
-            'stats max(db_count) as own_count by index, vbucket, startEpoch, endEpoch',
-            'eventstats sum(own_count) as post_count by index, startEpoch, endEpoch',
-            'stats max(post_count) as post_count by index, vbucket'):
+            'stats max(db_count) as post_count by index, vbucket',
+            'isnull(vscope), "pending"',
+            'SUPERSEDED SCOPE (legacy registration)',
+            'eval rec_index=vindex'):
     if pin not in counts:
-        fail("counts subsearch missing the validated shape pin: %s" % pin)
+        fail("counts stanza missing the v3.1.2 per-dir shape pin: %s" % pin)
+# NEGATIVE gates run on CODE lines only (comments may legitimately narrate
+# the removed shape - the v3.1.2 header comment mentions eventstats history)
+counts_code = "\n".join(l for l in counts.splitlines()
+                        if not l.lstrip().startswith("#"))
+if "eventstats" in counts_code:
+    fail("counts stanza must NOT contain an eventstats co-range SUM (v3.1.2 "
+         "per-dir verdict symmetry - it fed the verdict math and misattributed "
+         "sibling growth as false mismatches)")
+if "own_count" in counts_code:
+    fail("counts stanza still carries the pre-v3.1.2 own_count range-sum shape")
+for name in ("counts", "placement", "placement_ack"):
+    st = {"counts": counts, "placement": placement,
+          "placement_ack": stanzas.get("bucket_roller_verification_placement_ack", "")}[name]
+    if "eval rec_index=vindex" not in st or "rec_index" not in st:
+        fail("%s stanza lacks rec_index (collect renames `index` to orig_index)" % name)
 if "rename path as vbucket" in counts:
     fail("counts subsearch still joins on the FULL dbinspect path (DEFECT C regression)")
 # DEFECT F on the snapshot stanza too: per-index intent => index=* scope
@@ -5175,7 +5202,7 @@ print("ok")
 PYEOF
 }
 
-run_test "74. v3.1.0 §7.3 verification logic: verdict math (match/mismatch/pending/grace/in-flight) + master-REST placement parse (spike shape) + post-count basename join (C) + replica dedup max + co-range SUM (D) + index filter + registry envelope NDJSON + stanza gates: where-isnotnull x3 / no search-isnotnull (E), counts subsearch index=*+basename+eventstats-SUM shape / snapshot index=* (F), G-scope/explicit-_time" test_v310_verify_logic
+run_test "74. v3.1.0 §7.3 verification logic: verdict math (match/mismatch/pending/grace/in-flight) + master-REST placement parse (spike shape) + post-count basename join (C) + replica dedup max + PER-DIR ONLY post (v3.1.2 - no co-range sibling inflation) + index filter + registry envelope NDJSON + stanza gates: where-isnotnull x3 / no search-isnotnull (E), counts subsearch index=*+basename+max-per-dir / NO eventstats / legacy-scope branch / rec_index x3 / snapshot index=* (F), G-scope/explicit-_time" test_v310_verify_logic
 
 # ----------------------------------------------------------------------------
 # Test 75: v3.1.0 §7.1/§7.2 delivery sub-suite (tests/test-delivery-v310.sh,
@@ -7415,9 +7442,12 @@ test_verify_stanza_table_before_collect_v310() {
 import re, sys
 text = open(sys.argv[1]).read()
 WANT = {
-    "counts": "| table run_id, index, bucket_new, post_count, pre, post, delta, verdict, note |",
-    "placement": "| table run_id, index, bucket_new, guid, indexers_count, threshold, ok, note |",
-    "placement_ack": "| table run_id, index, bucket_new, guid, cluster_ack, search_state, status, note |",
+    # v3.1.2: rec_index rides every whitelist table (collect renames a result
+    # field named `index` to orig_index on metadata collision - rec_index is
+    # the verbatim-surviving copy of the record's own index)
+    "counts": "| table run_id, index, rec_index, bucket_new, post_count, pre, post, delta, verdict, note |",
+    "placement": "| table run_id, index, rec_index, bucket_new, guid, indexers_count, threshold, ok, note |",
+    "placement_ack": "| table run_id, index, rec_index, bucket_new, guid, cluster_ack, search_state, status, note |",
 }
 def stanza(name):
     m = re.search(r"^\[bucket_roller_verification_%s\].*?(?=^\[|\Z)" % name, text, re.M | re.S)
@@ -9348,6 +9378,312 @@ test_scene_removed_v312() {
 }
 
 run_test "123. v3.1.2 owner speed order - animated background scene GONE (not hidden): no scene.js/scene.css file, no include/mount, no CalScene reference, no scene selector residue in webapp source + app mirror + releases/webapp; the brand base (fonts/:root tokens) survived the split into app.css" test_scene_removed_v312
+
+# ----------------------------------------------------------------------------
+# Tests 130-135: v3.1.2 PER-DIR VERDICT SYMMETRY (live p1 false-mismatch fix
+# 2026-12-15 19:15 / 2026-12-16 08:03). The v3.1.1 verification counts stanza
+# summed post over ALL dirs sharing a registered (index, range) while pre was
+# the registration-time range SUM - sibling growth (normal buckets AND
+# test-mode M3 fixture dirs sharing the range) inflated post and flipped
+# untouched renamed buckets to "post > pre - impossible direction". Both sides
+# are now PER-DIR: PRE = br_eventcount per_dir capture joined on the OLD dir
+# basename (pre_scope=per_dir marker); POST = max(eventCount) of the exact
+# bucket_new basename (replica dedup, NO co-range aggregation in the verdict
+# path). Legacy co-range registry rows get an honest corrective SUPERSEDED-
+# SCOPE pending note - never a comparison, never a false mismatch.
+# Falsification: reverting the stanza hunk fails 131; reverting the br_verify
+# hunks fails 130/132/133/134; reverting the verify_target_emit hunk fails 130.
+# ----------------------------------------------------------------------------
+
+test_per_dir_pre_capture_v312() {
+    # (i) per-dir PRE capture from the PRE snapshot by EXACT basename.
+    # Leg A: count_events dbinspect branch - per_dir entries are per-DIR
+    # (replica dedup max, sibling in the same range separate), per_bucket
+    # stays the RANGE SUM (reconcile semantics untouched).
+    python3 - "$APP_DIR/bin/br_eventcount.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ec", sys.argv[1])
+ec = importlib.util.module_from_spec(spec); spec.loader.exec_module(ec)
+class Stub:
+    def __init__(self, rows): self.rows = rows
+    def search(self, s):
+        assert s == "| dbinspect index=auditidx", s
+        return self.rows
+rows = [
+    {"path": "/x/db/db_100_50_7_GUID", "startEpoch": "100", "endEpoch": "200", "eventCount": "5"},
+    {"path": "/x/db/db_100_50_7_GUID", "startEpoch": "100", "endEpoch": "200", "eventCount": "3"},  # replica
+    {"path": "/y/db/db_100_50_9_GUID", "startEpoch": "100", "endEpoch": "200", "eventCount": "9"},  # co-range sibling
+]
+out = ec.count_events("/nonexistent", "auditidx", [{"earliest": 100, "latest": 200}],
+                      method="dbinspect", transport=Stub(rows))
+assert out["ok"], out
+pd = {d["dir"]: d for d in out["per_dir"]}
+assert set(pd) == {"db_100_50_7_GUID", "db_100_50_9_GUID"}, out["per_dir"]
+assert pd["db_100_50_7_GUID"]["count"] == 5, "replica dedup must be max per dir: %r" % pd
+assert pd["db_100_50_9_GUID"]["count"] == 9, out["per_dir"]
+assert pd["db_100_50_7_GUID"]["earliest"] == 100 and pd["db_100_50_7_GUID"]["latest"] == 200
+assert out["per_bucket"][0]["count"] == 17, \
+    "per_bucket must STAY the range SUM of raw rows (pre-existing ec7 contract; replica dedup is a PER-DIR rule only): %r" % out["per_bucket"]
+# rows without a path contribute to the range sum only (no basename to key on)
+out2 = ec.count_events("/nonexistent", "auditidx", [{"earliest": 100, "latest": 200}],
+                       method="dbinspect",
+                       transport=Stub([{"startEpoch": "100", "endEpoch": "200", "eventCount": "4"}]))
+assert out2["per_dir"] == [] and out2["per_bucket"][0]["count"] == 4, out2
+print("ok")
+PYEOF
+    # Leg B: verify_target_emit joins the PRE file's per_dir on the OLD dir
+    # basename - exact, never the range sum, never a sibling's count.
+    local fx="$TMPDIR_TEST/v312-perdir" prefile
+    mkdir -p "$fx"
+    prefile="$fx/run.t130.auditidx.pre.json"
+    cat > "$prefile" <<'JSON'
+{"ok": true, "method": "dbinspect", "index": "t130", "total": 14,
+ "per_bucket": [{"earliest": 50, "latest": 100, "count": 14}],
+ "per_dir": [{"dir": "db_100_50_7", "earliest": 50, "latest": 100, "count": 5},
+             {"dir": "db_100_50_9", "earliest": 50, "latest": 100, "count": 9}]}
+JSON
+    (
+        # shellcheck disable=SC2317,SC2034
+        ec_bundled_py() { local out="$1"; shift; python3 "$@" > "$out" 2>/dev/null; }
+        # observe the event extras where they are CONSUMED (log -> ingest);
+        # verify_target_emit resets HEC_EVENT_EXTRA after its log call, so the
+        # fragment is captured at ingest time, not after the function returns
+        ingest_log_event() { CAPTURED_EXTRA="$HEC_EVENT_EXTRA"; }
+        declare -A EC_PRE_FILE=([t130]="$prefile")
+        CAPTURED_EXTRA=""
+        HEC_EVENT_EXTRA=""
+        verify_target_emit t130 db_100_50_7 db_100_50_7_GUID 0F42465D-3E96-4CEA-BC46-792FD80169F8 >/dev/null
+        case "$CAPTURED_EXTRA" in
+            *'"pre_count":"5"'*) ;;
+            *) echo "ASSERT-FAIL: exact-basename join must pick THIS dir's 5, got: $CAPTURED_EXTRA"; exit 1 ;;
+        esac
+        case "$CAPTURED_EXTRA" in
+            *'"pre_scope":"per_dir"'*) ;;
+            *) echo "ASSERT-FAIL: per_dir registration must carry pre_scope=per_dir: $CAPTURED_EXTRA"; exit 1 ;;
+        esac
+        case "$CAPTURED_EXTRA" in
+            *'"pre_count":"14"'*|*'"pre_count":"9"'*)
+                echo "ASSERT-FAIL: range sum / sibling count leaked into pre_count: $CAPTURED_EXTRA"; exit 1 ;;
+        esac
+        # OLD-format PRE file (per_bucket only - pre-v3.1.2 capture): the
+        # per-dir join finds nothing -> honest null, NEVER a range-sum fallback
+        legacy="$fx/legacy.pre.json"
+        printf '{"ok":true,"per_bucket":[{"earliest":50,"latest":100,"count":14}]}' > "$legacy"
+        EC_PRE_FILE[t130]="$legacy"
+        CAPTURED_EXTRA=""
+        verify_target_emit t130 db_100_50_7 db_100_50_7_GUID 0F42465D-3E96-4CEA-BC46-792FD80169F8 >/dev/null
+        case "$CAPTURED_EXTRA" in
+            *'"pre_count":"null"'*) ;;
+            *) echo "ASSERT-FAIL: legacy PRE shape must yield null (no range-sum fallback): $CAPTURED_EXTRA"; exit 1 ;;
+        esac
+        case "$CAPTURED_EXTRA" in
+            *pre_scope*) echo "ASSERT-FAIL: null baseline must NOT carry pre_scope: $CAPTURED_EXTRA"; exit 1 ;;
+        esac
+    ) || return 1
+    return 0
+}
+
+run_test "130. v3.1.2 per-dir PRE capture: count_events dbinspect emits per_dir (replica max per dir, co-range sibling separate, per_bucket STAYS the range sum) + verify_target_emit joins on the EXACT old basename (5, never the 14 range sum / 9 sibling) with pre_scope=per_dir; legacy per_bucket-only PRE shape yields honest null - never a range-sum fallback" test_per_dir_pre_capture_v312
+
+test_verdict_no_corange_sum_v312() {
+    # (ii) FALSIFIABLE: no co-range sum anywhere in the verdict path.
+    # Leg A: the stanza - the counts search must carry the per-dir shape and
+    # NO eventstats/own_count aggregation (reverting the stanza hunk fails).
+    local conf="$APP_DIR/default/savedsearches.conf"
+    local counts counts_code
+    counts="$(sed -n '/^\[bucket_roller_verification_counts\]/,/^\[/p' "$conf" | sed '$d')"
+    # NEGATIVE gates on CODE lines only (the v3.1.2 header comment narrates
+    # the removed eventstats shape as history - legitimate prose)
+    counts_code="$(grep -v '^[[:space:]]*#' <<< "$counts")"
+    grep -q 'stats max(db_count) as post_count by index, vbucket' <<< "$counts" \
+        || { echo "ASSERT-FAIL: per-dir stats-max pin missing"; return 1; }
+    ! grep -q 'eventstats' <<< "$counts_code" \
+        || { echo "ASSERT-FAIL: eventstats co-range SUM still in the verdict stanza"; return 1; }
+    ! grep -q 'own_count' <<< "$counts_code" \
+        || { echo "ASSERT-FAIL: pre-v3.1.2 own_count range-sum shape still in the stanza"; return 1; }
+    # Leg B: br_verify.py - post_count_for_target must not aggregate across
+    # dirs (AST-level pin on the CODE, docstring excluded - the docstring
+    # legitimately narrates the removed eventstats shape; reverting the hunk
+    # reintroduces range_sums aggregation in the code).
+    python3 - "$APP_DIR/bin/br_verify.py" <<'PYEOF' || return 1
+import ast, importlib.util, inspect, sys
+spec = importlib.util.spec_from_file_location("bv", sys.argv[1])
+bv = importlib.util.module_from_spec(spec); spec.loader.exec_module(bv)
+fn = ast.parse(inspect.getsource(bv.post_count_for_target)).body[0]
+if (fn.body and isinstance(fn.body[0], ast.Expr)
+        and isinstance(fn.body[0].value, ast.Constant)
+        and isinstance(fn.body[0].value.value, str)):
+    fn.body = fn.body[1:]          # drop the docstring (prose, not code)
+code = ast.unparse(fn)
+for bad in ("range_sums", "eventstats", "startEpoch", "endEpoch"):
+    assert bad not in code, "co-range aggregation leaked into the verdict path: %s" % bad
+assert "max(counts)" in code, "per-dir replica dedup (max) pin missing"
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "131. v3.1.2 falsifiable no-co-range-sum gate: counts stanza carries stats-max-per-basename and NO eventstats/own_count; br_verify.post_count_for_target source carries no range aggregation (range_sums/eventstats/startEpoch/endEpoch absent, max(counts) present) - reverting either hunk fails exactly this test" test_verdict_no_corange_sum_v312
+
+test_legacy_row_corrective_v312() {
+    # (iii) legacy co-range registry row -> honest corrective note, NEVER a
+    # false mismatch/"impossible direction", delta never fabricated.
+    python3 - "$APP_DIR/bin/br_verify.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bv", sys.argv[1])
+bv = importlib.util.module_from_spec(spec); spec.loader.exec_module(bv)
+NOW = 1797409800
+GUID = "0F42465D-3E96-4CEA-BC46-792FD80169F8"
+# the p1 shape: legacy registration, pre_count=2 (co-range sum), dir's own
+# count 1, sibling growth pushed the OLD co-range post to 4
+legacy = {"bucket_new": "db_1797155763_1797155763_8112_" + GUID, "index": "br_fixtures",
+          "pre_count": 2, "registered_at": NOW - 86400}   # pre_scope ABSENT = legacy
+for post in (1, 2, 3, 4):
+    v, d, n = bv.verdict_for_target(legacy, {}, post, now=NOW)
+    assert v == "pending", "legacy row must never render %r (post=%r)" % (v, post)
+    assert d is None, "legacy row delta must stay None (no fabricated comparison): %r" % d
+    assert n and "SUPERSEDED SCOPE" in n and "legacy registration" in n, n
+    assert "not re-derivable" in n or "NOT re-derivable" in n or "were not persisted" in n, n
+    assert "integrity" in n and "unharmed" in n, "note must say bucket integrity unharmed: %r" % n
+# end-to-end through build_records: the corrective record keeps the legacy
+# pre for history (audit truth - old record never overwritten) AND the honest
+# per-dir post; verdict pending.
+state = {"dbinspect": [
+             {"path": "/opt/splunk/var/lib/splunk/br_fixtures/db/db_1797155763_1797155763_8112_" + GUID,
+              "index": "br_fixtures", "eventCount": "1",
+              "startEpoch": 1797155763, "endEpoch": 1797155763},
+             {"path": "/opt/splunk/var/lib/splunk/br_fixtures/db/db_1797155763_1797155763_0_" + GUID,
+              "index": "br_fixtures", "eventCount": "1",
+              "startEpoch": 1797155763, "endEpoch": 1797155763}],
+         "master_buckets": []}
+pl, ct, vd = bv.build_records([legacy], state, now=NOW)
+rec = vd[0]
+assert rec["verdict"] == "pending" and rec["delta"] is None, rec
+assert rec["pre"] == 2, "legacy pre stays in the record as history: %r" % rec
+assert rec["post"] == 1, "honest per-dir post rides along: %r" % rec
+assert "SUPERSEDED SCOPE" in (rec["note"] or ""), rec
+# registry loading: legacy row -> pre_scope None; v3.1.2 row -> "per_dir"
+import json, tempfile, os
+lines = [json.dumps({"time": NOW, "event": {"action": "verify_target", "bucket_new": "a_" + GUID,
+         "index": "os", "pre_count": "2"}}),
+         json.dumps({"time": NOW, "event": {"action": "verify_target", "bucket_new": "b_" + GUID,
+         "index": "os", "pre_count": "2", "pre_scope": "per_dir"}})]
+fd, p = tempfile.mkstemp()
+with os.fdopen(fd, "w") as fh:
+    fh.write("\n".join(lines) + "\n")
+tg = {t["bucket_new"]: t for t in bv.load_registry(p)}
+os.unlink(p)
+assert tg["a_" + GUID]["pre_scope"] is None and tg["b_" + GUID]["pre_scope"] == "per_dir", tg
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "132. v3.1.2 legacy co-range row honesty: pre_scope-absent registration (pre=2 co-range sum) renders pending + SUPERSEDED-SCOPE corrective note for EVERY post value (never match/mismatch, delta never fabricated), the record keeps legacy pre as history + honest per-dir post, load_registry maps absent->None / per_dir->'per_dir'" test_legacy_row_corrective_v312
+
+test_fixture_sibling_guard_v312() {
+    # (iv) TEST-MODE POLLUTION GUARD: M3 fixture dirs (and any co-range
+    # siblings) sharing the registered range CANNOT flip a renamed bucket's
+    # verdict - by construction, since post is the dir's own count only.
+    python3 - "$APP_DIR/bin/br_verify.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bv", sys.argv[1])
+bv = importlib.util.module_from_spec(spec); spec.loader.exec_module(bv)
+NOW = 1797409800
+GUID = "0F42465D-3E96-4CEA-BC46-792FD80169F8"
+OWN = "db_1797155763_1797155763_8112_" + GUID
+target = {"bucket_new": OWN, "index": "br_fixtures", "pre_count": 1,
+          "pre_scope": "per_dir", "registered_at": NOW - 86400}
+# p1 truth shape: the renamed dir holds 1 event, untouched since Dec 13; the
+# range ALSO carries fixture/sibling dirs (M3 copies + seeded testdata dirs).
+# Each "test run" adds another sibling to the range - the verdict must stay
+# match at every step (pre-fix: post grew +1 per run -> false mismatch).
+for siblings in (1, 2, 3, 5):
+    rows = [{"path": "/opt/splunk/var/lib/splunk/br_fixtures/db/" + OWN,
+             "index": "br_fixtures", "eventCount": "1",
+             "startEpoch": 1797155763, "endEpoch": 1797155763}]
+    for i in range(siblings):
+        rows.append({"path": "/opt/splunk/var/lib/splunk/br_fixtures/db/db_1797155763_1797155763_%d_" % (3000 + i) + GUID,
+                     "index": "br_fixtures", "eventCount": str(1 + i),
+                     "startEpoch": 1797155763, "endEpoch": 1797155763})
+    post, note = bv.post_count_for_target(target, rows)
+    assert post == 1 and note is None, "sibling inflation leaked into post: %r %r" % (post, note)
+    pl, ct, vd = bv.build_records([target], {"dbinspect": rows, "master_buckets": []}, now=NOW)
+    rec = vd[0]
+    assert rec["verdict"] == "match" and rec["delta"] == 0, \
+        "co-range siblings flipped the verdict at %d sibling(s): %r" % (siblings, rec)
+    assert ct[0]["post_count"] == 1, ct
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "133. v3.1.2 test-mode pollution guard: M3-style fixture dirs + seeded siblings sharing the registered range (1, 2, 3, 5 of them, growing counts) can NEVER flip the renamed bucket's verdict - post stays the dir's own 1 and the verdict stays match/Δ0 at every step (pre-fix: post grew +1 per test run -> false 'impossible direction')" test_fixture_sibling_guard_v312
+
+test_replica_dedup_v312() {
+    # (v) replica dedup preserved under the per-dir rewrite: same basename on
+    # multiple rows = replica copies -> max, NEVER sum.
+    python3 - "$APP_DIR/bin/br_verify.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bv", sys.argv[1])
+bv = importlib.util.module_from_spec(spec); spec.loader.exec_module(bv)
+NOW = 1797409800
+B = "db_100_50_7_" + "0F42465D-3E96-4CEA-BC46-792FD80169F8"
+rows = [{"path": "/a/db/" + B, "index": "os", "eventCount": "3"},
+        {"path": "/b/db/" + B, "index": "os", "eventCount": "5"},
+        {"path": "/c/db/" + B, "index": "os", "eventCount": "4"}]
+post, note = bv.post_count_for_target({"bucket_new": B, "index": "os"}, rows)
+assert post == 5 and note is None, "replica copies must dedup via max (5, never 12): %r %r" % (post, note)
+target = {"bucket_new": B, "index": "os", "pre_count": 5, "pre_scope": "per_dir",
+          "registered_at": NOW - 3600}
+pl, ct, vd = bv.build_records([target], {"dbinspect": rows, "master_buckets": []}, now=NOW)
+assert vd[0]["verdict"] == "match" and vd[0]["delta"] == 0, vd
+# string-typed counts (hostile REST shape) coerce at the same seam
+rows2 = [{"path": "/a/db/" + B, "index": "os", "eventCount": "3"},
+         {"path": "/b/db/" + B, "index": "os", "eventCount": "5"}]
+assert bv.post_count_for_target({"bucket_new": B, "index": "os"}, rows2)[0] == 5
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "134. v3.1.2 replica dedup preserved: same-basename rows (replica copies) dedup via max (5, never the 12 sum) through post_count_for_target AND build_records (verdict match/Δ0); string-typed eventCount coerces at the same seam" test_replica_dedup_v312
+
+test_empty_localid_pending_v312() {
+    # (vi) the empty-localid pending path is UNCHANGED by the per-dir rewrite:
+    # null pre -> the original "NEVER fabricated" pending note (pre-None wins
+    # over the legacy-scope branch); dir invisible to dbinspect -> "not
+    # measurable" pending. Both notes byte-identical to pre-v3.1.2.
+    python3 - "$APP_DIR/bin/br_verify.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bv", sys.argv[1])
+bv = importlib.util.module_from_spec(spec); spec.loader.exec_module(bv)
+NOW = 1797409800
+GUID = "0F42465D-3E96-4CEA-BC46-792FD80169F8"
+# empty-localid dir (db_<l>_<e>__<guid>): registered with a null baseline
+nopre = {"bucket_new": "db_1797155763_1797155763__" + GUID, "index": "br_fixtures",
+         "pre_count": None, "registered_at": NOW - 3600}
+v, d, n = bv.verdict_for_target(nopre, {}, 4, now=NOW)
+assert (v, d) == ("pending", None), (v, d)
+assert n == ("pre_count unavailable at registration (PRE audit down) - baseline "
+             "NEVER fabricated; target stays pending"), n
+# legacy-shaped row with a null pre: STILL the never-fabricated note (the
+# pre-None branch precedes the legacy-scope branch - order pinned)
+leg_nopre = dict(nopre)
+v, d, n = bv.verdict_for_target(leg_nopre, {}, None, now=NOW)
+assert v == "pending" and "NEVER fabricated" in n, (v, n)
+# per-dir target whose dir is invisible to dbinspect (empty-localid dirs are
+# never listed): post None -> the original "not measurable" pending note
+target = {"bucket_new": "db_1797155763_1797155763__" + GUID, "index": "br_fixtures",
+          "pre_count": 1, "pre_scope": "per_dir", "registered_at": NOW - 3600}
+v, d, n = bv.verdict_for_target(target, {}, None, now=NOW)
+assert v == "pending" and d is None and "not measurable" in n, (v, d, n)
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "135. v3.1.2 empty-localid pending path unchanged: null pre_count keeps the byte-identical 'NEVER fabricated' pending note (pre-None branch precedes the legacy-scope branch even on legacy-shaped rows); dir invisible to dbinspect keeps 'not measurable' pending - the per-dir rewrite touches neither" test_empty_localid_pending_v312
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

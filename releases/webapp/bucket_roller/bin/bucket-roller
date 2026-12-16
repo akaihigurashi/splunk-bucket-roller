@@ -3640,16 +3640,24 @@ snapshot_emit_rename() {
 # instead of guessing scopes (the G root-cause chain: bare dbinspect + narrow
 # window + unscoped collect). Record shape (action=verify_target, audit index,
 # spool-first per §1):
-#   {bucket_old, bucket_new, index, guid, pre_count, earliest, latest}
-#   - pre_count: the PRE-restart dbinspect count for the bucket's range
-#     (measured pre-restart while the session was live; "null" when the PRE
-#     audit is unavailable - NEVER a fabricated 0);
+#   {bucket_old, bucket_new, index, guid, pre_count, earliest, latest, pre_scope?}
+#   - pre_count: the PRE-restart dbinspect count for THIS EXACT dir (v3.1.2:
+#     joined on the OLD dir BASENAME against the PRE capture's per_dir list -
+#     per-dir symmetry with the post side; measured pre-restart while the
+#     session was live; "null" when the PRE audit is unavailable - NEVER a
+#     fabricated 0). v3.1.1 and earlier registered the RANGE SUM here; that
+#     co-range baseline vs a co-range post misattributed sibling growth (and
+#     test-mode fixture dirs sharing the range) as FALSE mismatches - live p1
+#     2026-12-15/16. A legacy co-range row is recognised by the ABSENCE of
+#     pre_scope and handled honestly at verdict time (br_verify.py).
+#   - pre_scope: "per_dir" whenever pre_count came from the exact-basename
+#     per-dir join; ABSENT otherwise (legacy/unavailable semantics).
 #   - earliest/latest: the bucket's time range, parsed from the dir name
 #     (db_<latest>_<earliest>_<localid>, Splunk convention - latest FIRST);
-#     the verification counts BOTH sides over these registered ranges.
+#     carried for human context - the verdict compares PER-DIR counts only.
 verify_target_emit() {
     local index="$1" old="$2" new="$3" guid="$4"
-    local pre_file="" latest="" earliest="" pre_count="null"
+    local pre_file="" latest="" earliest="" pre_count="null" pre_scope=""
     # EC_PRE_FILE is declared by main() (declare -A => main-local, dynamic
     # scope); direct function callers (test harness) may not have it at all.
     if [[ "$(declare -p EC_PRE_FILE 2>/dev/null)" == "declare -A"* ]]; then
@@ -3659,11 +3667,13 @@ verify_target_emit() {
         latest="${BASH_REMATCH[1]}"
         earliest="${BASH_REMATCH[2]}"
     fi
-    if [[ -n "$pre_file" && -f "$pre_file" && -n "$earliest" ]]; then
-        # per_bucket entry matching the registered range (first match wins -
-        # overlapping ranges are a documented dbinspect/tstats caveat).
-        # NB: ec_bundled_py redirects the script's stdout to its FIRST arg -
-        # capture via a temp file, never /dev/null (that would swallow it).
+    if [[ -n "$pre_file" && -f "$pre_file" ]]; then
+        # v3.1.2: EXACT per-dir join on the OLD dir basename (pre_dir list in
+        # the PRE capture). No range-sum fallback: a co-range baseline would
+        # re-introduce the asymmetry this fix removes - an unavailable or
+        # unmatched per-dir count stays "null" (honest pending at verdict
+        # time). NB: ec_bundled_py redirects the script's stdout to its FIRST
+        # arg - capture via a temp file, never /dev/null (that would swallow it).
         local pre_tmp=""
         pre_tmp="$(mktemp 2>/dev/null)" || pre_tmp=""
         if [[ -n "$pre_tmp" ]]; then
@@ -3672,17 +3682,18 @@ try:
     r = json.load(open(sys.argv[1]))
 except Exception:
     print("null"); raise SystemExit(0)
-for b in r.get("per_bucket", []):
-    if str(b.get("earliest")) == sys.argv[2] and str(b.get("latest")) == sys.argv[3]:
+for b in r.get("per_dir", []):
+    if str(b.get("dir")) == sys.argv[2]:
         c = b.get("count")
         print(c if c is not None else "null")
         break
 else:
-    print("null")' "$pre_file" "$earliest" "$latest" || true
+    print("null")' "$pre_file" "$old" || true
             pre_count="$(cat "$pre_tmp" 2>/dev/null)" || pre_count="null"
             rm -f "$pre_tmp" 2>/dev/null || true
         fi
         [[ "$pre_count" =~ ^-?[0-9]+$ ]] || pre_count="null"
+        if [[ "$pre_count" != "null" ]]; then pre_scope="per_dir"; fi
     fi
     HEC_EVENT_EXTRA=""
     hec_extra bucket_old "$old"
@@ -3690,7 +3701,8 @@ else:
     hec_extra earliest "$earliest"
     hec_extra latest "$latest"
     hec_extra pre_count "$pre_count"
-    log INFO verify_target "registered verification target: ${old} -> ${new} (index=${index} guid=${guid} pre_count=${pre_count} range=${earliest:-?}-${latest:-?})" "$index" "$new" "$guid"
+    if [[ -n "$pre_scope" ]]; then hec_extra pre_scope "$pre_scope"; fi
+    log INFO verify_target "registered verification target: ${old} -> ${new} (index=${index} guid=${guid} pre_count=${pre_count} pre_scope=${pre_scope:-unavailable} range=${earliest:-?}-${latest:-?})" "$index" "$new" "$guid"
     HEC_EVENT_EXTRA=""
 }
 

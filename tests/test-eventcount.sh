@@ -171,7 +171,11 @@ assert out["method"] == "tstats" and out["index"] == "auditidx"
 assert out["total"] == 23880 and isinstance(out["total"], int), out
 assert out["per_bucket"] == [{"earliest": 1599999600, "latest": 1600000600, "count": 22394},
                              {"earliest": 1600000600, "latest": 1600001200, "count": 1486}], out
-assert set(out) == {"ok", "method", "index", "total", "per_bucket", "error", "elapsed_ms"}
+assert set(out) == {"ok", "method", "index", "total", "per_bucket", "per_dir",
+                    "error", "elapsed_ms"}
+# v3.1.2: tstats has NO dir granularity -> per_dir is present but empty
+# (schema-stable key; the per-dir verdict baseline comes from dbinspect only)
+assert out["per_dir"] == [], out
 assert isinstance(out["elapsed_ms"], int)
 assert st.calls == [spl(1599999600, 1600000600), spl(1600000600, 1600001200)]  # SAME ranges, one job each
 # ranges accepted as strings end-to-end (coercion at the contract boundary)

@@ -2,9 +2,11 @@
 
 ## v3.1.2
 
-**Micro-fix release (v3.1.1 click-through findings, 2026-12-15).** Two
-honesty/robustness fixes from the p1 full click-through; no behaviour
-changes beyond the two pinned areas. Suite 122/122.
+**Micro-fix release (v3.1.1 click-through findings, 2026-12-15 + live p1
+verification false-mismatch fix, 2026-12-16).** Honesty/robustness fixes from
+the p1 full click-through plus the per-dir verdict-symmetry fix; no behaviour
+changes beyond the pinned areas. Suite 122/122 at the click-through fixes,
+growing with each addition.
 
 * **Member caveat for the test-mode stop window**: the migration UI claimed
   test mode never stops Splunk - true on standalone, FALSE on cluster
@@ -42,6 +44,27 @@ changes beyond the two pinned areas. Suite 122/122.
   same cascade order, so colors/typography/card styling are untouched.
   Releases trees in lockstep; test 123 pins the absence on every live
   surface, tests 52/56 retired their scene halves with it.
+* **Per-dir verdict symmetry - the verification counts leg no longer
+  misattributes co-range growth**: the scheduled counts stanza summed POST
+  over every dir sharing a registered (index, time range) while PRE was the
+  registration-time range SUM - any sibling growth in that range (normal
+  buckets, AND test-mode M3 fixture dirs sharing the range) inflated post and
+  flipped untouched renamed buckets to "post > pre - impossible direction"
+  (live p1 evidence 2026-12-15 19:15 / 2026-12-16 08:03: renamed dirs
+  eventCount=1 untouched since Dec 13, verdict rows post=3/4 delta=1/2).
+  Both sides are now PER-DIR: PRE captures exact per-dir counts at
+  registration (br_eventcount `per_dir`, joined on the OLD dir basename,
+  `pre_scope=per_dir` marker; the range sum stays for the reconcile audit
+  only), POST is `max(eventCount)` of the exact bucket_new basename
+  (replica dedup, the eventstats co-range SUM is gone from the verdict path).
+  LEGACY registry rows (co-range pre, no marker) never render a false
+  mismatch: honest corrective `pending` + SUPERSEDED-SCOPE note (per-dir
+  historical PRE is not re-derivable - p1 read-only investigation
+  2026-12-16: PRE capture files stored range sums only and older runs are
+  pruned; no durable per-dir PRE record exists - the note says so plainly,
+  no invented numbers, original registrations untouched). Test-mode fixture
+  dirs can no longer touch a renamed bucket's verdict by construction.
+  Tests 130-135 pin every leg; test 74/94 gates updated to the new shape.
 
 ## v3.1.1
 

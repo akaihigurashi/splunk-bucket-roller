@@ -21,12 +21,24 @@ the §3.1 verify_target registrations stay in the audit index):
 
 Verdict rules (§3.4 + documented extensions - NEVER fake a count):
   * pre_count null/missing                      -> pending (baseline unavailable)
+  * pre_scope != "per_dir" (LEGACY co-range row)-> pending + corrective note
+    (v3.1.2: a pre-v3.1.2 registration stored the RANGE SUM as pre_count; the
+    per-dir verdict must NEVER compare against it - honest supersession note,
+    never a false mismatch/"impossible direction"; see verdict_for_target)
   * placement known + any peer status Streaming -> pending (replication in flight)
   * post == pre                                 -> match
   * post < pre AND age < settle grace           -> pending (may not have settled)
   * post < pre AND age >= settle grace          -> mismatch (had its time; audit truth)
   * post > pre                                  -> mismatch (impossible direction)
   * bucket not in this node's dbinspect         -> pending (honest: not visible here)
+
+PER-DIR SYMMETRY (v3.1.2, live p1 false-mismatch fix): pre (registration,
+br_eventcount per_dir capture joined on the OLD dir basename) and post (this
+module + the stanza subsearch, exact bucket_new basename join) are BOTH the
+one dir's own count - replica dedup max(), NEVER a co-range sum on either
+side. The v3.1.1 co-range SUM on the post side misattributed sibling growth
+(including test-mode fixture dirs sharing the range) as mismatches on
+untouched buckets.
 
 Placement-leg availability: /services/cluster/master/buckets is served by the
 cluster master (spike 2, lab-proved HTTP 200 + per-bucket peers). On nodes
@@ -58,7 +70,25 @@ STREAMING_STATUSES = {"streamingsource", "streamingtarget", "replicating",
 
 # verify_target registry fields (audit index event{} envelope, §3.1)
 REG_FIELDS = ("run_id", "level", "action", "index", "bucket_old", "bucket_new",
-              "earliest", "latest", "pre_count", "guid", "message")
+              "earliest", "latest", "pre_count", "pre_scope", "guid", "message")
+
+# v3.1.2 legacy-row corrective note (registry rows registered before this fix
+# carry a CO-RANGE SUM pre_count and NO pre_scope marker). The per-dir verdict
+# never compares against them; the note says exactly what happened and what
+# is NOT re-derivable (p1 read-only evidence 2026-12-16: the PRE capture files
+# state/runs/<run>.<idx>.pre.json stored range sums only - no per-dir
+# granularity - older runs are pruned, and no durable index record carries
+# per-dir PRE counts either; the snapshot inventory events carry no eventCount).
+LEGACY_SCOPE_NOTE = (
+    "SUPERSEDED SCOPE (legacy registration): pre_count is the SUM over all dirs "
+    "sharing the bucket's time range (pre-v3.1.2 capture shape) - NOT this dir's "
+    "own count. Per-dir PRE counts were not persisted by that capture shape and "
+    "are NOT re-derivable from any surviving record, so no honest per-dir "
+    "verdict can be computed from this baseline; no number is fabricated here "
+    "and the original registration stays untouched (audit truth). Bucket "
+    "integrity is unharmed by this scope artifact. Re-run the migration for "
+    "this index to register a per-dir baseline (pre_scope=per_dir)."
+)
 
 
 class VerifyError(Exception):
@@ -113,6 +143,10 @@ def load_registry(path):
             "index": ev.get("index"),
             "guid": (ev.get("guid") or "").upper() or None,
             "pre_count": _to_int(ev.get("pre_count")),
+            # v3.1.2: "per_dir" marks an exact-basename baseline; ABSENT (None)
+            # on legacy rows -> the verdict takes the honest corrective path,
+            # never a comparison against a co-range sum.
+            "pre_scope": (str(ev.get("pre_scope")) if ev.get("pre_scope") else None),
             "earliest": _to_int(ev.get("earliest")),
             "latest": _to_int(ev.get("latest")),
             "run_id": ev.get("run_id"),
@@ -209,19 +243,24 @@ def placement_for_target(target, master_rows):
 
 
 def post_count_for_target(target, dbinspect_rows):
-    """verify_count leg (live p1 DEFECT C/D fix 2026-12-13 - mirrors the
-    stanza subsearch shape in savedsearches.conf):
+    """verify_count leg (v3.1.2 PER-DIR SYMMETRY - mirrors the stanza
+    subsearch shape in savedsearches.conf):
 
     * join key = dir BASENAME: dbinspect 'path' is the FULL filesystem path
       while the registry bucket_new is a basename - compare the last "/"
       segment (the old full-path equality never matched -> post_count was
-      always None -> verdicts stuck pending).
-    * RANGE-SYMMETRIC with pre_count: pre registers the SUM over all dirs
-      sharing the bucket's (startEpoch, endEpoch) range (br_eventcount.py
-      by_range), so post = max(eventCount) per dir [replica dedup - NEVER sum
-      copies, same rule as the v2.2.0 snapshot stanza] then SUM over the
-      DISTINCT dirs sharing (index, range); a per-dir post vs a co-range-sum
-      pre flipped real matches to FALSE mismatches after the settle grace.
+      always None -> verdicts stuck pending). The join is EXACT (equality on
+      the basename - no prefix/substring matching): one renamed bucket, one dir.
+    * post = max(eventCount) over the row(s) of THAT dir - replica dedup
+      (NEVER sum copies; same rule as the v2.2.0 snapshot stanza). NO co-range
+      aggregation anywhere in this path: the v3.1.1 eventstats-style SUM over
+      dirs sharing (index, range) misattributed sibling growth (incl.
+      test-mode fixture dirs sharing a registered range) to the renamed bucket
+      and flipped real matches into FALSE mismatches (live p1 evidence
+      2026-12-15 19:15 / 2026-12-16 08:03: renamed dirs eventCount=1 untouched
+      since Dec 13, verdict rows post=3/4 delta=1/2). The pre side is the dir's
+      OWN count too (br_eventcount per_dir capture joined on the OLD basename)
+      - both sides are per-dir by construction.
     * index filter kept: only rows of the REGISTERED index count.
 
     None when the bucket is not visible on this node (honest)."""
@@ -240,28 +279,12 @@ def post_count_for_target(target, dbinspect_rows):
            if _in_scope(r) and _basename(r.get("path")) == bnew]
     if not own:
         return None, "bucket dir not present in this node's dbinspect (not visible here)"
-    # stats max(db_count) by index, vbucket, startEpoch, endEpoch  (replica dedup)
-    dir_max = {}
-    for r in dbinspect_rows:
-        if not _in_scope(r):
-            continue
-        c = _to_int(r.get("eventCount"))
-        if c is None:
-            continue
-        key = (r.get("startEpoch"), r.get("endEpoch"), _basename(r.get("path")))
-        if key not in dir_max or c > dir_max[key]:
-            dir_max[key] = c
-    # eventstats sum(own_count) by index, startEpoch, endEpoch  (co-range SUM)
-    range_sums = {}
-    for (se, ee, _dir), c in dir_max.items():
-        range_sums[(se, ee)] = range_sums.get((se, ee), 0) + c
-    # stats max(post_count) by index, vbucket  (max over the dir's own ranges)
-    sums = [range_sums[(r.get("startEpoch"), r.get("endEpoch"))]
-            for r in own
-            if (r.get("startEpoch"), r.get("endEpoch")) in range_sums]
-    if not sums:
+    # stats max(db_count) by index, vbucket  (replica dedup - the dir's own count)
+    counts = [_to_int(r.get("eventCount")) for r in own]
+    counts = [c for c in counts if c is not None]
+    if not counts:
         return None, "bucket dir not present in this node's dbinspect (not visible here)"
-    return max(sums), None
+    return max(counts), None
 
 
 def target_age_min(target, now=None):
@@ -281,6 +304,16 @@ def verdict_for_target(target, placement, post_count, grace_min=DEFAULT_SETTLE_G
     if pre is None:
         return "pending", None, ("pre_count unavailable at registration (PRE audit "
                                  "down) - baseline NEVER fabricated; target stays pending")
+    # v3.1.2 legacy-scope guard: a pre-v3.1.2 registration stored the CO-RANGE
+    # SUM as pre_count (no pre_scope marker). Comparing a per-dir post against
+    # it is the exact asymmetry that produced the p1 false mismatches - the
+    # honest verdict is the corrective supersession note, NEVER match/mismatch
+    # against a baseline that was never this dir's count. Per-dir historical
+    # PRE is NOT re-derivable (p1 read-only investigation 2026-12-16: PRE
+    # capture files stored range sums only + older runs pruned; no durable
+    # per-dir PRE record exists) - the note says so plainly; no number invented.
+    if target.get("pre_scope") != "per_dir":
+        return "pending", None, LEGACY_SCOPE_NOTE
     if placement.get("note") and "replication in flight" in placement["note"]:
         return "pending", post_count - pre if post_count is not None else None, \
             placement["note"]
@@ -359,7 +392,7 @@ def _live_fetch(splunk_home, mgmt_uri, session_key, verify_index, deadline_s):
     spl = ("search index=bucket_roller sourcetype=bucket_roller:cli earliest=-7d "
            + spath + '| search action="verify_target" '
            "| table run_id, index, bucket_old, bucket_new, earliest, latest, "
-           "pre_count, guid, _time")
+           "pre_count, pre_scope, guid, _time")
     reg_rows = transport.search(spl)
     registry = []
     for row in reg_rows:
@@ -370,6 +403,9 @@ def _live_fetch(splunk_home, mgmt_uri, session_key, verify_index, deadline_s):
                          "index": row.get("index"),
                          "guid": (str(row.get("guid") or "")).upper() or None,
                          "pre_count": _to_int(row.get("pre_count")),
+                         # v3.1.2: absent on legacy rows -> corrective path
+                         "pre_scope": (str(row.get("pre_scope"))
+                                       if row.get("pre_scope") else None),
                          "earliest": _to_int(row.get("earliest")),
                          "latest": _to_int(row.get("latest")),
                          "run_id": row.get("run_id"),

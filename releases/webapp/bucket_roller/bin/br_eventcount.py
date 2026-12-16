@@ -477,7 +477,7 @@ def _default_transport(splunk_home, auth, mgmt_uri, deadline_s):
 # ---------------------------------------------------------------------------
 def _unavailable(index, error, t0, method="unavailable"):
     return {"ok": False, "method": method, "index": index, "total": None,
-            "per_bucket": [], "error": str(error),
+            "per_bucket": [], "per_dir": [], "error": str(error),
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
@@ -489,6 +489,13 @@ def count_events(splunk_home, index, ranges, auth=None, method="tstats",
     ranges share events - documented, delta-audit-safe).
     method="dbinspect": one job, physical per-bucket eventCount matched by
     (startEpoch, endEpoch); exact against totalEventCount (live-proved).
+    v3.1.2: the result ALSO carries per_dir - exact per-DIR entries
+    {dir, earliest, latest, count} keyed by the dir basename (replica dedup =
+    max per dir, never sum copies); per_bucket stays the RANGE SUM for the
+    reconcile audit. The verification registry joins per_dir on the OLD dir
+    basename (per-dir verdict symmetry - a co-range sum pre vs co-range sum
+    post misattributed sibling growth as false mismatches, live p1 evidence
+    2026-12-15/16). tstats has no dir granularity -> per_dir stays empty.
     Empty range list -> ok=True total=0 (nothing legacy = zero legacy events;
     that is a real count, not an unavailable).
     """
@@ -505,7 +512,7 @@ def count_events(splunk_home, index, ranges, auth=None, method="tstats",
     # (so it works under a bare interpreter too - nothing to count, no network).
     if not ranges:
         return {"ok": True, "method": method, "index": index, "total": 0,
-                "per_bucket": [], "error": None,
+                "per_bucket": [], "per_dir": [], "error": None,
                 "elapsed_ms": int((time.time() - t0) * 1000)}
 
     try:
@@ -516,6 +523,7 @@ def count_events(splunk_home, index, ranges, auth=None, method="tstats",
 
     per_bucket = [{"earliest": r["earliest"], "latest": r["latest"], "count": None}
                   for r in ranges]
+    per_dir_out = []   # v3.1.2: dbinspect fills this (tstats has no dir granularity)
     errors = []
     try:
         if method == "tstats":
@@ -536,6 +544,17 @@ def count_events(splunk_home, index, ranges, auth=None, method="tstats",
             if not isinstance(rows, list):
                 raise CountError("dbinspect returned no results list")
             by_range = {}
+            # v3.1.2 per-dir capture: per_bucket stays the RANGE SUM (reconcile
+            # semantics unchanged), but the PRE record now ALSO carries exact
+            # per-dir entries keyed by the dir BASENAME - the verification
+            # registry (verify_target_emit) joins on the OLD dir basename, so
+            # pre_count is that one dir's count, NEVER a co-range sum (the
+            # v3.1.1 range-sum pre vs co-range-sum post asymmetry misattributed
+            # sibling growth as false mismatches - live p1 2026-12-15/16).
+            # Replica dedup = max per basename (NEVER sum copies - same rule
+            # as the v2.2.0 snapshot stanza); rows without a path carry no
+            # basename and contribute to by_range only.
+            per_dir = {}
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -548,6 +567,13 @@ def count_events(splunk_home, index, ranges, auth=None, method="tstats",
                     continue
                 by_range.setdefault(key, 0)
                 by_range[key] += cnt   # distinct buckets may share a range
+                path = str(row.get("path") or "")
+                name = path.rsplit("/", 1)[-1] if path else ""
+                if name:
+                    cur = per_dir.get(name)
+                    if cur is None or cnt > cur["count"]:
+                        per_dir[name] = {"dir": name, "earliest": key[0],
+                                         "latest": key[1], "count": cnt}
             for i, r in enumerate(ranges):
                 key = (r["earliest"], r["latest"])
                 if key in by_range:
@@ -555,13 +581,14 @@ def count_events(splunk_home, index, ranges, auth=None, method="tstats",
                 else:
                     errors.append("bucket[%d,%d]: no dbinspect row (not registered?)"
                                   % key)
+            per_dir_out = sorted(per_dir.values(), key=lambda d: d["dir"])
     except CountError as e:
         return _unavailable(index, e, t0)
 
     ok = not errors and all(b["count"] is not None for b in per_bucket)
     total = sum(b["count"] for b in per_bucket) if ok else None
     return {"ok": ok, "method": method if ok else "unavailable", "index": index,
-            "total": total, "per_bucket": per_bucket,
+            "total": total, "per_bucket": per_bucket, "per_dir": per_dir_out,
             "error": "; ".join(errors[:5]) if errors else None,
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
