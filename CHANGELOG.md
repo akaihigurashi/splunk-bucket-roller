@@ -1,5 +1,23 @@
 # Changelog
 
+## v3.2.1
+
+**Fix round (clicktest finding, 2026-12-16).** Suite 154/154 - test 160
+added (note-merge precedence pins: verdict-wins, match-row fall-through,
+no-verdict fallback + the run-history consequence).
+
+* v3.2.1: verify-note merge precedence — verdict leg wins. `_join_verify`
+  merged proof notes placement-first, so on member nodes the ack-mode
+  placement note ("cluster master acknowledged bucket; ...") ALWAYS masked
+  the verdict leg's honesty notes (p1 live-proven 2026-12-16): the
+  proofs.js legacy-scope pill stayed dead (plain "pending" with raw
+  scope-artifact deltas instead of "pending · n/a · legacy scope") and
+  `run_verify` counted SUPERSEDED-SCOPE buckets as not_measured instead of
+  legacy_pending. Now: the verdict note wins; match rows (`vd.note=""`,
+  falsy) fall through to the count/placement ack context; rows without a
+  verdict record fall back exactly as before. `br_api.py` mirrored across
+  all three trees (lockstep test 146).
+
 ## v3.2.0
 
 **CM census (owner hard requirement 3, 2026-12-16).** Suite 153/153 - tests
