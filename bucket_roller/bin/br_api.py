@@ -277,7 +277,7 @@ SNAPSHOT_SPL = (
 # _join_verify, so _pick(pl,"cluster_ack") stayed None and the Proofs UI's
 # CLUSTER-ACKED branch could never render. Master-mode placement rows simply
 # lack the keys (_pick tolerates absent -> None, never a false ack).
-_VERIFY_FIELDS = ("event_key", "bucket_new", "index", "run_id",
+_VERIFY_FIELDS = ("event_key", "bucket_new", "index", "rec_index", "run_id",
                   "indexers_count", "threshold",
                   "ok", "note", "post_count", "peers_found",
                   "pre", "post", "delta", "verdict",
@@ -286,7 +286,7 @@ _VERIFY_SPL = (
     "search index=%s (sourcetype=\"bucket_roller:verify_placement\" OR sourcetype=\"bucket_roller:verify_count\" OR sourcetype=\"bucket_roller:verify_verdict\") earliest=-30d "
     + _spath_flatten(_VERIFY_FIELDS) +
     "| sort 0 -_time | head %d "
-    "| table _time, time, sourcetype, event_key, bucket_new, index, run_id, indexers_count, threshold, ok, note, post_count, peers_found, pre, post, delta, verdict, cluster_ack, search_state, status"
+    "| table _time, time, sourcetype, event_key, bucket_new, index, rec_index, run_id, indexers_count, threshold, ok, note, post_count, peers_found, pre, post, delta, verdict, cluster_ack, search_state, status"
 ) % (SNAPSHOT_INDEX, LOG_MAX_LINES)
 # registry seam: br_verify's lab-proved read (per-field spath + coalesce);
 # same field list as br_verify.REG_FIELDS minus level/message noise.
@@ -1315,7 +1315,16 @@ def _join_verify(reg_rows, ver_rows):
         out.append({
             "bucket_old": g.get("bucket_old"),
             "bucket_new": bn,
-            "index": g.get("index") or _pick(pl, "index") or _pick(ct, "index") or _pick(vd, "index"),
+            # v3.1.2 rec_index: `collect` renames a result field named `index`
+            # to `orig_index` on metadata collision, so stanza-collected
+            # records carry their own index as rec_index (verbatim) while the
+            # bare `index` field reads as the DESTINATION index metadata -
+            # rec_index is therefore the reliable per-record fallback, ahead
+            # of the bare index (envelope records carry event{}.index via
+            # ev_index; they have no rec_index). Registry remains first.
+            "index": (g.get("index")
+                      or _pick(pl, "rec_index") or _pick(ct, "rec_index") or _pick(vd, "rec_index")
+                      or _pick(pl, "index") or _pick(ct, "index") or _pick(vd, "index")),
             "run_id": g.get("run_id") or _pick(pl, "run_id") or _pick(ct, "run_id") or _pick(vd, "run_id"),
             "guid": g.get("guid"),
             "pre": pre,

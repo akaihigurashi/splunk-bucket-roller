@@ -65,6 +65,16 @@ growing with each addition.
   no invented numbers, original registrations untouched). Test-mode fixture
   dirs can no longer touch a renamed bucket's verdict by construction.
   Tests 130-135 pin every leg; test 74/94 gates updated to the new shape.
+* **Verification records survive `collect` with their own index**: `collect`
+  renames a result field named `index` to `orig_index` on metadata collision
+  (observed in p1 `_raw`), so all three verification stanzas now also carry
+  `rec_index` (verbatim copy) and the Proofs read-back prefers it over the
+  destination-index metadata. Known-limitation note (investigated
+  2026-12-16, evidence-backed): the "audit index invisible to plain search"
+  oddity was a PROBE artifact - a bare `search` keyword ahead of `index=`
+  dispatches as a full-text term filter; `index=bucket_roller earliest=0 |
+  stats count by sourcetype` sees all 1552 cli + 27 testdata events, tstats
+  and plain search agree. No product write-path defect.
 
 ## v3.1.1
 
