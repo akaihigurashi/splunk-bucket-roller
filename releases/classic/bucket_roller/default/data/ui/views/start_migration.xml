@@ -193,7 +193,7 @@
         <div class="br-optgroup">
           <h4>rehearsal (test mode)</h4>
           <ul class="br-opts">
-            <li><code class="br-mono">-test_mode true|false</code> - default false. True seeds synthetic legacy buckets into the SELECTED existing index instead of migrating real data; Splunk is NOT stopped. Requires at least one <code class="br-mono">-index</code>.</li>
+            <li><code class="br-mono">-test_mode true|false</code> - default false. True seeds synthetic legacy buckets into the SELECTED existing index instead of migrating real data; Splunk is NOT stopped on standalone — cluster members use a brief verified splunkd restart to seed fixtures (required, and the run recovers automatically). Requires at least one <code class="br-mono">-index</code>.</li>
             <li><code class="br-mono">-test_buckets &lt;n&gt;</code> - warm-bucket cycles to seed. Default 3 (range 1-50).</li>
             <li><code class="br-mono">-test_events &lt;n&gt;</code> - synthetic events per cycle. Default 200 (range 1-10000).</li>
           </ul>

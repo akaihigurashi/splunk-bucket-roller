@@ -9105,6 +9105,56 @@ JSEOF
 
 run_test "117. v3.1.1 cosmetic #4 - aborted runs reach an honest terminal state: LIVE early-exit run ends with an \"aborted\" lifecycle line (trap-emitted, exit status named); the gate never re-terminates after complete; announced-nothing passes (--drain-spool shape) stay silent; the stepper renders the honest marker instead of \"awaits\"" test_lifecycle_aborted_exit_v311
 
+# ----------------------------------------------------------------------------
+# Test 118: v3.1.2 member caveat - the test-mode UI wording claimed "Splunk
+# is NOT stopped" UNQUALIFIED; false on cluster members (the M3 fixture
+# window stops splunkd briefly - bin/bucket-roller documents it and the
+# live p1 E2E 2026-12-15 proved the restart). Every surface must qualify
+# the claim to standalone AND carry the member clause (brief verified
+# splunkd restart to seed fixtures; required, automatic recovery). Test-115
+# idiom: well-formedness parse + content pins on BOTH surfaces (webapp JS +
+# classic view XML) across source AND the tracked releases trees. The CLI
+# echo "Splunk is NOT stopped or started" lives in the STANDALONE-only
+# branch (correct by construction - untouched).
+# ----------------------------------------------------------------------------
+test_testmode_member_caveat_v312() {
+    local js="$REPO_ROOT/webapp/js/screens/migration.js"
+    local js_mirror="$APP_DIR/appserver/static/webapp/js/screens/migration.js"
+    local js_rel="$REPO_ROOT/releases/webapp/bucket_roller/appserver/static/webapp/js/screens/migration.js"
+    local xml="$APP_DIR/default/data/ui/views/start_migration.xml"
+    local xml_rel="$REPO_ROOT/releases/classic/bucket_roller/default/data/ui/views/start_migration.xml"
+    local f
+    for f in "$js" "$js_mirror" "$js_rel" "$xml" "$xml_rel"; do
+        [[ -f "$f" ]] || { printf '  surface missing: %s\n' "$f" >&2; return 1; }
+    done
+    # classic views stay well-formed Simple-XML (test-115 idiom)
+    python3 -c 'import sys, xml.dom.minidom; [xml.dom.minidom.parse(f) for f in sys.argv[1:]]' \
+        "$xml" "$xml_rel" || return 1
+    python3 - "$js" "$js_mirror" "$js_rel" "$xml" "$xml_rel" <<'PYEOF' || return 1
+import sys
+Q = "Splunk is NOT stopped"
+for f in sys.argv[1:]:
+    t = open(f, encoding="utf-8").read()
+    # EVERY occurrence of the claim carries the standalone qualifier (the
+    # unqualified blanket claim is what the live member E2E falsified)
+    i = -1
+    while True:
+        i = t.find(Q, i + 1)
+        if i < 0:
+            break
+        assert t[i + len(Q):i + len(Q) + 14].startswith(" on standalone"), \
+            "unqualified 'Splunk is NOT stopped' in %s" % f
+    # the member caveat clause: required restart + automatic recovery
+    assert "brief verified splunkd restart to seed fixtures" in t, \
+        "member stop-window caveat missing in %s" % f
+    assert "the run recovers automatically" in t, \
+        "recovery clause missing in %s" % f
+print("test-mode member caveat pinned on all 5 surfaces")
+PYEOF
+}
+
+run_test "118. v3.1.2 member caveat - test-mode wording qualifies the stop claim per topology: EVERY surface keeps 'Splunk is NOT stopped' for standalone ONLY and adds the cluster-member clause (brief verified splunkd restart to seed fixtures; required, and the run recovers automatically) - webapp JS (source + mirror + releases/webapp) + classic view XML (source + releases/classic, well-formed); the CLI's standalone-branch echo is correct by construction and untouched" test_testmode_member_caveat_v312
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 if [[ "$FAIL" -gt 0 ]]; then

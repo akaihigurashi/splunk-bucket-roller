@@ -67,7 +67,7 @@
         '<label class="force-row"><input type="checkbox" id="forcechk"> ' +
         '<span><b>Force past cluster guard</b> — REAL runs only. Bypasses the guard verdict ' +
         'for ANY membership; needs a second click to confirm. Audited loudly.</span></label>' +
-        '<div class="meta">dry run previews the plan · changes nothing<br>test mode seeds synthetic legacy buckets · Splunk is NOT stopped<br>a REAL run flips -dry_run false deliberately — backup first</div></div></section>' +
+        '<div class="meta">dry run previews the plan · changes nothing<br>test mode seeds synthetic legacy buckets · Splunk is NOT stopped on standalone; cluster members use a brief verified splunkd restart to seed fixtures (required, and the run recovers automatically)<br>a REAL run flips -dry_run false deliberately — backup first</div></div></section>' +
         '<section class="panel" style="animation-delay:.18s"><div class="ph"><h2>Queue options</h2><span class="sub">one line each · defaults inline</span></div>' +
         '<pre class="blk">| brqueue -index &lt;name&gt; [-index &lt;name2&gt;] [-dry_run true|false]\n  [-roll_wait 10] [-test_mode true] [-test_buckets 3] [-test_events 200]</pre>' +
         '<div class="opts"><h4>core</h4><ul>' +
