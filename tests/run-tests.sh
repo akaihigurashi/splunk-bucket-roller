@@ -664,7 +664,7 @@ test_conf_wellformed() {
     confs="$(find "$APP_DIR/default" -maxdepth 1 -name '*.conf' -printf '%f\n' | sort | tr '\n' ' ')"
     assert_eq "$confs" "app.conf commands.conf restmap.conf savedsearches.conf searchbnf.conf web.conf " "shipped conf files (v2.9.1: + restmap.conf webapp data endpoint, + web.conf [expose] for the Web-port proxy)" || return 1
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_eventcount.py br_logparse.py br_verify.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py and its pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; v3.0.4: + event-count audit module br_eventcount.py; v3.1.0: + verification engine br_verify.py)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_census.py br_eventcount.py br_logparse.py br_verify.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "shipped app bin files (v2.6.0: the whole product ships in the app; v2.7.1: + shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py and its pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; v3.0.4: + event-count audit module br_eventcount.py; v3.1.0: + verification engine br_verify.py; v3.2.0: + CM census module br_census.py)" || return 1
     python3 - "$APP_DIR/default/commands.conf" "$APP_DIR/default/searchbnf.conf" \
               "$APP_DIR/default/savedsearches.conf" <<'PYEOF'
 import sys
@@ -1708,7 +1708,7 @@ SPLUNK_EOF
 test_selfcontained_structure() {
     local bins f hits paktok
     bins="$(find "$APP_DIR/bin" -maxdepth 1 -type f -printf '%f\n' | sort | tr '\n' ' ')"
-    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_eventcount.py br_logparse.py br_verify.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py + pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; v3.0.4: + event-count audit module br_eventcount.py; v3.1.0: + verification engine br_verify.py; nothing else)" || return 1
+    assert_eq "$bins" "br-cluster-guard.sh br-splunk-home.sh br_api.py br_census.py br_eventcount.py br_logparse.py br_verify.py brqueue.py brsetup.py bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue bucket_roller_setup " "app bin contents (v2.7.1: five bash executables + two Python CSC launchers + the shared cluster-guard lib; v2.9.1: + webapp REST handler br_api.py + pure parser br_logparse.py; v3.0.3: + shared home-resolution lib br-splunk-home.sh; v3.0.4: + event-count audit module br_eventcount.py; v3.1.0: + verification engine br_verify.py; v3.2.0: + CM census module br_census.py; nothing else)" || return 1
     for f in bucket-roller bucket-roller-enqueue bucket-roller-worker bucket_roller_queue brqueue.py brsetup.py; do
         [[ -x "$APP_DIR/bin/$f" ]] || { printf '  not executable: %s\n' "$f" >&2; return 1; }
     done
@@ -9684,6 +9684,462 @@ PYEOF
 }
 
 run_test "135. v3.1.2 empty-localid pending path unchanged: null pre_count keeps the byte-identical 'NEVER fabricated' pending note (pre-None branch precedes the legacy-scope branch even on legacy-shaped rows); dir invisible to dbinspect keeps 'not measurable' pending - the per-dir rewrite touches neither" test_empty_localid_pending_v312
+
+# ============================================================================
+# v3.2.0 CM CENSUS (tests 150-159). Owner hard requirement 3: "every legacy
+# bucket on at least 2 different indexers", proven in the audit logs. The
+# census = the measured >=2-indexer placement proof from the CM position
+# (master/buckets local query); member-side keeps today's ack behavior.
+# Recon evidence (CM 172.20.20.91, read-only, 2026-12-16): Splunk 9.4.16,
+# mode=manager; master/buckets 200 to a real local session; peer/buckets 503
+# on the CM; registry NOT CM-readable (13 internal indexes only); 2 indexers,
+# 286 buckets, peers-per-bucket histogram {1: 13, 2: 273}.
+# FALSIFICATION: revert the [bucket_roller_census] stanza hunk -> tests
+# 151/152/157 fail; revert the br-cluster-guard.sh overlay hunk -> test 150
+# fails; delete bin/br_census.py -> tests 152-159 fail.
+# ============================================================================
+
+test_census_role_gating_v320() {
+    # Role gating BOTH directions: census ENABLED on master (the CM),
+    # DISABLED on member/standalone - mirroring how placement/ack are gated.
+    # FAILS against pre-change guard code (no [bucket_roller_census] in the
+    # managed block).
+    local lib="$APP_DIR/bin/br-cluster-guard.sh" home overlay sum rc=0 APPLY_RC=0
+    [[ -f "$lib" ]] || { printf '  %s missing\n' "$lib" >&2; return 1; }
+    grep -q 'br_apply_role_overlay()' "$lib" \
+        || { printf '  br_apply_role_overlay missing from the shared lib\n' >&2; return 1; }
+
+    apply() {   # role -> summary line on stdout; rc mirrored in APPLY_RC
+        local r="$1" rc=0
+        BUCKET_ROLLER_SPLUNK_HOME="$home" bash -c "source '$lib'; br_apply_role_overlay '$r'" || rc=$?
+        APPLY_RC=$rc
+        return "$rc"
+    }
+
+    home="$TMPDIR_TEST/census-gate"; rm -rf "$home"; mkdir -p "$home"
+    overlay="$home/etc/apps/bucket_roller/local/savedsearches.conf"
+
+    # 1. role -> disabled mapping for ALL THREE roles, census included.
+    #    Locked: master=(placement 0, ack 1, census 0); member=(1, 0, 1);
+    #    standalone=(1, 1, 1). The census is the CM-position supplement:
+    #    enabled ONLY where master/buckets serves 200.
+    local role pl ack cen want_pl want_ack want_cen
+    while read -r role want_pl want_ack want_cen; do
+        [[ -n "$role" ]] || continue
+        sum="$(apply "$role")" || { printf '  apply %s failed: %s\n' "$role" "$sum" >&2; return 1; }
+        pl="$(python3 -c "import re,sys; print(re.search(r'\[bucket_roller_verification_placement\]\ndisabled = (\d)', open(sys.argv[1]).read()).group(1))" "$overlay")"
+        ack="$(python3 -c "import re,sys; print(re.search(r'\[bucket_roller_verification_placement_ack\]\ndisabled = (\d)', open(sys.argv[1]).read()).group(1))" "$overlay")"
+        cen="$(python3 -c "import re,sys; m=re.search(r'\[bucket_roller_census\]\ndisabled = (\d)', open(sys.argv[1]).read()); print(m.group(1) if m else 'MISSING')" "$overlay")"
+        [[ "$pl" == "$want_pl" && "$ack" == "$want_ack" && "$cen" == "$want_cen" ]] \
+            || { printf '  role %s: want placement=%s ack=%s census=%s, got placement=%s ack=%s census=%s\n' "$role" "$want_pl" "$want_ack" "$want_cen" "$pl" "$ack" "$cen" >&2; return 1; }
+        [[ "$sum" == *"census disabled=$want_cen"* ]] \
+            || { printf '  role %s: summary line must report the census value: %s\n' "$role" "$sum" >&2; return 1; }
+    done <<'ROLEMAP'
+master 0 1 0
+member 1 0 1
+standalone 1 1 1
+ROLEMAP
+
+    # 2. fail-safe edges: unknown role => rc 1 (overlay untouched); the
+    #    self_configure unknown path never creates the overlay (the census
+    #    keeps its disabled=1 conf default - same discipline as placement).
+    apply bogus >/dev/null 2>&1
+    [[ $APPLY_RC -ne 0 ]] || { printf '  unknown role must fail (rc!=0)\n' >&2; return 1; }
+    local home2="$TMPDIR_TEST/census-gate-unknown"
+    rm -rf "$home2"; mkdir -p "$home2"
+    : > "$TMPDIR_TEST/cg-master"; : > "$TMPDIR_TEST/cg-peer"   # empty => transport failure
+    sum="$(BUCKET_ROLLER_SPLUNK_HOME="$home2" BUCKET_ROLLER_ROLE_MASTER_FILE="$TMPDIR_TEST/cg-master" \
+        BUCKET_ROLLER_ROLE_PEER_FILE="$TMPDIR_TEST/cg-peer" \
+        bash -c "source '$lib'; br_role_self_configure")"
+    [[ "${sum%%$'\n'*}" == "unknown" ]] || { printf '  self_configure first line must be the role: %s\n' "$sum" >&2; return 1; }
+    [[ ! -e "$home2/etc/apps/bucket_roller/local/savedsearches.conf" ]] \
+        || { printf '  unknown role created/touched the overlay\n' >&2; return 1; }
+    # 3. idempotency: re-applying the SAME role must not churn the file.
+    #    (The loop above ended on standalone - re-apply standalone, not master.)
+    local before after
+    before="$(cat "$overlay")"
+    sum="$(apply standalone)"
+    [[ "$sum" == unchanged* ]] || { printf '  second apply did not report unchanged: %s\n' "$sum" >&2; return 1; }
+    after="$(cat "$overlay")"
+    assert_eq "$after" "$before" "idempotent re-apply changed the file content" || return 1
+    return 0
+}
+
+run_test "150. v3.2.0 census role gating BOTH directions: the managed overlay enables [bucket_roller_census] ONLY on master (the CM - census 0), member/standalone keep it disabled=1 (placement/ack mapping UNCHANGED: master=(0,1,0) member=(1,0,1) standalone=(1,1,1)); summary line reports the census value; unknown-role + no-home fail-safe leaves the overlay untouched (census keeps its disabled=1 default); idempotent re-apply no churn" test_census_role_gating_v320
+
+test_census_stanza_conf_v320() {
+    # Stanza conf shape: ships disabled=1 (role probe enables on the CM),
+    # */10 cadence, the proven SPL idioms only, NO run attribution, honest
+    # status fallback. FAILS against pre-change conf (no census stanza).
+    local conf="$APP_DIR/default/savedsearches.conf"
+    [[ -f "$conf" ]] || { printf '  %s missing\n' "$conf" >&2; return 1; }
+    python3 - "$conf" <<'PYEOF' || return 1
+import re, sys
+text = open(sys.argv[1]).read()
+m = re.search(r"^\[bucket_roller_census\]\n((?:[^\n]+\n?)*)", text, re.M)
+assert m, "missing [bucket_roller_census] stanza"
+block = m.group(1)
+keys = {}
+for line in block.splitlines():
+    s = line.strip()
+    if not s or s.startswith("#"):
+        continue
+    assert "=" in s, "malformed line: %r" % line
+    k, v = s.split("=", 1)
+    keys[k.strip()] = v.strip()
+# ships DISABLED in the default conf (the role probe enables it on the CM)
+assert keys.get("disabled") == "1", "census stanza must ship disabled = 1"
+assert keys.get("enableSched") == "1", "census enableSched must be 1"
+assert keys.get("cron_schedule") == "*/10 * * * *", "census cron must be */10 (periodic cluster-state cadence)"
+for k in ("dispatch.earliest_time", "dispatch.latest_time", "search"):
+    assert k in keys, "census stanza missing " + k
+s = keys["search"]
+# the CM-position measurement leg: EXACTLY ONE rest, the master endpoint
+assert s.count("| rest ") == 1, "census must carry EXACTLY ONE | rest"
+assert "| rest /services/cluster/master/buckets" in s, "census must read master/buckets (CM endpoint)"
+# the proven counting idiom (placement stanza precedent): foreach COUNT is
+# safe on GUID-named fields; value extraction is NOT (documented caveat)
+assert "foreach peers.*.server_name [ eval peers_total=peers_total+1 ]" in s, \
+    "census must count peers via the proven foreach peers.*.server_name idiom"
+# title parsing mirrors the proven placement shape
+assert 'mvindex(split(title, "~"), 0)' in s and 'upper(mvindex(split(title, "~"), 2))' in s, \
+    "census title parsing must mirror the proven (index / GUID) component shape"
+# DEFECT I: string-branch ok (boolean-result eval is FATAL on Splunk 9.4)
+assert 'ok=if(peers_total>=2, "true", "false")' in s, \
+    "census ok must be >=2 threshold with STRING branches (DEFECT I)"
+# honest status fallback: count-derived status with an UNKNOWN branch, never fabricated
+assert 'isnull(search_ct) OR isnull(rep_ct), "unknown"' in s, \
+    "census status must fall back to \"unknown\" when the count fields are absent"
+# scope rule: non-internal indexes (registry NOT CM-readable - recon 2026-12-16)
+assert 'where isnotnull(m_index) AND NOT match(m_index, "^_")' in s, \
+    "census scope must be the stanza-configured non-internal rule (valid where-form, DEFECT E)"
+# rec_index collect-collision pattern + whitelist table before collect (DEFECT K)
+assert "eval rec_index=m_index" in s, "census must carry rec_index (collect renames `index`)"
+assert "| table bucket_new, index, rec_index, guid, peers_total, status, ok, note |" in s, \
+    "census must whitelist the row-contract table before collect (DEFECT K)"
+assert "eval _time=now() | collect index=bucket_roller_snapshot sourcetype=bucket_roller:census_placement" in s, \
+    "census must stamp _time=now() and collect with sourcetype bucket_roller:census_placement (the emit seam)"
+# NO run attribution: census rows are periodic cluster-state measurements
+assert "run_id" not in s, "census rows must NOT carry run attribution (not run records)"
+# NO registry join (registry not CM-readable) and no dead SPL forms
+assert "bucket_roller:cli" not in s, "census must NOT join the registry (not CM-readable; scope = configured rule)"
+assert "search isnotnull(" not in s, "census carries the INVALID search-isnotnull form (DEFECT E)"
+assert "dedupe" not in s, "'dedupe' is not an SPL command"
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "151. v3.2.0 census stanza conf shape: [bucket_roller_census] ships disabled=1 (role probe enables on the CM) + */10 + EXACTLY ONE master/buckets rest + the proven foreach peers.*.server_name counting idiom + DEFECT-I string-branch ok>=2 + honest status \"unknown\" fallback + non-internal scope rule (valid where-form) + rec_index + DEFECT-K whitelist table + _time=now() collect with sourcetype bucket_roller:census_placement; NO run_id (periodic measurement, not a run record), NO registry join, no dead SPL forms" test_census_stanza_conf_v320
+
+test_census_emit_seam_v320() {
+    # The EMIT TARGET is a SINGLE documented seam (one function/constants) in
+    # br_census.py; the stanza collect clause matches it (lockstep); the
+    # delivery hook is TODO(owner decision), NOT wired. FAILS if either side
+    # drifts or a delivery mechanism gets wired without sign-off.
+    local conf="$APP_DIR/default/savedsearches.conf" py="$APP_DIR/bin/br_census.py"
+    [[ -f "$py" ]] || { printf '  %s missing\n' "$py" >&2; return 1; }
+    python3 - "$py" "$conf" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bc", sys.argv[1])
+bc = importlib.util.module_from_spec(spec); spec.loader.exec_module(bc)
+# the seam: ONE function, documented constants
+seam = bc.census_emit_target()
+assert seam["index"] == bc.CENSUS_EMIT_INDEX == "bucket_roller_snapshot", seam
+assert seam["sourcetype"] == bc.CENSUS_SOURCETYPE == "bucket_roller:census_placement", seam
+# delivery hook: TODO(owner decision), NOT wired
+assert seam["delivery_hook"] is None and bc.DELIVERY_HOOK is None, \
+    "delivery hook must stay None until the owner decision (no cross-node wiring)"
+# the honest note: CM-local emit is NOT p1-audit-readable (recon 2026-12-16)
+note = seam["honest_note"]
+for frag in ("NOT in the indexing tier", "NOT readable through the p1-side audit path",
+             "OPEN owner decision"):
+    assert frag in note, "emit-seam honest note missing %r" % frag
+# lockstep: the stanza collect clause carries the seam index+sourcetype
+conf = open(sys.argv[2]).read()
+assert ("collect index=%s sourcetype=%s" % (seam["index"], seam["sourcetype"])) in conf, \
+    "stanza collect clause must match the br_census.py emit seam (lockstep)"
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "152. v3.2.0 EMIT seam: census_emit_target() is the single documented destination decision (index=bucket_roller_snapshot + sourcetype=bucket_roller:census_placement constants), delivery_hook stays None (TODO owner decision - cross-node delivery NOT wired without sign-off), honest note carries the CM-not-indexing-tier / p1-not-readable / open-owner-decision topology truth; the stanza collect clause matches the seam (lockstep both directions)" test_census_emit_seam_v320
+
+test_census_peers_count_v320() {
+    # peers_total counting INCLUDING multi-peer + the not-countable rule.
+    # Mirrors the SPL foreach semantics: a peer WITHOUT server_name is not
+    # countable (br_verify.placement_for_target rule). Raw-REST nested shape
+    # (content.peers) AND flat shape both count. FAILS if counting drifts.
+    python3 - "$APP_DIR/bin/br_census.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bc", sys.argv[1])
+bc = importlib.util.module_from_spec(spec); spec.loader.exec_module(bc)
+def peer(server, status="Complete", ss="Searchable"):
+    p = {}
+    if server is not None:
+        p["server_name"] = server
+    p["status"] = status
+    p["search_state"] = ss
+    return p
+# multi-peer: 3 peers -> 3; 2 -> 2 (the CM lab reality: splunk-p1 + splunk-p2)
+row3 = {"name": "os~1~ABC", "peers": {"p1": peer("splunk-p1"), "p2": peer("splunk-p2"),
+                                      "p3": peer("splunk-p3")}}
+assert bc.count_peers(row3) == (3, ["splunk-p1", "splunk-p2", "splunk-p3"]), bc.count_peers(row3)
+row2 = {"name": "os~2~DEF", "peers": {"p1": peer("splunk-p1"), "p2": peer("splunk-p2")}}
+assert bc.count_peers(row2)[0] == 2
+# a peer WITHOUT server_name is NOT countable (mirrors the SPL foreach)
+mixed = {"name": "os~3~GHI", "peers": {"p1": peer("splunk-p1"), "p2": peer(None),
+                                       "p3": peer("")}}
+assert bc.count_peers(mixed) == (1, ["splunk-p1"]), bc.count_peers(mixed)
+# empty peers / hostile shapes -> 0, never a fabricated count
+assert bc.count_peers({"name": "os~4~JKL", "peers": {}})[0] == 0
+assert bc.count_peers({"name": "os~5~MNO"})[0] == 0
+assert bc.count_peers({"name": "os~6~PQR", "peers": "not-a-dict"})[0] == 0
+# raw-REST nested shape (content.peers) counts identically
+nested = {"name": "os~7~STU", "content": {"peers": {"p1": peer("splunk-p1"),
+                                                    "p2": peer("splunk-p2")}}}
+assert bc.count_peers(nested)[0] == 2, "nested content.peers must count (raw REST shape)"
+# streaming replicas COUNT (a replica copy exists there - status is the note's job)
+stream = {"name": "os~8~VWX", "peers": {"p1": peer("splunk-p1"),
+                                        "p2": peer("splunk-p2", status="StreamingTarget")}}
+assert bc.count_peers(stream)[0] == 2
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "153. v3.2.0 census peers_total counting: multi-peer 3->3 / 2->2 (CM lab reality splunk-p1+p2), peers WITHOUT server_name NOT countable (mirrors the SPL foreach peers.*.server_name rule), empty/hostile peers shapes -> 0 (never fabricated), raw-REST nested content.peers counts identically, streaming replicas count (replica copy exists)" test_census_peers_count_v320
+
+test_census_ok_threshold_v320() {
+    # ok threshold = 2 (owner hard requirement 3): peers_total 0/1 -> "false",
+    # 2/3 -> "true"; STRING branches (DEFECT I: boolean eval is FATAL on 9.4).
+    # The below-threshold note names the requirement + the no-run-attribution truth.
+    python3 - "$APP_DIR/bin/br_census.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bc", sys.argv[1])
+bc = importlib.util.module_from_spec(spec); spec.loader.exec_module(bc)
+def entry(title, n_peers, status="Complete", ss="Searchable"):
+    peers = {"p%d" % i: {"server_name": "splunk-p%d" % (i + 1),
+                         "status": status, "search_state": ss} for i in range(n_peers)}
+    return {"name": title, "peers": peers}
+cases = [(0, "false"), (1, "false"), (2, "true"), (3, "true")]
+for n, want in cases:
+    rows, _sk = bc.census_rows([entry("os~1~GUID%d" % n, n)])
+    assert len(rows) == 1, rows
+    r = rows[0]
+    assert r["peers_total"] == n, r
+    assert r["ok"] == want and isinstance(r["ok"], str), \
+        "peers_total=%d must render ok=%r (string), got %r" % (n, want, r["ok"])
+# the below-threshold note is honest about the requirement + no run attribution
+rows, _ = bc.census_rows([entry("os~2~GUIDX", 1)])
+note = rows[0]["note"]
+assert "BELOW the >=2 requirement" in note and "owner hard requirement 3" in note, note
+assert "not a run record" in note, note
+# the met-threshold note says so (measured, from the CM master view)
+rows, _ = bc.census_rows([entry("os~3~GUIDY", 2)])
+assert ">=2 requirement met" in rows[0]["note"], rows[0]["note"]
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "154. v3.2.0 census ok threshold 2 (owner hard requirement 3): peers_total 0/1 -> \"false\", 2/3 -> \"true\" as STRING branches (DEFECT I); the below-threshold note names the requirement + 'not a run record', the met note says '>=2 requirement met' - measured, never fabricated" test_census_ok_threshold_v320
+
+test_census_status_honesty_v320() {
+    # Status honesty: Searchable/Complete when every countable peer is both;
+    # replication-in-flight names the streaming servers; no peers / unknown
+    # values -> "unknown" + honest note. NEVER a fabricated status. Plus the
+    # stanza's count-derived status carries the "unknown" fallback branch.
+    python3 - "$APP_DIR/bin/br_census.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bc", sys.argv[1])
+bc = importlib.util.module_from_spec(spec); spec.loader.exec_module(bc)
+def entry(peers):
+    return {"name": "os~1~GUID", "peers": peers}
+# all peers Complete + Searchable -> Searchable/Complete
+st, note = bc.status_for_row(entry({"p1": {"server_name": "splunk-p1", "status": "Complete", "search_state": "Searchable"},
+                                    "p2": {"server_name": "splunk-p2", "status": "Complete", "search_state": "Searchable"}}))
+assert st == "Searchable/Complete" and note is None, (st, note)
+# any streaming peer -> replication-in-flight + the server list in the note
+st, note = bc.status_for_row(entry({"p1": {"server_name": "splunk-p1", "status": "Complete", "search_state": "Searchable"},
+                                    "p2": {"server_name": "splunk-p2", "status": "StreamingSource", "search_state": "Searchable"}}))
+assert st == "replication-in-flight" and "splunk-p2" in note, (st, note)
+# no peers -> unknown + honest (never a fabricated status)
+st, note = bc.status_for_row(entry({}))
+assert st == "unknown" and "UNKNOWN" in note and "honest" in note, (st, note)
+# peers without server_name -> not countable -> unknown + honest
+st, note = bc.status_for_row(entry({"p1": {"status": "Complete", "search_state": "Searchable"}}))
+assert st == "unknown" and "UNKNOWN" in note, (st, note)
+# unrecognised values -> unknown + honest
+st, note = bc.status_for_row(entry({"p1": {"server_name": "splunk-p1", "status": "Weird", "search_state": "Odd"}}))
+assert st == "unknown" and "UNKNOWN" in note, (st, note)
+# census_rows carries the status honesty into the row note when present
+rows, _ = bc.census_rows([entry({"p1": {"server_name": "splunk-p1", "status": "StreamingTarget", "search_state": "Searchable"},
+                                 "p2": {"server_name": "splunk-p2", "status": "Complete", "search_state": "Searchable"}})])
+assert rows[0]["status"] == "replication-in-flight" and "splunk-p1" in rows[0]["note"], rows[0]
+print("ok")
+PYEOF
+    # the stanza's count-derived status keeps the honest unknown fallback
+    grep -q 'isnull(search_ct) OR isnull(rep_ct), "unknown"' "$APP_DIR/default/savedsearches.conf" \
+        || { printf '  census stanza status fallback pin missing\n' >&2; return 1; }
+    return 0
+}
+
+run_test "155. v3.2.0 census status honesty: all-Complete+Searchable -> \"Searchable/Complete\"; any streaming peer -> \"replication-in-flight\" naming the servers (peers_total still counts them); no countable peers / unrecognised values -> \"unknown\" + honest note (NEVER fabricated); census_rows carries the status note through; the stanza count-derived status keeps its \"unknown\" fallback branch" test_census_status_honesty_v320
+
+test_census_row_contract_v320() {
+    # Row contract for the later UI surfacing: EXACTLY {bucket_new, guid,
+    # index, rec_index, peers_total, status, ok, note} - NO run_id (census
+    # rows are periodic cluster-state measurements, not run records).
+    # rec_index == index (collect-collision pattern); bucket_new = the
+    # master-view title VERBATIM; guid uppercased; envelope shape mirrors
+    # br_verify (time/host/index/source/sourcetype/event{}).
+    python3 - "$APP_DIR/bin/br_census.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bc", sys.argv[1])
+bc = importlib.util.module_from_spec(spec); spec.loader.exec_module(bc)
+CONTRACT = {"bucket_new", "guid", "index", "rec_index", "peers_total", "status", "ok", "note"}
+entries = [
+    {"name": "os~123~abcdefab-cdef-abcd-ef01-234567890abc",
+     "peers": {"p1": {"server_name": "splunk-p1", "status": "Complete", "search_state": "Searchable"},
+               "p2": {"server_name": "splunk-p2", "status": "Complete", "search_state": "Searchable"}}},
+    {"name": "_internal~7~DEADBEEF-0000-1111-2222-333344445555",
+     "peers": {"p1": {"server_name": "splunk-p1", "status": "Complete", "search_state": "Searchable"}}},
+    {"name": "main~9~AAAA", "peers": {}},
+]
+rows, skipped = bc.census_rows(entries)   # default scope: _internal excluded
+assert len(rows) == 2 and skipped["internal"] == 1, (rows, skipped)
+for r in rows:
+    assert set(r.keys()) == CONTRACT, "row contract drift: %r" % sorted(r.keys())
+    assert "run_id" not in r, "census rows must NOT carry run attribution"
+    assert r["rec_index"] == r["index"], r
+assert rows[0]["bucket_new"] == "os~123~abcdefab-cdef-abcd-ef01-234567890abc", rows[0]
+assert rows[0]["guid"] == "ABCDEFAB-CDEF-ABCD-EF01-234567890ABC", rows[0]  # upper
+assert rows[0]["index"] == "os" and rows[0]["peers_total"] == 2
+assert rows[1]["index"] == "main" and rows[1]["peers_total"] == 0 and rows[1]["ok"] == "false"
+# envelope shape (mirrors br_verify.envelope: explicit time, event{} payload)
+env = bc.envelope(rows[0], now=1797409800)
+assert env["time"] == 1797409800 and env["sourcetype"] == bc.CENSUS_SOURCETYPE
+assert env["event"] == rows[0] and env["index"] == bc.CENSUS_EMIT_INDEX
+assert env["source"] == "bucket-roller" and "host" in env
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "156. v3.2.0 census row contract: rows carry EXACTLY {bucket_new, guid, index, rec_index, peers_total, status, ok, note} with NO run_id (periodic cluster-state measurements, not run records); rec_index == index (collect-collision pattern); bucket_new = master-view title VERBATIM (never a reconstructed db-dir); guid uppercased; envelope mirrors br_verify (explicit time + event{} + sourcetype census_placement)" test_census_row_contract_v320
+
+test_census_scope_decision_v320() {
+    # Target scope decision (recon: registry NOT CM-readable -> stanza-configured
+    # rule, NOT a registry join): default excludes internal ("_"-prefixed)
+    # indexes and COUNTS every exclusion honestly; scope_indexes allow-list
+    # wins; include_internal widens to full coverage; unparsable titles are
+    # skipped + counted (never fabricated). The stanza carries the same rule.
+    python3 - "$APP_DIR/bin/br_census.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bc", sys.argv[1])
+bc = importlib.util.module_from_spec(spec); spec.loader.exec_module(bc)
+def e(title, n=2):
+    return {"name": title, "peers": {"p%d" % i: {"server_name": "splunk-p%d" % i,
+            "status": "Complete", "search_state": "Searchable"} for i in range(n)}}
+entries = [e("_internal~1~A"), e("_audit~2~B"), e("bucket_roller~3~C"), e("main~4~D")]
+# default: internal excluded + counted; user indexes kept
+rows, skipped = bc.census_rows(entries)
+assert [r["index"] for r in rows] == ["bucket_roller", "main"], rows
+assert skipped["internal"] == 2, skipped
+# allow-list wins over the internal rule (documented narrow alternative)
+rows, skipped = bc.census_rows(entries, scope_indexes=["_audit"])
+assert [r["index"] for r in rows] == ["_audit"], rows
+assert skipped == {"internal": 0, "out_of_scope": 3, "unparsable": 0}, skipped
+# full coverage
+rows, skipped = bc.census_rows(entries, include_internal=True)
+assert len(rows) == 4 and sum(skipped.values()) == 0, (rows, skipped)
+# unparsable titles: skipped + COUNTED, never fabricated into rows
+bad = [{"name": ""}, {"name": "~~"}, "not-a-dict", {"peers": {}}]
+rows, skipped = bc.census_rows(bad)
+assert rows == [] and skipped["unparsable"] == 4, (rows, skipped)
+# honest short title: index kept, guid None (never invented), gen ""
+rows, _ = bc.census_rows([{"name": "os~42", "peers": {}}])
+assert len(rows) == 1 and rows[0]["guid"] is None and rows[0]["index"] == "os", rows
+print("ok")
+PYEOF
+    # the stanza carries the SAME scope rule (configured, not a registry join).
+    # Census is the LAST stanza in the conf: header -> EOF (no $d - that would
+    # eat the final search line).
+    local stanza
+    stanza="$(sed -n '/^\[bucket_roller_census\]/,$p' "$APP_DIR/default/savedsearches.conf")"
+    grep -q 'where isnotnull(m_index) AND NOT match(m_index, "^_")' <<< "$stanza" \
+        || { printf '  census stanza scope rule missing\n' >&2; return 1; }
+    ! grep -q 'bucket_roller:cli' <<< "$stanza" \
+        || { printf '  census stanza must NOT join the registry (not CM-readable)\n' >&2; return 1; }
+    return 0
+}
+
+run_test "157. v3.2.0 census target scope decision (recon: registry NOT CM-readable -> stanza-configured rule, not a registry join): default excludes internal ('_'-prefixed) indexes counting every exclusion honestly (internal=2), scope_indexes allow-list wins over the internal rule, include_internal widens to full coverage, unparsable/empty titles skipped+COUNTED (never fabricated), honest short title keeps index with guid=None (never invented); the stanza carries the same where-rule and NO registry read" test_census_scope_decision_v320
+
+test_census_not_served_honesty_v320() {
+    # Endpoint-not-served / no-match honesty (mirror the placement stanza's
+    # idiom - never fabricate): zero entries -> ZERO rows (an honest empty
+    # census, not invented buckets); the unavailable-endpoint note is the
+    # honest UNKNOWN (names the failure + says UNKNOWN/honest); the module
+    # source keeps the never-fabricate idioms.
+    python3 - "$APP_DIR/bin/br_census.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bc", sys.argv[1])
+bc = importlib.util.module_from_spec(spec); spec.loader.exec_module(bc)
+# zero entries -> zero rows, zero fabricated anything
+rows, skipped = bc.census_rows([])
+assert rows == [] and skipped == {"internal": 0, "out_of_scope": 0, "unparsable": 0}, (rows, skipped)
+rows, skipped = bc.census_rows(None)
+assert rows == [], rows
+# the unavailable-endpoint note: honest UNKNOWN, names the failure
+note = bc.endpoint_unavailable_note("connection refused")
+assert "UNKNOWN" in note and "honest" in note and "connection refused" in note, note
+assert "master-buckets endpoint not served/reachable" in note, note
+# the never-fabricate idioms ride the module (status honesty + scope honesty)
+import inspect
+src = inspect.getsource(bc)
+for frag in ("status UNKNOWN (honest)", "census UNKNOWN, honest", "never fabricated",
+             "TODO(owner decision)"):
+    assert frag in src, "honesty idiom missing: %r" % frag
+print("ok")
+PYEOF
+    return 0
+}
+
+run_test "158. v3.2.0 census endpoint-not-served / no-match honesty (placement idiom): zero entries -> ZERO rows (honest empty census, never invented buckets); endpoint_unavailable_note is the honest UNKNOWN naming the failure; the module keeps its never-fabricate idioms (status/scope honesty + delivery TODO(owner decision))" test_census_not_served_honesty_v320
+
+test_census_title_parse_and_mirrors_v320() {
+    # Title parsing (mirrors the stanza's component extraction) + releases
+    # mirror lockstep for the census files (source == classic == webapp).
+    python3 - "$APP_DIR/bin/br_census.py" <<'PYEOF' || return 1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bc", sys.argv[1])
+bc = importlib.util.module_from_spec(spec); spec.loader.exec_module(bc)
+assert bc.parse_title("os~123~abcdef") == ("os", "123", "ABCDEF"), bc.parse_title("os~123~abcdef")
+assert bc.parse_title("os~0~GUID") == ("os", "0", "GUID")
+# short titles: honest partial parse (the stanza's mvindex yields null the same way)
+assert bc.parse_title("os~42") == ("os", "42", None), bc.parse_title("os~42")
+assert bc.parse_title("os") == ("os", "", None)
+# no identity -> None (census_rows skips + counts; never fabricates)
+assert bc.parse_title("") is None
+assert bc.parse_title("~123~abc") is None, "empty index component = no identity"
+print("ok")
+PYEOF
+    # mirror lockstep: the three census-touched files are byte-identical in
+    # BOTH release trees (source is the truth; package-variants regenerates).
+    local f v
+    for f in default/savedsearches.conf bin/br-cluster-guard.sh bin/br_census.py; do
+        for v in classic webapp; do
+            cmp -s "$APP_DIR/$f" "$REPO_ROOT/releases/$v/bucket_roller/$f" \
+                || { printf '  mirror drift: releases/%s/bucket_roller/%s\n' "$v" "$f" >&2; return 1; }
+        done
+    done
+    return 0
+}
+
+run_test "159. v3.2.0 census title parsing + releases mirror lockstep: parse_title mirrors the stanza component extraction (full title -> upper guid; short title -> honest None guid, never invented; empty/missing index -> None = skipped+counted); savedsearches.conf + br-cluster-guard.sh + br_census.py byte-identical across source / releases/classic / releases/webapp" test_census_title_parse_and_mirrors_v320
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
