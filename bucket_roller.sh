@@ -1,5 +1,15 @@
 #!/bin/bash
- 
+#
+# bucket_roller.sh v1.0.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# extended with customer-deliverable proofs:
+#   A) audit log of every bucket movement / change
+#   B) eventcount parity snapshots (pre vs post migration)
+#   C) replication proof (GUID buckets present on >= 2 indexers via cluster manager)
+#
+# See README.md for usage, flags, environment variables and report file locations.
+
+VERSION="1.0.0"
+
 # Color definitions
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -7,9 +17,28 @@ YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m' # No Color
- 
-LOG_FILE="/var/log/bucket_roller.log"
- 
+
+# Log / report locations (overridable for testing; defaults unchanged)
+LOG_DIR="${BUCKET_ROLLER_LOG_DIR:-/var/log}"
+LOG_FILE="${BUCKET_ROLLER_LOG:-$LOG_DIR/bucket_roller.log}"
+AUDIT_LOG="${BUCKET_ROLLER_AUDIT_LOG:-$LOG_DIR/bucket_roller_audit.log}"
+PRE_TSV="$LOG_DIR/bucket_roller_eventcount_pre.tsv"
+POST_TSV="$LOG_DIR/bucket_roller_eventcount_post.tsv"
+REPLICATION_TSV="$LOG_DIR/bucket_roller_replication.tsv"
+
+# Credentials / endpoints (never hardcoded; env defaults, flags override)
+MGMT_HOST="${SPLUNK_MGMT_HOST:-localhost}"
+MGMT_PORT="${SPLUNK_MGMT_PORT:-8089}"
+MGMT_USER="${SPLUNK_MGMT_USER:-}"
+MGMT_PASS="${SPLUNK_MGMT_PASS:-}"
+CM_HOST="${CM_HOST:-}"
+CM_PORT="${CM_PORT:-8089}"
+CM_USER="${CM_USER:-}"
+CM_PASS="${CM_PASS:-}"
+
+VERIFY_MODE=0
+multi_mode=0
+
 log() {
     local level="$1"
     shift
@@ -21,38 +50,167 @@ log() {
     # To log file (no color codes)
     echo "[$ts] [$level] $msg" >> "$LOG_FILE"
 }
- 
-# Ensure log file directory exists
-mkdir -p "$(dirname "$LOG_FILE")"
+
+# Audit one mutation: epoch|ISO-timestamp|ACTION|index|detail
+# The version travels in the RUN line written at startup.
+audit() {
+    local action="$1"
+    local index="$2"
+    local detail="${3:-}"
+    printf '%s|%s|%s|%s|%s\n' \
+        "$(date +%s)" "$(date -Iseconds)" "$action" "$index" "$detail" \
+        >> "$AUDIT_LOG" 2>/dev/null
+}
+
+usage() {
+    cat <<EOF
+bucket_roller $VERSION — Splunk hot-to-warm roll + GUID bucket rename utility
+
+Usage: $(basename "$0") [options]
+
+Options:
+  -m, --multi         process multiple indexes (interactive selection loop)
+  --verify            replication-proof mode: re-runnable check that every
+                      GUID bucket exists on >= 2 indexers (via cluster manager);
+                      performs NO migration and asks no questions
+  --mgmt-user USER    Splunk management user for local dbinspect REST (Feature B)
+                      (env: SPLUNK_MGMT_USER; host/port: SPLUNK_MGMT_HOST/SPLUNK_MGMT_PORT,
+                      default localhost:8089)
+  --mgmt-pass PASS    matching password (env: SPLUNK_MGMT_PASS; never hardcoded)
+  --cm-host HOST      cluster-manager / search-head host for Feature C replication proof
+                      (env: CM_HOST)
+  --cm-port PORT      its management port (env: CM_PORT, default 8089)
+  --cm-user USER      cluster-manager user (env: CM_USER)
+  --cm-pass PASS      cluster-manager password (env: CM_PASS)
+  -h, --help          show this help
+  -V, --version       print version and exit
+
+Environment overrides (mainly for testing):
+  SPLUNK_HOME              Splunk home (default /opt/splunk)
+  BUCKET_ROLLER_LOG_DIR    directory for all log/report files (default /var/log)
+  BUCKET_ROLLER_LOG        main log file path
+  BUCKET_ROLLER_AUDIT_LOG  audit log file path
+
+Exit codes: 0 success (or PENDING/aborted), 1 error, 2 eventcount parity FAIL
+(after everything else completed; all report files are still written).
+EOF
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -V|--version)
+                echo "bucket_roller $VERSION"
+                exit 0
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --verify)
+                VERIFY_MODE=1
+                shift
+                ;;
+            --mgmt-user)
+                [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 1; }
+                MGMT_USER="$2"; shift 2
+                ;;
+            --mgmt-user=*)
+                MGMT_USER="${1#*=}"; shift
+                ;;
+            --mgmt-pass)
+                [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 1; }
+                MGMT_PASS="$2"; shift 2
+                ;;
+            --mgmt-pass=*)
+                MGMT_PASS="${1#*=}"; shift
+                ;;
+            --cm-host)
+                [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 1; }
+                CM_HOST="$2"; shift 2
+                ;;
+            --cm-host=*)
+                CM_HOST="${1#*=}"; shift
+                ;;
+            --cm-port)
+                [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 1; }
+                CM_PORT="$2"; shift 2
+                ;;
+            --cm-port=*)
+                CM_PORT="${1#*=}"; shift
+                ;;
+            --cm-user)
+                [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 1; }
+                CM_USER="$2"; shift 2
+                ;;
+            --cm-user=*)
+                CM_USER="${1#*=}"; shift
+                ;;
+            --cm-pass)
+                [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 1; }
+                CM_PASS="$2"; shift 2
+                ;;
+            --cm-pass=*)
+                CM_PASS="${1#*=}"; shift
+                ;;
+            # multi-mode: keep the original lenient matching (-m, -mm, --multi, ...)
+            # for any arg starting with -m/-M that is not a known flag above.
+            -[mM]*|--[mM]*)
+                multi_mode=1
+                shift
+                ;;
+            -*)
+                echo "ERROR: unknown option: $1" >&2
+                usage >&2
+                exit 1
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+}
+
+parse_args "$@"
+
+# Ensure log file directory exists (after arg parsing so --version/--help work unprivileged)
+mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
 touch "$LOG_FILE" 2>/dev/null || {
     echo "ERROR: Cannot write to $LOG_FILE" >&2
     exit 1
 }
- 
+
 # Check for root privileges
 if [[ $EUID -ne 0 ]]; then
     echo -e "${RED}${BOLD}Error:${NC} This script must be run as root (use ${YELLOW}sudo${NC} or log in as root)."
     exit 1
 fi
- 
-SPLUNK_HOME="/opt/splunk"
+
+# Audit log setup (Feature A). Fail hard like the main log if unwritable.
+mkdir -p "$(dirname "$AUDIT_LOG")" 2>/dev/null
+touch "$AUDIT_LOG" 2>/dev/null || {
+    echo "ERROR: Cannot write to $AUDIT_LOG" >&2
+    exit 1
+}
+
+SPLUNK_HOME="${SPLUNK_HOME:-/opt/splunk}"
 SPLUNK_DB="$SPLUNK_HOME/var/lib/splunk"
 SPLUNK_BIN="$SPLUNK_HOME/bin/splunk"
 SPLUNK_USER="splunk"
 SPLUNK_GROUP="splunk"
- 
+
 # Run a Splunk command as the splunk user
 run_splunk() {
     su - "$SPLUNK_USER" -c "$SPLUNK_BIN $*"
 }
- 
+
 # Get Splunk server GUID from instance.cfg
 get_guid() {
     grep -E '^[[:space:]]*guid[[:space:]]*=' "$SPLUNK_HOME/etc/instance.cfg" | awk -F= '{print $2}' | tr -d '[:space:]'
 }
- 
+
 # List indexes where at least one bucket in db/ does NOT have a GUID
- 
+
 list_nonclustered_indexes() {
     exclude="$*"
     for idx_path in "$SPLUNK_DB"/*; do
@@ -84,7 +242,7 @@ list_nonclustered_indexes() {
         fi
     done
 }
- 
+
 list_nonclustered_indexes_cold() {
     exclude="$*"
     for idx_path in "$SPLUNK_DB"/*; do
@@ -116,7 +274,7 @@ list_nonclustered_indexes_cold() {
         fi
     done
 }
- 
+
 # Roll hot buckets to warm
 roll_hot_buckets() {
     local index="$1"
@@ -126,11 +284,12 @@ roll_hot_buckets() {
     findIdxPath+=$singlePath
     echo "findIdxPathvariable: $findIdxPath"
     run_splunk "_internal call /data/indexes/$index/roll-hot-buckets -method POST"
+    audit ROLL_HOT "$index" "REST POST /data/indexes/$index/roll-hot-buckets"
     echo "Rolling Bucket $1..."
     sleep 4
 }
- 
- 
+
+
 # Append GUID to buckets
 append_guid_to_buckets() {
     local index="$1"
@@ -145,24 +304,37 @@ append_guid_to_buckets() {
             # Only append if the name does NOT already end with _<guid>
             if [[ ! "$bucket_name" =~ _$guid$ ]]; then
                 mv "$bucket" "${bucket}_$guid"
+                audit GUID_RENAME "$index" "$bucket_name -> ${bucket_name}_$guid"
             fi
         fi
     done
     shopt -u nullglob
 }
- 
-# Microwave cold buckets
+
+# Microwave cold buckets (explicit loop so every move is audited; behavior
+# identical to the original `find ... -exec mv`: db_* dirs from colddb that do
+# NOT already end in a GUID are moved into db/)
 microwave_cold() {
     local index="$1"
     local guid="$2"
     local idx_cold_path="$SPLUNK_DB/$index/colddb"
     local idx_path="$SPLUNK_DB/$index/db"
- 
-    shopt -s extglob
- 
-    find "$idx_cold_path" -maxdepth 1 -type d -name 'db_*' -regextype posix-extended ! -regex '.*/db_.*_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$' -exec mv {} "$idx_path" \;
+
+    shopt -s nullglob
+    for bucket in "$idx_cold_path"/db_*; do
+        [[ -d "$bucket" ]] || continue
+        bucket_name=$(basename "$bucket")
+        # Skip buckets whose name already ends in a GUID (same filter as the
+        # original find: ! -regex '.*/db_.*_<guid>$')
+        if [[ "$bucket_name" =~ ^db_.*_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]; then
+            continue
+        fi
+        mv "$bucket" "$idx_path/"
+        audit COLD_TO_WARM "$index" "$bucket_name -> $idx_path/$bucket_name"
+    done
+    shopt -u nullglob
 }
- 
+
 count_legacy_buckets() {
     local total=0
     for idx in "$@"; do
@@ -180,8 +352,8 @@ count_legacy_buckets() {
     done
     echo "$total"
 }
- 
- 
+
+
 print_legacy_count_and_monitor_cmd() {
     local total="$1"
     shift
@@ -202,29 +374,367 @@ print_legacy_count_and_monitor_cmd() {
     echo "| where indexer_count = 2"
     echo "=============================================="
 }
- 
+
 # Pretty header
 print_header() {
     echo -e "${CYAN}${BOLD}"
     echo "=============================================="
     echo "   Splunk Hot-to-Warm & GUID Append Utility   "
+    echo "   version $VERSION"
     echo "=============================================="
     echo -e "${NC}"
 }
- 
+
+# ----------------------------------------------------------------------------
+# Feature B — eventcount parity via dbinspect over REST (localhost by default)
+# ----------------------------------------------------------------------------
+
+# rest_csv SPL host port user pass
+# Runs an async search job and prints the results as CSV (header + rows).
+# Returns non-zero on any failure; prints nothing on success-only path.
+rest_csv() {
+    local spl="$1" host="$2" port="$3" user="$4" pass="$5"
+    local base="https://${host}:${port}"
+    local resp sid is_ready tries=0
+
+    command -v curl >/dev/null 2>&1 || { echo "rest: curl not available" >&2; return 1; }
+
+    resp=$(curl -sk --max-time 30 -u "${user}:${pass}" \
+        "${base}/services/search/jobs" \
+        --data-urlencode "search=${spl}" \
+        --data-urlencode "earliest_time=0" \
+        --data-urlencode "output_mode=json" 2>/dev/null) || return 1
+
+    # Extract sid from JSON ("sid":"...") or XML (<sid>...</sid>) response
+    sid=$(printf '%s' "$resp" | grep -o '"sid"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    if [[ -z "$sid" ]]; then
+        sid=$(printf '%s' "$resp" | grep -o '<sid>[^<]*</sid>' | head -1 | sed 's/<[^>]*>//g')
+    fi
+    if [[ -z "$sid" ]]; then
+        echo "rest: no sid in response (auth/endpoint problem?)" >&2
+        return 1
+    fi
+
+    # Wait for the job to become ready
+    while :; do
+        is_ready=$(curl -sk --max-time 15 -u "${user}:${pass}" \
+            "${base}/services/search/jobs/${sid}?output_mode=json" 2>/dev/null \
+            | tr ',' '\n' | grep -m1 '"isReady"' | sed 's/.*"isReady"[^"]*"\([^"]*\)".*/\1/')
+        [[ "$is_ready" == "1" ]] && break
+        tries=$((tries + 1))
+        if [[ $tries -gt 60 ]]; then
+            echo "rest: search job $sid not ready within 60s" >&2
+            return 1
+        fi
+        sleep 1
+    done
+
+    curl -sk --max-time 30 -u "${user}:${pass}" \
+        "${base}/services/search/jobs/${sid}/results?output_mode=csv&count=50000" 2>/dev/null
+}
+
+# take_eventcount_snapshot LABEL OUTFILE
+# Writes per-bucket eventCount rows (index<TAB>bucketId<TAB>eventCount) plus a
+# TOTAL line. Without credentials: PENDING rows, never a crash.
+take_eventcount_snapshot() {
+    local label="$1" outfile="$2"
+    local idx spl out rc grand idx_sum
+    local -a pending_idx=()
+
+    {
+        printf '# bucket_roller %s eventcount snapshot v%s %s\n' "$label" "$VERSION" "$(date -Iseconds)"
+        printf '# index\tbucketId\teventCount\n'
+    } > "$outfile"
+
+    if [[ -z "$MGMT_USER" || -z "$MGMT_PASS" ]]; then
+        {
+            printf '# PENDING: no credentials — set SPLUNK_MGMT_USER/SPLUNK_MGMT_PASS or use --mgmt-user/--mgmt-pass\n'
+            printf 'PENDING\t-\t-\n'
+        } >> "$outfile"
+        audit SNAPSHOT "$label" "PENDING no-credentials"
+        return 2
+    fi
+
+    grand=0
+    for idx in "${selected_indexes[@]}"; do
+        spl="| dbinspect index=${idx} | stats sum(eventCount) as eventCount by bucketId"
+        out=$(rest_csv "$spl" "$MGMT_HOST" "$MGMT_PORT" "$MGMT_USER" "$MGMT_PASS")
+        rc=$?
+        if [[ $rc -ne 0 || -z "$out" ]]; then
+            echo -e "${YELLOW}eventcount ${label}: dbinspect query failed for index ${BOLD}${idx}${NC}${YELLOW} — recording PENDING${NC}"
+            printf '%s\tPENDING\t-\n' "$idx" >> "$outfile"
+            pending_idx+=("$idx")
+            audit SNAPSHOT "$label" "index=$idx PENDING query-failed"
+            continue
+        fi
+        idx_sum=$(printf '%s\n' "$out" | awk -F, -v idx_var="$idx" 'NR>1 {
+            gsub(/"/, "", $1); gsub(/"/, "", $2)
+            if ($2 ~ /^[0-9]+$/) { printf "%s\t%s\t%s\n", idx_var, $1, $2; s += $2 }
+        } END { printf "TOTAL_IDX\t%d\n", s+0 }')
+        # The awk above emits per-bucket rows plus a trailing TOTAL_IDX marker;
+        # split them: rows into the file, sum into grand total.
+        printf '%s\n' "$idx_sum" | grep -v '^TOTAL_IDX' >> "$outfile"
+        grand=$((grand + $(printf '%s\n' "$idx_sum" | sed -n 's/^TOTAL_IDX\t//p')))
+    done
+
+    printf 'TOTAL\t-\t%d\n' "$grand" >> "$outfile"
+    audit SNAPSHOT "$label" "indexes=${#selected_indexes[@]} total=$grand pending=${#pending_idx[@]}"
+    return 0
+}
+
+# compare_eventcount_snapshots -> sets PARITY_FAIL=1 on mismatch; console summary
+compare_eventcount_snapshots() {
+    local pre_file="$PRE_TSV" post_file="$POST_TSV"
+    local mismatch=0 grand_pre grand_post per_index idx p q
+
+    echo -e "${CYAN}Comparing eventcount snapshots (pre vs post)...${NC}"
+
+    # Per-index totals (numeric rows only) from both snapshot files
+    per_index=$(awk -F'\t' '
+        FNR == 1 { fi++ }
+        $1 != "index" && $1 !~ /^#/ && $1 != "TOTAL" && $3 ~ /^[0-9]+$/ {
+            if (fi == 1) pre[$1] += $3; else post[$1] += $3
+        }
+        END {
+            for (i in pre) idxs[i] = 1
+            for (i in post) idxs[i] = 1
+            n = 0
+            for (i in idxs) list[++n] = i
+            for (a = 1; a <= n; a++) for (b = a + 1; b <= n; b++) if (list[a] > list[b]) { t = list[a]; list[a] = list[b]; list[b] = t }
+            for (a = 1; a <= n; a++) {
+                i = list[a]
+                if ((i in pre) && (i in post)) printf "%s\t%d\t%d\n", i, pre[i], post[i]
+                else printf "%s\t%s\t%s\n", i, (i in pre) ? pre[i] : "-", (i in post) ? post[i] : "-"
+            }
+        }
+    ' "$pre_file" "$post_file")
+
+    grand_pre=$(awk -F'\t' '$1 == "TOTAL" && $3 ~ /^[0-9]+$/ {print $3; exit}' "$pre_file")
+    grand_post=$(awk -F'\t' '$1 == "TOTAL" && $3 ~ /^[0-9]+$/ {print $3; exit}' "$post_file")
+
+    echo "=============================================="
+    printf "%-24s %14s %15s  %s\n" "INDEX" "PRE" "POST" "RESULT"
+    while IFS=$'\t' read -r idx p q; do
+        [[ -z "$idx" ]] && continue
+        if [[ "$p" == "-" || "$q" == "-" ]]; then
+            printf "%-24s %14s %15s  ${YELLOW}%s${NC}\n" "$idx" "$p" "$q" "PENDING"
+            audit PARITY "$idx" "PRE=$p POST=$q PENDING"
+            continue
+        fi
+        if [[ "$p" == "$q" ]]; then
+            printf "%-24s %14s %15s  ${GREEN}%s${NC}\n" "$idx" "$p" "$q" "PASS"
+            audit PARITY "$idx" "PRE=$p POST=$q PASS"
+        else
+            printf "%-24s %14s %15s  ${RED}%s${NC}\n" "$idx" "$p" "$q" "FAIL"
+            audit PARITY "$idx" "PRE=$p POST=$q FAIL"
+            mismatch=1
+        fi
+    done <<< "$per_index"
+    if [[ -n "$grand_pre" && -n "$grand_post" ]]; then
+        if [[ "$grand_pre" == "$grand_post" ]]; then
+            printf "%-24s %14s %15s  ${GREEN}%s${NC}\n" "GRAND TOTAL" "$grand_pre" "$grand_post" "PASS"
+        else
+            printf "%-24s %14s %15s  ${RED}%s${NC}\n" "GRAND TOTAL" "$grand_pre" "$grand_post" "FAIL"
+            mismatch=1
+        fi
+    fi
+    echo "=============================================="
+
+    if [[ $mismatch -eq 1 ]]; then
+        PARITY_FAIL=1
+        echo -e "${RED}${BOLD}EVENTCOUNT PARITY: FAIL${NC} — pre/post totals differ. Report files: $pre_file, $post_file"
+    else
+        audit PARITY TOTAL "PRE=$grand_pre POST=$grand_post PASS"
+        echo -e "${GREEN}${BOLD}EVENTCOUNT PARITY: PASS${NC} — grand total ${grand_pre:-?} events preserved."
+    fi
+}
+
+# ----------------------------------------------------------------------------
+# Feature C — replication proof via cluster-manager dbinspect
+# ----------------------------------------------------------------------------
+
+cm_configured() {
+    [[ -n "$CM_HOST" && -n "$CM_USER" && -n "$CM_PASS" ]]
+}
+
+write_pending_replication() {
+    # $1 = reason detail
+    {
+        printf '# bucket_roller replication proof v%s %s\n' "$VERSION" "$(date -Iseconds)"
+        printf '# index\tguid\tbucketId\thosts\thost_list\tverdict\n'
+        printf '# PENDING: %s\n' "$1"
+    } > "$REPLICATION_TSV"
+    audit REPLICATION - "PENDING $1"
+}
+
+# run_replication_check — uses RC_INDEXES/RC_GUIDS parallel arrays.
+# Writes REPLICATION_TSV, audit entries, console summary. Sets RC_ALL_PASS.
+run_replication_check() {
+    local i n=${#RC_INDEXES[@]}
+    local idx guid base spl out rc rows
+    local pass=0 fail=0 total=0
+
+    base="https://${CM_HOST}:${CM_PORT}"
+
+    # Reachability probe first (any HTTP answer = reachable)
+    rc=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "${base}/services/server/info" 2>/dev/null)
+    if [[ -z "$rc" || "$rc" == "000" ]]; then
+        write_pending_replication "cluster manager ${CM_HOST}:${CM_PORT} not reachable"
+        echo -e "${YELLOW}Replication proof: cluster manager ${CM_HOST}:${CM_PORT} not reachable — PENDING report written to $REPLICATION_TSV${NC}"
+        return 1
+    fi
+
+    {
+        printf '# bucket_roller replication proof v%s %s\n' "$VERSION" "$(date -Iseconds)"
+        printf '# index\tguid\tbucketId\thosts\thost_list\tverdict\n'
+    } > "$REPLICATION_TSV"
+
+    echo -e "${CYAN}Replication proof: checking GUID buckets against cluster manager ${CM_HOST}:${CM_PORT}...${NC}"
+
+    for ((i = 0; i < n; i++)); do
+        idx="${RC_INDEXES[$i]}"
+        guid="${RC_GUIDS[$i]}"
+        spl="| dbinspect index=${idx} | table bucketId path splunk_server"
+        out=$(rest_csv "$spl" "$CM_HOST" "$CM_PORT" "$CM_USER" "$CM_PASS")
+        rc=$?
+        if [[ $rc -ne 0 || -z "$out" ]]; then
+            echo -e "${RED}Replication proof: dbinspect failed for index ${BOLD}${idx}${NC}${RED} on CM${NC}"
+            printf '%s\t%s\t-\t-\t-\tERROR\n' "$idx" "$guid" >> "$REPLICATION_TSV"
+            audit REPLICATION_CHECK "$idx" "guid=$guid ERROR dbinspect-failed"
+            fail=$((fail + 1))
+            continue
+        fi
+
+        rows=$(printf '%s\n' "$out" | awk -F, -v guid="$guid" '
+            NR == 1 { next }
+            {
+                gsub(/"/, "", $1); gsub(/"/, "", $2); gsub(/"/, "", $3)
+                bid = $1; path = $2; srv = $3
+                # bucket dir name = basename of path; match on bucketId or dir name
+                np = split(path, pp, "/")
+                dirname = pp[np]
+                if (dirname == "" ) dirname = bid
+                if (dirname !~ ("_" guid "$") && bid !~ ("_" guid "$")) next
+                if (!(bid in seen)) { seen[bid] = 1; order[++k] = bid }
+                if (!(bid SUBSEP srv in srvseen)) { srvseen[bid, srv] = 1; cnt[bid]++; hosts[bid] = (hosts[bid] == "" ? srv : hosts[bid] " " srv) }
+            }
+            END {
+                for (j = 1; j <= k; j++) {
+                    b = order[j]
+                    v = (cnt[b] >= 2) ? "PASS" : "FAIL"
+                    printf "%s\t%d\t%s\t%s\n", b, cnt[b], hosts[b], v
+                }
+            }')
+
+        if [[ -z "$rows" ]]; then
+            echo -e "${YELLOW}Replication proof: no GUID-suffixed buckets found for index ${BOLD}${idx}${NC}${YELLOW} on CM — nothing to check${NC}"
+            audit REPLICATION_CHECK "$idx" "guid=$guid no-buckets-on-cm"
+            continue
+        fi
+
+        while IFS=$'\t' read -r bid cnt hlist verdict; do
+            [[ -z "$bid" ]] && continue
+            total=$((total + 1))
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$idx" "$guid" "$bid" "$cnt" "$hlist" "$verdict" >> "$REPLICATION_TSV"
+            audit REPLICATION_CHECK "$idx" "guid=$guid bucket=$bid hosts=$cnt list=[$hlist] $verdict"
+            if [[ "$verdict" == "PASS" ]]; then
+                pass=$((pass + 1))
+                echo -e "  ${GREEN}PASS${NC} ${idx} ${bid} — on ${cnt} indexer(s): ${hlist}"
+            else
+                fail=$((fail + 1))
+                echo -e "  ${RED}FAIL${NC} ${idx} ${bid} — on only ${cnt} indexer(s): ${hlist}"
+            fi
+        done <<< "$rows"
+    done
+
+    {
+        printf '# summary\tchecked=%d\tpass=%d\tfail=%d\n' "$total" "$pass" "$fail"
+    } >> "$REPLICATION_TSV"
+    audit REPLICATION SUMMARY "checked=$total pass=$pass fail=$fail"
+
+    if [[ $fail -eq 0 && $total -gt 0 ]]; then
+        echo -e "${GREEN}${BOLD}Replication proof: PASS${NC} — all $total GUID buckets present on >= 2 indexers. Report: $REPLICATION_TSV"
+        return 0
+    fi
+    echo -e "${RED}${BOLD}Replication proof: FAIL${NC} — $fail of $total checked buckets are not on >= 2 indexers. Report: $REPLICATION_TSV"
+    return 1
+}
+
+# Collect (index, guid) pairs of locally GUID-renamed buckets for --verify mode
+collect_guid_pairs() {
+    RC_INDEXES=()
+    RC_GUIDS=()
+    local idx_path idx bucket bucket_name guid found_g
+    for idx_path in "$SPLUNK_DB"/*; do
+        [[ -d "$idx_path/db" ]] || continue
+        idx=$(basename "$idx_path")
+        for bucket in "$idx_path"/db/*; do
+            [[ -d "$bucket" ]] || continue
+            bucket_name=$(basename "$bucket")
+            case "$bucket_name" in
+                db_*|rb_*|tb_*)
+                    guid="${bucket_name##*_}"
+                    if [[ "$guid" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]; then
+                        # one entry per (index, guid)
+                        found_g=0
+                        local j
+                        for j in "${!RC_INDEXES[@]}"; do
+                            if [[ "${RC_INDEXES[$j]}" == "$idx" && "${RC_GUIDS[$j]}" == "$guid" ]]; then
+                                found_g=1; break
+                            fi
+                        done
+                        [[ $found_g -eq 0 ]] && { RC_INDEXES+=("$idx"); RC_GUIDS+=("$guid"); }
+                    fi
+                    ;;
+            esac
+        done
+    done
+}
+
+run_verify_mode() {
+    print_header
+
+    if [[ ! -d "$SPLUNK_DB" ]]; then
+        echo -e "${RED}SPLUNK_DB not found: $SPLUNK_DB${NC}"
+        exit 1
+    fi
+
+    collect_guid_pairs
+    if [[ ${#RC_INDEXES[@]} -eq 0 ]]; then
+        echo -e "${YELLOW}No GUID-suffixed buckets found under $SPLUNK_DB — nothing to verify.${NC}"
+        exit 0
+    fi
+
+    echo -e "${CYAN}Verifying replication for ${#RC_INDEXES[@]} (index, GUID) pair(s)...${NC}"
+
+    if ! cm_configured; then
+        write_pending_replication "cluster manager not configured (set CM_HOST/CM_USER/CM_PASS or use --cm-host/--cm-user/--cm-pass)"
+        echo -e "${YELLOW}Replication proof: cluster manager not configured — PENDING report written to $REPLICATION_TSV${NC}"
+        exit 1
+    fi
+
+    run_replication_check
+    exit $?
+}
+
+# ----------------------------------------------------------------------------
 # Main
+# ----------------------------------------------------------------------------
+
+if [[ $VERIFY_MODE -eq 1 ]]; then
+    audit RUN - "version=$VERSION mode=verify pid=$$"
+    run_verify_mode
+fi
+
+audit RUN - "version=$VERSION mode=migrate pid=$$"
+
 print_header
 echo -e "${YELLOW}${BOLD}WARNING:${NC} This script will ${RED}roll hot buckets to warm${NC} for selected indexes and ${RED}shut down Splunk${NC}."
 read -p "$(echo -e "${YELLOW}Type '${BOLD}yes${NC}${YELLOW}' to continue: ${NC}")" confirm
 [[ "$confirm" != "yes" ]] && { echo -e "${RED}Aborted.${NC}"; exit 1; }
- 
+
 declare -a selected_indexes
-multi_mode=0
- 
-if [[ "$1" == -[mM]* || "$1" == --[mM]* ]]; then
-    multi_mode=1
-fi
- 
+
 while :; do
     echo -e "${GREEN}Non-clustered indexes:${NC}"
     always_exclude=(_internaldb audit _metrics _introspection _configtracker _telemetry)
@@ -276,12 +786,20 @@ while :; do
         break
     fi
 done
- 
+
 if [[ ${#selected_indexes[@]} -eq 0 ]]; then
     echo -e "${YELLOW}No indexes selected. Exiting.${NC}"
     exit 0
 fi
- 
+
+# Feature B (pre): snapshot eventcounts while Splunk is still up
+if [[ -n "$MGMT_USER" && -n "$MGMT_PASS" ]]; then
+    log INFO "Capturing eventcount PRE snapshot via dbinspect on ${MGMT_HOST}:${MGMT_PORT}..."
+else
+    log INFO "No management credentials — eventcount PRE snapshot will be PENDING (set SPLUNK_MGMT_USER/SPLUNK_MGMT_PASS or --mgmt-user/--mgmt-pass)."
+fi
+take_eventcount_snapshot PRE "$PRE_TSV"
+
 echo -e "${CYAN}Rolling hot buckets for selected indexes...${NC}"
 echo -e "${CYAN}Shutting down Splunk...${NC}"
 for idx in "${selected_indexes[@]}"; do
@@ -290,27 +808,89 @@ for idx in "${selected_indexes[@]}"; do
     prevcount=$(count_legacy_buckets $idx)
     buckcount=$(($buckcount+$prevcount))
 done
- 
+
 echo -e "${CYAN}Shutting down Splunk...${NC}"
 run_splunk "stop"
- 
+audit SPLUNK_STOP - "run_splunk stop"
+
 guid=$(get_guid)
 if [[ -z "$guid" ]]; then
     echo -e "${RED}Could not determine Splunk server GUID.${NC}"
     exit 1
 fi
- 
+
 for idx in "${selected_indexes[@]}"; do
     echo -e "${CYAN}Appending GUID to buckets in index: ${BOLD}$idx${NC}"
     append_guid_to_buckets "$idx" "$guid"
     chown -R $SPLUNK_USER:$SPLUNK_GROUP "$SPLUNK_DB/$idx"
+    audit CHOWN "$idx" "-R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx"
     echo -e "${GREEN}Processed index: ${BOLD}$idx${NC}"
 done
- 
+
 echo -e "${GREEN}${BOLD}Processing complete.${NC}"
 echo -e "${CYAN}Starting Splunk...${NC}"
 run_splunk "start"
- 
+audit SPLUNK_START - "run_splunk start"
+
+PARITY_FAIL=0
+PARITY_PENDING=0
+
+# Feature B (post): snapshot again once Splunk is back up, then compare
+if [[ -n "$MGMT_USER" && -n "$MGMT_PASS" ]]; then
+    # Wait for splunkd to answer on the management port (any HTTP response = up)
+    ready=0
+    tries=0
+    while :; do
+        code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://${MGMT_HOST}:${MGMT_PORT}/services/server/info" 2>/dev/null)
+        if [[ -n "$code" && "$code" != "000" ]]; then
+            ready=1
+            break
+        fi
+        tries=$((tries + 1))
+        if [[ $tries -gt 120 ]]; then
+            echo -e "${YELLOW}Splunk not reachable on ${MGMT_HOST}:${MGMT_PORT} after 240s — eventcount POST snapshot will be PENDING.${NC}"
+            break
+        fi
+        sleep 2
+    done
+    if [[ $ready -eq 1 ]]; then
+        log INFO "Splunk is up — capturing eventcount POST snapshot..."
+    fi
+    take_eventcount_snapshot POST "$POST_TSV"
+    rc_post=$?
+    if [[ $rc_post -eq 2 ]]; then
+        PARITY_PENDING=1
+    else
+        compare_eventcount_snapshots
+    fi
+else
+    take_eventcount_snapshot POST "$POST_TSV"
+    PARITY_PENDING=1
+fi
+
+# Feature C: replication proof (never fails the migration run)
+if cm_configured; then
+    RC_INDEXES=("${selected_indexes[@]}")
+    RC_GUIDS=()
+    local_i=0
+    while [[ $local_i -lt ${#selected_indexes[@]} ]]; do
+        RC_GUIDS+=("$guid")
+        local_i=$((local_i + 1))
+    done
+    run_replication_check || true
+else
+    write_pending_replication "cluster manager not configured (set CM_HOST/CM_USER/CM_PASS or use --cm-host/--cm-user/--cm-pass)"
+fi
+
 print_legacy_count_and_monitor_cmd $buckcount $selindex
- 
+
+# Exit code 2 only after everything else completed (report files all written)
+if [[ $PARITY_FAIL -eq 1 ]]; then
+    echo -e "${RED}${BOLD}EVENTCOUNT PARITY FAIL — migration completed but eventcount totals differ (exit 2).${NC}"
+    exit 2
+fi
+if [[ $PARITY_PENDING -eq 1 ]]; then
+    log INFO "Eventcount parity PENDING (no credentials or query failure) — see $PRE_TSV / $POST_TSV."
+fi
+
 echo -e "${GREEN}${BOLD}All done!${NC} 🚀"
