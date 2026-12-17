@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.0.1 — 2026-12-17
+
+Post-review fixes on top of 1.0.0. No changes to the no-flag migration flow, prompts or
+report file formats.
+
+### Fixed
+- **MAJOR — pending-aware grand-total parity comparison**: a failed dbinspect query drops
+  that index's events from one side's `TOTAL` line, so the unconditional grand-total compare
+  could report FAIL (exit 2) on a fully successful migration whenever any index was PENDING
+  on either side. Now, when any index is PENDING on either side, the grand comparison is
+  restricted to indexes present-and-numeric on BOTH sides; if no index remains comparable,
+  parity is reported PENDING (never FAIL, never exit 2). A true mismatch (both sides numeric,
+  unequal) still fails with exit 2.
+- **Audit honesty**: `ROLL_HOT`, `GUID_RENAME`, `COLD_TO_WARM` and `CHOWN` audit lines are
+  written only when the mutating command succeeded. On failure the script logs `ERROR`
+  (console + main log) and audits a `<ACTION>_ERROR` line instead — the customer-facing
+  proof artifact can no longer contain false success entries.
+- **Replication proof with zero buckets**: `--verify` (and the migration-run check) against a
+  reachable CM with zero GUID buckets found now reports "nothing to check" and exits 0,
+  instead of "FAIL — 0 of 0 checked".
+- **Readiness budgets are honest and tighter**: the dbinspect job-ready poll capped at
+  ~180s per query (30 tries x <=6s; was up to ~16min while claiming 60s) and the post-restart
+  splunkd readiness poll at ~420s (60 tries x <=7s; was up to ~14min while claiming 240s).
+  The PRE poll runs before any mutation, so the run is no longer stalled excessively.
+- **README exit-code table**: "aborted at prompt" moved from exit 0 to exit 1 (the code has
+  always exited 1 there); the `--help` exit-code line corrected the same way.
+- **Dead code removed**: the unreachable `rc_post -eq 2` branch after the POST snapshot
+  (snapshot returns 2 only on missing credentials, already gated out) — comparison now always
+  runs and handles partial-pending states itself.
+
+### Changed (intentional deviation from the original script)
+- **Unknown options are rejected**: the original base script silently ignored any argument
+  that was not `-m`-like; this versioned line exits 1 with `ERROR: unknown option` + usage
+  on an unrecognized `-x` flag. Kept deliberately (better UX — a typo'd flag no longer runs
+  a migration while looking like it was honoured). Documented here as the intentional
+  deviation.
+
 ## 1.0.0 — 2026-12-17
 
 First versioned release. Adds three customer-deliverable proof features plus versioning

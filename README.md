@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.0.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof).
+**Version 1.0.1** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof).
 
 ## Purpose
 
@@ -24,7 +24,7 @@ Version 1.0.0 adds, without changing that flow:
 sudo ./bucket_roller.sh            # normal migration run (prompts as before)
 sudo ./bucket_roller.sh -m         # multi-index selection mode (unchanged)
 sudo ./bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
-./bucket_roller.sh --version       # prints 1.0.0
+./bucket_roller.sh --version       # prints 1.0.1
 ./bucket_roller.sh --help          # full option list
 ```
 
@@ -63,11 +63,11 @@ One line per mutation, format:
 epoch|ISO-timestamp|ACTION|index|detail
 ```
 
-Actions: `RUN` (first line of every run, carries `version=`), `SNAPSHOT` (pre/post), `ROLL_HOT`, `COLD_TO_WARM` (`oldname -> newpath` per moved bucket), `SPLUNK_STOP`, `GUID_RENAME` (`oldname -> newname` per renamed bucket), `CHOWN`, `SPLUNK_START`, `PARITY`, `REPLICATION_CHECK`, `REPLICATION`.
+Actions: `RUN` (first line of every run, carries `version=`), `SNAPSHOT` (pre/post), `ROLL_HOT`, `COLD_TO_WARM` (`oldname -> newpath` per moved bucket), `SPLUNK_STOP`, `GUID_RENAME` (`oldname -> newname` per renamed bucket), `CHOWN`, `SPLUNK_START`, `PARITY`, `REPLICATION_CHECK`, `REPLICATION`. A failed mutating command never writes a success line: it logs `ERROR` to console+log and audits `<ACTION>_ERROR` (`ROLL_HOT_ERROR`, `COLD_TO_WARM_ERROR`, `GUID_RENAME_ERROR`, `CHOWN_ERROR`) instead.
 
 ### B — Eventcount parity (`bucket_roller_eventcount_pre.tsv` / `_post.tsv`)
 
-Per-index event counts are captured via dbinspect over the local management REST endpoint (default `https://localhost:8089`) **before** shutdown and again **after** Splunk is back up. Files contain `index<TAB>bucketId<TAB>eventCount` rows plus a `TOTAL` line. Per-index totals and the grand total are compared; a mismatch prints a loud FAIL and the script exits **2 after everything else completed** (all report files are still written).
+Per-index event counts are captured via dbinspect over the local management REST endpoint (default `https://localhost:8089`) **before** shutdown and again **after** Splunk is back up. Files contain `index<TAB>bucketId<TAB>eventCount` rows plus a `TOTAL` line. Per-index totals and the grand total are compared; a mismatch prints a loud FAIL and the script exits **2 after everything else completed** (all report files are still written). The grand-total comparison is pending-aware: if any index query failed (PENDING) on either side, the grand comparison is restricted to indexes present-and-numeric on both sides; if nothing remains comparable, parity is reported **PENDING** — never a spurious FAIL.
 
 Requirements/quirks handled:
 - dbinspect must be scoped (`index=<idx>`) and searched all-time; the REST call passes `earliest_time=0` (REST searches default to all time anyway).
@@ -79,7 +79,7 @@ For each migrated index, every GUID bucket (name ends `_<guid>`) is checked agai
 
 - During a migration run this check only happens if a cluster manager is configured (`CM_HOST`/`CM_USER`/`CM_PASS` or `--cm-*` flags). It can never fail the migration run (exit code stays 0 unless parity fails).
 - No CM configured/reachable → `PENDING` report written; the original monitor-command output remains as fallback.
-- `--verify` re-runs just this check (no migration): it discovers all locally GUID-renamed buckets, exits 0 if all pass, 1 if any fail or if no CM is available/configured.
+- `--verify` re-runs just this check (no migration): it discovers all locally GUID-renamed buckets, exits 0 if all pass, 1 if any fail or if no CM is available/configured. If the CM is reachable but has zero GUID buckets to check, it reports "nothing to check" and exits 0.
 
 ## Report file locations (defaults)
 
@@ -95,8 +95,8 @@ For each migrated index, every GUID bucket (name ends `_<guid>`) is checked agai
 
 | Code | Meaning |
 |---|---|
-| 0 | success (also: aborted at prompt, no indexes selected, `--verify` with nothing to check) |
-| 1 | error (not root, unwritable log, bad option, unknown GUID, `--verify` failure/PENDING) |
+| 0 | success (also: no indexes selected, `--verify` with nothing to check) |
+| 1 | error (not root, unwritable log, bad option, unknown GUID, aborted at prompt, `--verify` failure/PENDING) |
 | 2 | eventcount parity FAIL — migration completed, report files written |
 
 ## Dependencies

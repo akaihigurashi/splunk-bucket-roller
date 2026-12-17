@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.0.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.0.1 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -8,7 +8,7 @@
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 
 # Color definitions
 RED='\033[0;31m'
@@ -91,8 +91,9 @@ Environment overrides (mainly for testing):
   BUCKET_ROLLER_LOG        main log file path
   BUCKET_ROLLER_AUDIT_LOG  audit log file path
 
-Exit codes: 0 success (or PENDING/aborted), 1 error, 2 eventcount parity FAIL
-(after everything else completed; all report files are still written).
+Exit codes: 0 success (or PENDING), 1 error (incl. aborted at prompt),
+2 eventcount parity FAIL (after everything else completed; all report
+files are still written).
 EOF
 }
 
@@ -278,13 +279,19 @@ list_nonclustered_indexes_cold() {
 # Roll hot buckets to warm
 roll_hot_buckets() {
     local index="$1"
+    local rc
     selindex="$1"
     singlePath="$SPLUNK_DB/$index/db "
     echo "singlepath variable: $singlePath"
     findIdxPath+=$singlePath
     echo "findIdxPathvariable: $findIdxPath"
-    run_splunk "_internal call /data/indexes/$index/roll-hot-buckets -method POST"
-    audit ROLL_HOT "$index" "REST POST /data/indexes/$index/roll-hot-buckets"
+    if run_splunk "_internal call /data/indexes/$index/roll-hot-buckets -method POST"; then
+        audit ROLL_HOT "$index" "REST POST /data/indexes/$index/roll-hot-buckets"
+    else
+        rc=$?
+        log ERROR "roll-hot-buckets REST call FAILED for index $index (rc=$rc)"
+        audit ROLL_HOT_ERROR "$index" "REST POST /data/indexes/$index/roll-hot-buckets FAILED rc=$rc"
+    fi
     echo "Rolling Bucket $1..."
     sleep 4
 }
@@ -295,6 +302,7 @@ append_guid_to_buckets() {
     local index="$1"
     local guid="$2"
     local idx_path="$SPLUNK_DB/$index/db"
+    local rc
     shopt -s nullglob
     for bucket in "$idx_path"/*; do
         [[ ! -d "$bucket" ]] && continue
@@ -303,8 +311,13 @@ append_guid_to_buckets() {
         if [[ "$bucket_name" == db_* || "$bucket_name" == rb_* || "$bucket_name" == tb_* ]]; then
             # Only append if the name does NOT already end with _<guid>
             if [[ ! "$bucket_name" =~ _$guid$ ]]; then
-                mv "$bucket" "${bucket}_$guid"
-                audit GUID_RENAME "$index" "$bucket_name -> ${bucket_name}_$guid"
+                if mv "$bucket" "${bucket}_$guid"; then
+                    audit GUID_RENAME "$index" "$bucket_name -> ${bucket_name}_$guid"
+                else
+                    rc=$?
+                    log ERROR "rename FAILED: $idx_path/$bucket_name -> ${bucket_name}_$guid (rc=$rc)"
+                    audit GUID_RENAME_ERROR "$index" "mv FAILED: $bucket_name -> ${bucket_name}_$guid rc=$rc"
+                fi
             fi
         fi
     done
@@ -319,6 +332,7 @@ microwave_cold() {
     local guid="$2"
     local idx_cold_path="$SPLUNK_DB/$index/colddb"
     local idx_path="$SPLUNK_DB/$index/db"
+    local rc
 
     shopt -s nullglob
     for bucket in "$idx_cold_path"/db_*; do
@@ -329,8 +343,13 @@ microwave_cold() {
         if [[ "$bucket_name" =~ ^db_.*_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]; then
             continue
         fi
-        mv "$bucket" "$idx_path/"
-        audit COLD_TO_WARM "$index" "$bucket_name -> $idx_path/$bucket_name"
+        if mv "$bucket" "$idx_path/"; then
+            audit COLD_TO_WARM "$index" "$bucket_name -> $idx_path/$bucket_name"
+        else
+            rc=$?
+            log ERROR "cold-to-warm move FAILED: $idx_cold_path/$bucket_name -> $idx_path/ (rc=$rc)"
+            audit COLD_TO_WARM_ERROR "$index" "mv FAILED: $bucket_name -> $idx_path/ rc=$rc"
+        fi
     done
     shopt -u nullglob
 }
@@ -415,15 +434,18 @@ rest_csv() {
         return 1
     fi
 
-    # Wait for the job to become ready
+    # Wait for the job to become ready. Worst case per try = curl (<=5s) + sleep 1;
+    # 30 tries -> bounded at ~180s per query (PRE runs before any mutation, so the
+    # budget must not stall the run excessively).
+    local ready_tries=30 ready_to=5
     while :; do
-        is_ready=$(curl -sk --max-time 15 -u "${user}:${pass}" \
+        is_ready=$(curl -sk --max-time "$ready_to" -u "${user}:${pass}" \
             "${base}/services/search/jobs/${sid}?output_mode=json" 2>/dev/null \
             | tr ',' '\n' | grep -m1 '"isReady"' | sed 's/.*"isReady"[^"]*"\([^"]*\)".*/\1/')
         [[ "$is_ready" == "1" ]] && break
         tries=$((tries + 1))
-        if [[ $tries -gt 60 ]]; then
-            echo "rest: search job $sid not ready within 60s" >&2
+        if [[ $tries -gt $ready_tries ]]; then
+            echo "rest: search job $sid not ready within ~$(( (ready_to + 1) * ready_tries ))s" >&2
             return 1
         fi
         sleep 1
@@ -482,22 +504,35 @@ take_eventcount_snapshot() {
     return 0
 }
 
-# compare_eventcount_snapshots -> sets PARITY_FAIL=1 on mismatch; console summary
+# compare_eventcount_snapshots -> sets PARITY_FAIL=1 on a TRUE mismatch; sets
+# PARITY_PENDING=1 when the comparison is partial (some index PENDING).
+# Console summary + audit entries.
+# Pending-awareness: a failed dbinspect query silently drops that index's events
+# from one side's TOTAL line, so whenever ANY index is PENDING on either side the
+# grand comparison is restricted to indexes present-and-numeric on BOTH sides.
+# If no index remains comparable, parity is reported PENDING (not FAIL).
 compare_eventcount_snapshots() {
     local pre_file="$PRE_TSV" post_file="$POST_TSV"
     local mismatch=0 grand_pre grand_post per_index idx p q
+    local any_pending=0 pending_n=0 comp_n=0 comp_pre=0 comp_post=0
 
     echo -e "${CYAN}Comparing eventcount snapshots (pre vs post)...${NC}"
 
-    # Per-index totals (numeric rows only) from both snapshot files
+    # Per-index view from both snapshot files. Numeric rows are summed per side;
+    # PENDING rows (query failed / no data) mark the index non-comparable.
     per_index=$(awk -F'\t' '
         FNR == 1 { fi++ }
-        $1 != "index" && $1 !~ /^#/ && $1 != "TOTAL" && $3 ~ /^[0-9]+$/ {
-            if (fi == 1) pre[$1] += $3; else post[$1] += $3
+        $1 != "index" && $1 != "PENDING" && $1 !~ /^#/ && $1 != "TOTAL" {
+            if ($3 ~ /^[0-9]+$/) {
+                if (fi == 1) pre[$1] += $3; else post[$1] += $3
+            } else if ($2 == "PENDING" || $3 == "-") {
+                pend[$1] = 1
+            }
         }
         END {
             for (i in pre) idxs[i] = 1
             for (i in post) idxs[i] = 1
+            for (i in pend) idxs[i] = 1
             n = 0
             for (i in idxs) list[++n] = i
             for (a = 1; a <= n; a++) for (b = a + 1; b <= n; b++) if (list[a] > list[b]) { t = list[a]; list[a] = list[b]; list[b] = t }
@@ -517,6 +552,8 @@ compare_eventcount_snapshots() {
     while IFS=$'\t' read -r idx p q; do
         [[ -z "$idx" ]] && continue
         if [[ "$p" == "-" || "$q" == "-" ]]; then
+            any_pending=1
+            pending_n=$((pending_n + 1))
             printf "%-24s %14s %15s  ${YELLOW}%s${NC}\n" "$idx" "$p" "$q" "PENDING"
             audit PARITY "$idx" "PRE=$p POST=$q PENDING"
             continue
@@ -530,7 +567,31 @@ compare_eventcount_snapshots() {
             mismatch=1
         fi
     done <<< "$per_index"
-    if [[ -n "$grand_pre" && -n "$grand_post" ]]; then
+
+    if [[ $any_pending -eq 1 ]]; then
+        # PENDING on at least one side: compare only indexes numeric on BOTH sides.
+        while IFS=$'\t' read -r idx p q; do
+            [[ -z "$idx" ]] && continue
+            [[ "$p" == "-" || "$q" == "-" ]] && continue
+            comp_n=$((comp_n + 1))
+            comp_pre=$((comp_pre + p))
+            comp_post=$((comp_post + q))
+        done <<< "$per_index"
+        if [[ $comp_n -eq 0 ]]; then
+            # Nothing comparable left — parity is PENDING, never FAIL.
+            printf "%-24s %14s %15s  ${YELLOW}%s${NC}\n" "GRAND TOTAL" "-" "-" "PENDING (no comparable indexes)"
+            audit PARITY TOTAL "PRE=${grand_pre:-?} POST=${grand_post:-?} PENDING no-comparable-indexes pending=$pending_n"
+            PARITY_PENDING=1
+        elif [[ $comp_pre -eq $comp_post ]]; then
+            printf "%-24s %14s %15s  ${GREEN}%s${NC}\n" "GRAND TOTAL (partial)" "$comp_pre" "$comp_post" "PASS"
+            audit PARITY TOTAL "PARTIAL comparable=$comp_n pending=$pending_n PRE=$comp_pre POST=$comp_post PASS"
+            PARITY_PENDING=1
+        else
+            printf "%-24s %14s %15s  ${RED}%s${NC}\n" "GRAND TOTAL (partial)" "$comp_pre" "$comp_post" "FAIL"
+            audit PARITY TOTAL "PARTIAL comparable=$comp_n pending=$pending_n PRE=$comp_pre POST=$comp_post FAIL"
+            mismatch=1
+        fi
+    elif [[ -n "$grand_pre" && -n "$grand_post" ]]; then
         if [[ "$grand_pre" == "$grand_post" ]]; then
             printf "%-24s %14s %15s  ${GREEN}%s${NC}\n" "GRAND TOTAL" "$grand_pre" "$grand_post" "PASS"
         else
@@ -543,6 +604,8 @@ compare_eventcount_snapshots() {
     if [[ $mismatch -eq 1 ]]; then
         PARITY_FAIL=1
         echo -e "${RED}${BOLD}EVENTCOUNT PARITY: FAIL${NC} — pre/post totals differ. Report files: $pre_file, $post_file"
+    elif [[ $PARITY_PENDING -eq 1 ]]; then
+        echo -e "${YELLOW}${BOLD}EVENTCOUNT PARITY: PENDING${NC} — $pending_n index(es) not comparable (query failure); grand comparison restricted to comparable indexes. Report files: $pre_file, $post_file"
     else
         audit PARITY TOTAL "PRE=$grand_pre POST=$grand_post PASS"
         echo -e "${GREEN}${BOLD}EVENTCOUNT PARITY: PASS${NC} — grand total ${grand_pre:-?} events preserved."
@@ -652,6 +715,11 @@ run_replication_check() {
     } >> "$REPLICATION_TSV"
     audit REPLICATION SUMMARY "checked=$total pass=$pass fail=$fail"
 
+    if [[ $total -eq 0 && $fail -eq 0 ]]; then
+        # CM reachable, queries fine, but no GUID buckets to check — not a FAIL.
+        echo -e "${YELLOW}${BOLD}Replication proof: nothing to check${NC} — no GUID buckets found on ${CM_HOST}:${CM_PORT}. Report: $REPLICATION_TSV"
+        return 0
+    fi
     if [[ $fail -eq 0 && $total -gt 0 ]]; then
         echo -e "${GREEN}${BOLD}Replication proof: PASS${NC} — all $total GUID buckets present on >= 2 indexers. Report: $REPLICATION_TSV"
         return 0
@@ -822,8 +890,13 @@ fi
 for idx in "${selected_indexes[@]}"; do
     echo -e "${CYAN}Appending GUID to buckets in index: ${BOLD}$idx${NC}"
     append_guid_to_buckets "$idx" "$guid"
-    chown -R $SPLUNK_USER:$SPLUNK_GROUP "$SPLUNK_DB/$idx"
-    audit CHOWN "$idx" "-R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx"
+    if chown -R $SPLUNK_USER:$SPLUNK_GROUP "$SPLUNK_DB/$idx"; then
+        audit CHOWN "$idx" "-R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx"
+    else
+        rc=$?
+        log ERROR "chown FAILED: -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx (rc=$rc)"
+        audit CHOWN_ERROR "$idx" "chown -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx FAILED rc=$rc"
+    fi
     echo -e "${GREEN}Processed index: ${BOLD}$idx${NC}"
 done
 
@@ -837,32 +910,32 @@ PARITY_PENDING=0
 
 # Feature B (post): snapshot again once Splunk is back up, then compare
 if [[ -n "$MGMT_USER" && -n "$MGMT_PASS" ]]; then
-    # Wait for splunkd to answer on the management port (any HTTP response = up)
+    # Wait for splunkd to answer on the management port (any HTTP response = up).
+    # Worst case per try = curl (<=5s) + sleep 2; 60 tries -> bounded at ~420s.
     ready=0
     tries=0
+    post_tries=60; post_to=5; post_sleep=2
     while :; do
-        code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://${MGMT_HOST}:${MGMT_PORT}/services/server/info" 2>/dev/null)
+        code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time "$post_to" "https://${MGMT_HOST}:${MGMT_PORT}/services/server/info" 2>/dev/null)
         if [[ -n "$code" && "$code" != "000" ]]; then
             ready=1
             break
         fi
         tries=$((tries + 1))
-        if [[ $tries -gt 120 ]]; then
-            echo -e "${YELLOW}Splunk not reachable on ${MGMT_HOST}:${MGMT_PORT} after 240s — eventcount POST snapshot will be PENDING.${NC}"
+        if [[ $tries -gt $post_tries ]]; then
+            echo -e "${YELLOW}Splunk not reachable on ${MGMT_HOST}:${MGMT_PORT} within ~$(( (post_to + post_sleep) * post_tries ))s — eventcount POST snapshot will be PENDING.${NC}"
             break
         fi
-        sleep 2
+        sleep "$post_sleep"
     done
     if [[ $ready -eq 1 ]]; then
         log INFO "Splunk is up — capturing eventcount POST snapshot..."
     fi
     take_eventcount_snapshot POST "$POST_TSV"
-    rc_post=$?
-    if [[ $rc_post -eq 2 ]]; then
-        PARITY_PENDING=1
-    else
-        compare_eventcount_snapshots
-    fi
+    # (snapshot returns 2 only on missing credentials, which is gated above —
+    #  comparison always runs here; partial-pending handling lives inside
+    #  compare_eventcount_snapshots, which sets PARITY_PENDING itself.)
+    compare_eventcount_snapshots
 else
     take_eventcount_snapshot POST "$POST_TSV"
     PARITY_PENDING=1
