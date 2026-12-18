@@ -1,0 +1,7 @@
+# bucket_roller: default access permissions.
+# House rule (learned in the lab 2026-12-10): every app ships a default.meta —
+# objects without metadata never register reliably with splunkd's search pipeline.
+# This app has no UI/search commands; ACLs kept permissive-read, admin-write.
+[]
+access = read : [ * ], write : [ admin ]
+export = system

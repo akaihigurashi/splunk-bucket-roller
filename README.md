@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.0.1** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof).
+**Version 1.1.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof) and packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index.
 
 ## Purpose
 
@@ -18,14 +18,118 @@ Version 1.0.0 adds, without changing that flow:
 - **Feature B — eventcount parity**: dbinspect snapshots before shutdown and after restart; PASS/FAIL comparison; exit code 2 on mismatch (after everything else completed).
 - **Feature C — replication proof**: verify every GUID bucket exists on ≥ 2 indexers via the cluster manager (`--verify` mode, plus an optional post-restart check during migration).
 
-## Usage
+## Splunk app packaging (v1.1.0)
+
+The repository root contains a standard Splunk app directory `bucket_roller/`:
+
+```
+bucket_roller/
+├── default/
+│   ├── app.conf          # [launcher] version = 1.1.0 (keep in sync with the script)
+│   ├── inputs.conf       # monitor inputs for the 5 log/report files -> index=bucket_roller
+│   ├── props.conf        # field extraction per sourcetype (REPORT wiring)
+│   ├── transforms.conf   # extraction regexes (PCRE)
+│   └── indexes.conf      # [bucket_roller] index stanza (standalone auto-creates)
+├── bin/
+│   └── bucket_roller.sh  # the tool itself (executable; run as root)
+└── metadata/
+    └── default.meta      # object ACLs (house rule: every app ships one)
+```
+
+### Install
+
+Copy the whole `bucket_roller/` directory to `$SPLUNK_HOME/etc/apps/` on **every
+instance that runs the script** (normally the indexer being prepared):
 
 ```bash
-sudo ./bucket_roller.sh            # normal migration run (prompts as before)
-sudo ./bucket_roller.sh -m         # multi-index selection mode (unchanged)
-sudo ./bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
-./bucket_roller.sh --version       # prints 1.0.1
-./bucket_roller.sh --help          # full option list
+cp -a bucket_roller /opt/splunk/etc/apps/
+chown -R splunk:splunk /opt/splunk/etc/apps/bucket_roller   # if copied as root
+```
+
+Restart Splunk (or trigger an app reload, e.g.
+`POST /services/apps/local/bucket_roller/_reload` on the instance's management
+port) so the monitor inputs and the `[bucket_roller]` index stanza take effect.
+Lab-verified on Splunk 9.4.16: a freshly copied app dir is not always picked up
+by the running splunkd on its own — use the reload endpoint or a restart. Then
+run the migration as root, e.g. from the app's own `bin/`:
+
+```bash
+sudo /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh
+```
+
+### Log ingestion (no HEC)
+
+Ingestion is by **monitor inputs** on the default file paths — not HEC. The script
+stops Splunk mid-run; file-based monitoring buffers naturally and never loses events.
+The app monitors:
+
+| File | Sourcetype |
+|---|---|
+| `/var/log/bucket_roller.log` | `bucket_roller:log` |
+| `/var/log/bucket_roller_audit.log` | `bucket_roller:audit` |
+| `/var/log/bucket_roller_eventcount_pre.tsv` | `bucket_roller:eventcount` |
+| `/var/log/bucket_roller_eventcount_post.tsv` | `bucket_roller:eventcount` |
+| `/var/log/bucket_roller_replication.tsv` | `bucket_roller:replication` |
+
+All five land in `index=bucket_roller`. Because the script runs as root and umask
+varies, it now `chmod o+r`s each report file after creating it so the splunk user
+(which runs the monitor inputs) can read them.
+
+**Non-default log dir is test-only.** The script honours `BUCKET_ROLLER_LOG_DIR`;
+the monitor stanzas above cover the standard `/var/log` paths. If you point the
+script elsewhere, add matching monitor stanzas for the new paths (e.g. in
+`local/inputs.conf`).
+
+### Version sync (house rule)
+
+`bucket_roller/default/app.conf` `[launcher] version` and `VERSION=` in
+`bucket_roller/bin/bucket_roller.sh` are the app-vs-tool version pair. **Bump both
+together** on every change; the script's `VERSION` is the single source of truth for
+the tool, and `app.conf` mirrors it for Splunk's app inventory.
+
+### Clustered environments (index creation)
+
+On an indexer cluster, index configuration is owned by the **cluster manager** node;
+a stanza placed only in this app on a peer is not the supported route. For clustered
+environments:
+
+1. On the CM, add the `[bucket_roller]` stanza to an indexes app that is deployed to
+   peers (e.g. `manager-apps/<indexes-app>/default/indexes.conf`).
+2. Apply: `splunk apply cluster-bundle` (as the Splunk admin user on the CM).
+3. Wait for peers to pick up the bundle, then verify on each peer:
+   `curl -k -u admin:<pass> https://<peer>:8089/services/data/indexes/bucket_roller`
+
+This exact procedure is proven in the lab (indexes `bucket_roller`,
+`bucket_roller_snapshot` and `br_fixtures` were created this way).
+
+### Proof searches (index=bucket_roller)
+
+```text
+-- every bucket movement / change (audit trail), newest first
+index=bucket_roller sourcetype=bucket_roller:audit
+| eval when=strftime(audit_epoch,"%Y-%m-%d %H:%M:%S")
+| table when action target_index detail
+
+-- eventcount parity: pre vs post grand totals + per-index rows
+index=bucket_roller sourcetype=bucket_roller:eventcount row_type=TOTAL
+| table source ec_eventCount
+
+-- replication verdicts (PASS/FAIL per GUID bucket) + summary line
+index=bucket_roller sourcetype=bucket_roller:replication rp_verdict=*
+| table rp_index rp_bucketId rp_hosts rp_host_list rp_verdict
+```
+
+## Usage
+
+The script ships inside the Splunk app at `bucket_roller/bin/bucket_roller.sh`
+(run it as root — it must be run as root regardless of where it lives):
+
+```bash
+sudo ./bucket_roller/bin/bucket_roller.sh            # normal migration run (prompts as before)
+sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mode (unchanged)
+sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.1.0
+./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 
 ### Flags

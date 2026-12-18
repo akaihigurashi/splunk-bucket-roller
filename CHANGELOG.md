@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.1.0 — 2026-12-18
+
+Splunk app packaging + log ingestion into the `bucket_roller` index. No changes to
+the migration flow, prompts, flags or report file formats (v1.0.1 UX preserved;
+`bash -n` clean, shellcheck profile identical to 1.0.1).
+
+### Added
+- **Splunk app directory `bucket_roller/`** (standard layout: `default/`, `bin/`,
+  `metadata/`). Install = copy it to `$SPLUNK_HOME/etc/apps/` on every instance that
+  runs the script; the tool ships at `bin/bucket_roller.sh` (executable).
+- **Monitor-input ingestion (no HEC)** — `default/inputs.conf` watches the five
+  log/report files (`/var/log/bucket_roller.log`, `_audit.log`,
+  `_eventcount_pre.tsv`, `_eventcount_post.tsv`, `_replication.tsv`) into
+  `index=bucket_roller` with distinct sourcetypes (`bucket_roller:log` / `:audit` /
+  `:eventcount` / `:replication`). File monitoring buffers naturally across the
+  mid-run Splunk shutdown. Non-default `BUCKET_ROLLER_LOG_DIR` is test-only — add
+  matching stanzas if used (README).
+- **Field extraction** — `default/props.conf` + `default/transforms.conf`: main log
+  (`log_ts`/`level`/`message`), audit pipe-line (`audit_epoch`/`audit_iso`/`action`/
+  `target_index`/`detail`), eventcount TSV (header `snapshot_label`/`tool_version`/
+  `snapshot_ts`, rows `ec_index`/`ec_bucketId`/`ec_eventCount`, `row_type=TOTAL|PENDING`
+  markers; comments skipped via `(?!#)`), replication TSV (rows `rp_*`, summary
+  `rp_checked`/`rp_pass`/`rp_fail`, pending reason). Never names a field `index`
+  (Splunk reserved) — the audited index travels as `target_index`/`ec_index`/`rp_index`.
+- **Deterministic line breaking** — every sourcetype pins `SHOULD_LINEMERGE = false` +
+  explicit `LINE_BREAKER`. Lab-verified on Splunk 9.4.16: without it, Splunk's default
+  date-based segmentation merges timestamp-less lines (eventcount data/TOTAL rows,
+  replication rows) into the preceding timestamped line, collapsing a whole report
+  file into one event.
+- **`default/indexes.conf`** — `[bucket_roller]` stanza so a standalone install creates
+  the index; README documents the cluster-manager procedure (`manager-apps` +
+  `splunk apply cluster-bundle`) for clustered environments.
+- **README**: app install section, version-sync house rule, ingestion table, cluster
+  note, proof-search examples.
+
+### Changed
+- **Script moved** to `bucket_roller/bin/bucket_roller.sh` (same file, now the app's
+  bin script; repo-root copy removed). Standalone behaviour unchanged.
+- **VERSION bumped 1.0.1 → 1.1.0** (single source of truth) and mirrored as
+  `[launcher] version = 1.1.0` in `default/app.conf`; the two must be bumped together
+  (noted in README + app.conf comment).
+
+### Fixed / hardened
+- **Report files are now world-readable**: new `make_readable()` helper `chmod o+r`s
+  the main log, audit log and all three TSVs after creation (the script runs as root;
+  the Splunk monitor inputs run as the splunk user). Never fails the run; appends keep
+  the mode. Behaviour-preserving otherwise.
+
 ## 1.0.1 — 2026-12-17
 
 Post-review fixes on top of 1.0.0. No changes to the no-flag migration flow, prompts or

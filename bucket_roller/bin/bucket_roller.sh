@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.0.1 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.1.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -8,7 +8,7 @@
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.0.1"
+VERSION="1.1.0"
 
 # Color definitions
 RED='\033[0;31m'
@@ -25,6 +25,18 @@ AUDIT_LOG="${BUCKET_ROLLER_AUDIT_LOG:-$LOG_DIR/bucket_roller_audit.log}"
 PRE_TSV="$LOG_DIR/bucket_roller_eventcount_pre.tsv"
 POST_TSV="$LOG_DIR/bucket_roller_eventcount_post.tsv"
 REPLICATION_TSV="$LOG_DIR/bucket_roller_replication.tsv"
+
+# Make a report file world-readable so the Splunk user (which runs the Splunk
+# app's monitor inputs over these files) can read it — the script itself runs
+# as root and umask varies. Never fails the run. Call after every file
+# creation (appends to an existing file keep the mode).
+make_readable() {
+    local f
+    for f in "$@"; do
+        [[ -f "$f" ]] && chmod o+r "$f" 2>/dev/null
+    done
+    return 0
+}
 
 # Credentials / endpoints (never hardcoded; env defaults, flags override)
 MGMT_HOST="${SPLUNK_MGMT_HOST:-localhost}"
@@ -180,6 +192,7 @@ touch "$LOG_FILE" 2>/dev/null || {
     echo "ERROR: Cannot write to $LOG_FILE" >&2
     exit 1
 }
+make_readable "$LOG_FILE"
 
 # Check for root privileges
 if [[ $EUID -ne 0 ]]; then
@@ -193,6 +206,7 @@ touch "$AUDIT_LOG" 2>/dev/null || {
     echo "ERROR: Cannot write to $AUDIT_LOG" >&2
     exit 1
 }
+make_readable "$AUDIT_LOG"
 
 SPLUNK_HOME="${SPLUNK_HOME:-/opt/splunk}"
 SPLUNK_DB="$SPLUNK_HOME/var/lib/splunk"
@@ -467,6 +481,8 @@ take_eventcount_snapshot() {
         printf '# bucket_roller %s eventcount snapshot v%s %s\n' "$label" "$VERSION" "$(date -Iseconds)"
         printf '# index\tbucketId\teventCount\n'
     } > "$outfile"
+    # All later writes are appends (mode preserved), so one chmod covers the file.
+    make_readable "$outfile"
 
     if [[ -z "$MGMT_USER" || -z "$MGMT_PASS" ]]; then
         {
@@ -627,6 +643,7 @@ write_pending_replication() {
         printf '# index\tguid\tbucketId\thosts\thost_list\tverdict\n'
         printf '# PENDING: %s\n' "$1"
     } > "$REPLICATION_TSV"
+    make_readable "$REPLICATION_TSV"
     audit REPLICATION - "PENDING $1"
 }
 
@@ -651,6 +668,7 @@ run_replication_check() {
         printf '# bucket_roller replication proof v%s %s\n' "$VERSION" "$(date -Iseconds)"
         printf '# index\tguid\tbucketId\thosts\thost_list\tverdict\n'
     } > "$REPLICATION_TSV"
+    make_readable "$REPLICATION_TSV"
 
     echo -e "${CYAN}Replication proof: checking GUID buckets against cluster manager ${CM_HOST}:${CM_PORT}...${NC}"
 
