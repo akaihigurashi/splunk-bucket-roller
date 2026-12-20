@@ -1,16 +1,18 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.3.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.3.1 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
 #   C) replication proof (GUID buckets present on >= 2 indexers via cluster manager)
 # v1.3.0 adds non-interactive mode (--yes / --indexes) for the app's UI launcher
 # (bucket_roller_start custom search command) plus a whole-run lock file.
+# v1.3.1 fixes the REST search-job gate in rest_csv(): Splunk 9.4.x job JSON has
+# no isReady field — the wait loop now polls isDone/isFailed, which 9.4.x returns.
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 
 # Color definitions
 RED='\033[0;31m'
@@ -522,13 +524,24 @@ print_header() {
 # Feature B — eventcount parity via dbinspect over REST (localhost by default)
 # ----------------------------------------------------------------------------
 
+# json_field FIELD JSON — print the scalar value of "FIELD": ... from JSON text
+# (bare number or quoted string; empty when the key is absent). Search-job polling
+# must not assume jq; Splunk 9.4.x job JSON exposes isDone/isFailed/isFinalized/
+# dispatchState — there is NO isReady field on 9.4.x (lab-verified on 9.4.16:
+# zero occurrences in /services/search/jobs/<sid> responses).
+json_field() {
+    printf '%s' "$2" | tr ',' '\n' | grep -m1 "\"$1\"[[:space:]]*:" |
+        sed 's/^[^:]*:[[:space:]]*//' |
+        sed 's/^"\([^"]*\)".*/\1/; t; s/[,}[:space:]]*$//'
+}
+
 # rest_csv SPL host port user pass
 # Runs an async search job and prints the results as CSV (header + rows).
 # Returns non-zero on any failure; prints nothing on success-only path.
 rest_csv() {
     local spl="$1" host="$2" port="$3" user="$4" pass="$5"
     local base="https://${host}:${port}"
-    local resp sid is_ready tries=0
+    local resp sid tries=0
 
     command -v curl >/dev/null 2>&1 || { echo "rest: curl not available" >&2; return 1; }
 
@@ -548,18 +561,36 @@ rest_csv() {
         return 1
     fi
 
-    # Wait for the job to become ready. Worst case per try = curl (<=5s) + sleep 1;
-    # 30 tries -> bounded at ~180s per query (PRE runs before any mutation, so the
-    # budget must not stall the run excessively).
-    local ready_tries=30 ready_to=5
+    # Wait for the job to FINISH: poll isDone and bail out early on isFailed.
+    # 9.4.x returns JSON booleans ("isDone":true / "isFailed":false; older
+    # releases used 1/0 — accept both). (The pre-1.3.1 gate polled isReady,
+    # which 9.4.x does not have, so every query burned the full budget and
+    # returned ERROR. Note: isFinalized stays false even after
+    # dispatchState=DONE on 9.4.16 — the completion signal is isDone.)
+    # Budget: worst case per try = curl (<=5s) + sleep 1, 30 tries -> hard ceiling
+    # ~180s per query. In practice dbinspect jobs finish in <2s on the lab
+    # cluster, so a full verify typically completes in well under a minute; the
+    # ceiling only binds when the CM itself stops answering. The timeout message
+    # reports MEASURED elapsed time — the old "~180s" wording quoted the ceiling,
+    # not reality (measured: ~31s/pair when curl answers fast).
+    local ready_tries=30 ready_to=5 job_json is_done is_failed t0 elapsed
+    t0=$(date +%s)
     while :; do
-        is_ready=$(curl -sk --max-time "$ready_to" -u "${user}:${pass}" \
-            "${base}/services/search/jobs/${sid}?output_mode=json" 2>/dev/null \
-            | tr ',' '\n' | grep -m1 '"isReady"' | sed 's/.*"isReady"[^"]*"\([^"]*\)".*/\1/')
-        [[ "$is_ready" == "1" ]] && break
+        job_json=$(curl -sk --max-time "$ready_to" -u "${user}:${pass}" \
+            "${base}/services/search/jobs/${sid}?output_mode=json" 2>/dev/null)
+        is_done=$(json_field isDone "$job_json")
+        is_failed=$(json_field isFailed "$job_json")
+        if [[ "$is_failed" == "1" || "$is_failed" == "true" ]]; then
+            echo "rest: search job $sid failed (isFailed)" >&2
+            return 1
+        fi
+        if [[ "$is_done" == "1" || "$is_done" == "true" ]]; then
+            break
+        fi
         tries=$((tries + 1))
         if [[ $tries -gt $ready_tries ]]; then
-            echo "rest: search job $sid not ready within ~$(( (ready_to + 1) * ready_tries ))s" >&2
+            elapsed=$(( $(date +%s) - t0 ))
+            echo "rest: search job $sid not finished within ${elapsed}s (hard budget ~$(( (ready_to + 1) * ready_tries ))s)" >&2
             return 1
         fi
         sleep 1
@@ -778,11 +809,21 @@ run_replication_check() {
         spl="| dbinspect index=${idx} | table bucketId path splunk_server"
         out=$(rest_csv "$spl" "$CM_HOST" "$CM_PORT" "$CM_USER" "$CM_PASS")
         rc=$?
-        if [[ $rc -ne 0 || -z "$out" ]]; then
+        if [[ $rc -ne 0 ]]; then
             echo -e "${RED}Replication proof: dbinspect failed for index ${BOLD}${idx}${NC}${RED} on CM${NC}"
             printf '%s\t%s\t-\t-\t-\tERROR\n' "$idx" "$guid" >> "$REPLICATION_TSV"
             audit REPLICATION_CHECK "$idx" "guid=$guid ERROR dbinspect-failed"
             fail=$((fail + 1))
+            continue
+        fi
+        if [[ -z "$out" ]]; then
+            # Query SUCCEEDED with 0 rows: Splunk 9.4.x returns an empty CSV body
+            # (HTTP 200, 0 bytes) for e.g. internal indexes dbinspect cannot
+            # enumerate ("No matching fields exist"). That is "nothing to check",
+            # not a failure — pre-1.3.1 this conflated with rc!=0 and wrote a
+            # bogus ERROR row (lab: _internaldb/audit/defaultdb pairs).
+            echo -e "${YELLOW}Replication proof: dbinspect returned no rows for index ${BOLD}${idx}${NC}${YELLOW} on CM — nothing to check${NC}"
+            audit REPLICATION_CHECK "$idx" "guid=$guid no-rows-on-cm"
             continue
         fi
 

@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.3.1 — 2026-12-20
+
+**Replication proof now works on Splunk 9.4.x** — bug fix, no behaviour changes
+elsewhere (report file formats, audit schema, exit codes and flags all unchanged).
+
+### Fixed
+- **Replication proof (and eventcount queries) no longer hang and ERROR out on
+  Splunk 9.4.x.** The readiness gate inside `rest_csv()` waited for an `isReady`
+  field in the search-job JSON — a field Splunk 9.4.x does not return (lab-verified
+  on 9.4.16: zero occurrences; job JSON reports `isDone`/`isFailed`/`isFinalized`/
+  `dispatchState`). Every dbinspect query therefore burned its full readiness
+  budget and was recorded as ERROR ("not ready within ~180s"), breaking both
+  `--verify` mode and the replication proof at the end of real migration runs
+  (lab consequence: 12/12 (index, GUID) pairs ERROR, checked=0 pass=0 fail=12).
+  The gate now waits for `isDone` (9.4.x returns the JSON booleans `true`/`false`;
+  `1`/`0` from older releases also accepted), bails out early on `isFailed`, and
+  keeps the semantics "wait until the job finished, then read results". It covers
+  both callers (replication proof via the cluster manager; eventcount snapshots
+  via the local management endpoint), since both go through `rest_csv()`. Note:
+  `isFinalized` stays `false` even after `dispatchState=DONE` on 9.4.16, so
+  `isDone` — not `isFinalized` — is the completion signal.
+- **Empty dbinspect results no longer mislabelled ERROR.** For indexes the cluster
+  manager cannot enumerate (lab: `_internaldb`, `audit`, `defaultdb`), Splunk
+  9.4.x answers HTTP 200 with a 0-byte CSV body — a successful query with no
+  rows. The replication proof treated that like a query failure and wrote ERROR
+  rows; it now reports "no rows — nothing to check" (same semantics as the
+  existing no-GUID-buckets path, audit note `no-rows-on-cm`). Genuine query
+  failures still write ERROR. (Eventcount snapshots keep their conservative
+  PENDING-on-empty behaviour — unchanged on purpose.)
+- **Readiness budget made honest.** Per-query hard ceiling unchanged: 30 tries ×
+  (curl ≤5s + sleep 1) ≈ 180s worst case. Measured reality: dbinspect jobs finish
+  in <2s on the lab cluster, so a 12-pair verify typically completes in well under
+  a minute; the old timeout message quoted the ceiling ("~180s") while actual
+  consumption was ~31s/pair (fast curl + sleep). The message now reports MEASURED
+  elapsed time and labels the ceiling as a hard budget.
+
+### Provenance note (lab)
+The pre-fix replication TSV on the lab node (checked=3 pass=2 fail=1, written
+2026-12-20) was a **hand-made UI fixture, not the output of a real verify run**:
+the `isReady` gate could not have passed on 9.4.x (any real run ERRORs every
+pair, as the 2026-12-20 evening probe showed), the audit cadence (one
+REPLICATION_CHECK per ~2s) is incompatible with any per-query budget the gate
+imposes, and the report/audit files were regenerated hours after their embedded
+timestamps. No real replication verdict had ever been produced on this lab
+before 1.3.1.
+
+### House-rule sync
+VERSION bumped 1.3.0 → 1.3.1 in lockstep: `VERSION=` in `bin/bucket_roller.sh`,
+`[launcher] version` in `default/app.conf`, CSC `VERSION` in
+`bin/bucket_roller_start.py`, all five view footers + app nav comment.
+
 ## 1.3.0 — 2026-12-20
 
 **Start migration from the app UI** (CLI stays the fallback). The script gains a

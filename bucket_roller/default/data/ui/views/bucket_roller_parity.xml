@@ -84,7 +84,7 @@
           <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. No table rows yet? Run bucket_roller/bin/bucket_roller.sh as root on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.3.0 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.3.1 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

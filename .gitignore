@@ -1,1 +1,3 @@
 rehearsal-evidence/stale-prev-attempt/
+__pycache__/
+*.pyc

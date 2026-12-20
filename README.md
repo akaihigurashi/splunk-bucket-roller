@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.3.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback).
+**Version 1.3.1** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback).
 
 ## Purpose
 
@@ -29,7 +29,7 @@ bucket_roller/
 │       ├── bucket_roller_start_migration.js  # Start Migration view logic (v1.3.0)
 │       └── fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
-│   ├── app.conf          # [launcher] version = 1.3.0 (keep in sync with the script)
+│   ├── app.conf          # [launcher] version = 1.3.1 (keep in sync with the script)
 │   ├── commands.conf     # bucket_roller_start CSC registration (v1.3.0)
 │   ├── searchbnf.conf    # Search Assistant syntax for the CSC (v1.3.0)
 │   ├── data/ui/
@@ -237,7 +237,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh            # normal migration run (pro
 sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mode (unchanged)
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.3.0
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.3.1
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 

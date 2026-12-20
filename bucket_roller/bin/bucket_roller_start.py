@@ -40,7 +40,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 # Absolute paths — the app ships to /opt/splunk/etc/apps on every instance;
 # the CSC resolves its own location so a non-standard SPLUNK_HOME still works
