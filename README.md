@@ -243,3 +243,10 @@ For each migrated index, every GUID bucket (name ends `_<guid>`) is checked agai
 ## Dependencies
 
 bash, coreutils (find/mv/chown/date/sed/grep/awk), Splunk (`bin/splunk` via `su - splunk`), curl. Nothing else (no jq).
+
+## Legacy app archive
+
+The scrapped predecessor app (v3.x, pre-rebuild lineage) is archived under
+`archive/legacy-app-v3.2.2/`: source snapshot, full git history as a bundle
+(`git bundle verify history.bundle`), the build narrative (`audit-story.md`) and
+its rehearsal evidence. Kept for reference only — the shipped tool is v1.2.0+ at the repo root.
