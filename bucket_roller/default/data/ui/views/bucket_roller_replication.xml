@@ -1,0 +1,107 @@
+<form version="1.1" label="bucket_roller — Replication">
+  <label>bucket_roller — Replication</label>
+  <description>Replication proof: every GUID bucket checked against the cluster manager via dbinspect — present on at least two indexers? (bucket_roller:replication events in index=bucket_roller).</description>
+
+  <row>
+    <panel>
+      <html>
+        <style>
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/archivo-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/archivo-latin-500-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 600; src: url('/static/app/bucket_roller/fonts/archivo-latin-600-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 700; src: url('/static/app/bucket_roller/fonts/archivo-latin-700-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2'); }
+          .br { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; color: #1e0f1c; }
+          .br-band { background: #3a1030; color: #ffffff; border-radius: 16px; padding: 24px 32px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+          .br-wordmark { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 700; font-size: 26px; letter-spacing: -0.01em; color: #ffffff; }
+          .br-band-title { font-size: 14px; color: #cdb8c8; }
+          .br-h2 { font-weight: 600; font-size: 18px; color: #3a1030; margin: 24px 0 8px 0; }
+          .br-muted { color: #5f5360; font-size: 14px; }
+          .br-card { background: #ffffff; border: 1px solid #e3d8e0; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
+          .br-card p { margin: 6px 0; }
+          .br-foot { border-top: 1px solid #e3d8e0; margin-top: 24px; padding-top: 12px; color: #5f5360; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+          .br-foot .br-wordmark { font-size: 14px; color: #3a1030; }
+        </style>
+        <div class="br">
+          <div class="br-band">
+            <span class="br-wordmark">calaguard</span>
+            <span class="br-band-title">bucket_roller — customer proofs · replication</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <title>Summary — latest run</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:replication earliest=-30d@d
+| eval hdr_time=if(isnotnull(proof_ts),_time,null())
+| eventstats max(hdr_time) as latest_hdr
+| where isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300
+| stats count as rows, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(rp_pending_reason) as pending_reason
+| eval state=case(rows=0,"NO DATA",isnotnull(checked),if(failed&gt;0,"FAIL","PASS"),isnotnull(pending_reason),"PENDING",true(),"UNKNOWN")
+| eval detail=case(rows=0,"No replication proof ingested yet. To produce one: run bucket_roller/bin/bucket_roller.sh as root on this indexer with --cm-host/--cm-user/--cm-pass (cluster manager), or re-run just the check with --verify.",isnotnull(pending_reason),"Cluster manager issue when the proof ran: "+pending_reason,true(),checked+" GUID buckets checked via the cluster manager.")
+| eval checked_show=if(isnull(checked),"-",tostring(checked))
+| eval passed_show=if(isnull(passed),"-",tostring(passed))
+| eval failed_show=if(isnull(failed),"-",tostring(failed))
+| table state checked_show passed_show failed_show detail
+| rename state as state, checked_show as checked, passed_show as passed, failed_show as failed</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">5</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <title>Per-bucket verdicts — latest run</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:replication earliest=-30d@d
+| eval hdr_time=if(isnotnull(proof_ts),_time,null())
+| eventstats max(hdr_time) as latest_hdr
+| where isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300
+| eventstats latest(rp_pending_reason) as pend_reason
+| search rp_verdict=*
+| table rp_index rp_guid rp_bucketId rp_hosts rp_host_list rp_verdict
+| sort rp_index rp_bucketId
+| appendpipe [ stats count as c, latest(pend_reason) as pr | where c=0
+              | eval rp_index="-", rp_guid="-", rp_bucketId="-", rp_hosts="-", rp_host_list="-",
+                     rp_verdict=if(isnotnull(pr),"PENDING","NO DATA") ]
+| fields rp_index rp_guid rp_bucketId rp_hosts rp_host_list rp_verdict
+| rename rp_index as index, rp_guid as guid, rp_bucketId as bucketId, rp_hosts as hosts, rp_host_list as host_list, rp_verdict as verdict</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">50</option>
+        <format type="color">
+          <field>verdict</field>
+          <colorPalette type="map">{"PASS":"#1d7348","FAIL":"#d8232a","PENDING":"#5f5360","NO DATA":"#5f5360"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-muted">A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows.</div>
+          <div class="br-foot">
+            <span class="br-wordmark">calaguard</span>
+            <span>bucket_roller app v1.2.0 · information security from the Swiss Alps</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+</form>

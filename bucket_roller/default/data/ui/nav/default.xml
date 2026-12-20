@@ -1,0 +1,12 @@
+<!-- bucket_roller app navigation (v1.2.0).
+     Splunk 9.4 renders app navigation from default/data/ui/nav/default.xml
+     (see the search/launcher apps on any 9.x instance). The legacy INI
+     default.conf is ignored by the 9.4 UI: the app entry in the app menu
+     comes from [ui] is_visible in app.conf, while this file provides the
+     in-app view links. Keep both mechanisms in mind when nav "disappears". -->
+<nav>
+  <view name="bucket_roller_overview" default="true">Overview</view>
+  <view name="bucket_roller_movements">Movements</view>
+  <view name="bucket_roller_parity">Parity</view>
+  <view name="bucket_roller_replication">Replication</view>
+</nav>

@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.1.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof) and packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index.
+**Version 1.2.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — and now ships a **Calaguard-branded UI** that presents the three proofs from that index.
 
 ## Purpose
 
@@ -18,16 +18,21 @@ Version 1.0.0 adds, without changing that flow:
 - **Feature B — eventcount parity**: dbinspect snapshots before shutdown and after restart; PASS/FAIL comparison; exit code 2 on mismatch (after everything else completed).
 - **Feature C — replication proof**: verify every GUID bucket exists on ≥ 2 indexers via the cluster manager (`--verify` mode, plus an optional post-restart check during migration).
 
-## Splunk app packaging (v1.1.0)
+## Splunk app packaging (since v1.1.0)
 
 The repository root contains a standard Splunk app directory `bucket_roller/`:
 
 ```
 bucket_roller/
+├── appserver/
+│   └── static/fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
-│   ├── app.conf          # [launcher] version = 1.1.0 (keep in sync with the script)
+│   ├── app.conf          # [launcher] version = 1.2.0 (keep in sync with the script)
+│   ├── data/ui/
+│   │   ├── nav/default.conf            # app nav: Overview / Movements / Parity / Replication
+│   │   └── views/bucket_roller_*.xml   # the four Simple XML proof views
 │   ├── inputs.conf       # monitor inputs for the 5 log/report files -> index=bucket_roller
-│   ├── props.conf        # field extraction per sourcetype (REPORT wiring)
+│   ├── props.conf        # field extraction per sourcetype (REPORT wiring) + TSV _time guard
 │   ├── transforms.conf   # extraction regexes (PCRE)
 │   └── indexes.conf      # [bucket_roller] index stanza (standalone auto-creates)
 ├── bin/
@@ -119,6 +124,38 @@ index=bucket_roller sourcetype=bucket_roller:replication rp_verdict=*
 | table rp_index rp_bucketId rp_hosts rp_host_list rp_verdict
 ```
 
+## UI — customer proofs dashboard (v1.2.0)
+
+The app ships four Simple XML views (app nav → bucket_roller), all reading
+`index=bucket_roller` only, all scoped to the **latest run** (the newest `RUN` audit
+line defines the boundary; TSV snapshots are scoped by their newest header per side):
+
+| View | Shows |
+|---|---|
+| **Overview** (`bucket_roller_overview`) | Three verdict tiles for the latest run — MOVEMENTS (count of `COLD_TO_WARM` + `GUID_RENAME` audit events), PARITY (worst of the run's `PARITY` audit verdicts: PASS / PENDING / FAIL), REPLICATION (summary line: checked / pass / fail, or PENDING) — plus the latest-run table (start time, **tool version from the audit RUN line**, mode). |
+| **Movements** (`bucket_roller_movements`) | Every bucket movement of the latest run (`audit_iso`, action, target_index, detail), filterable by action and index. |
+| **Parity** (`bucket_roller_parity`) | Per-index PRE vs POST event counts + delta + verdict from the latest run's `bucket_roller:eventcount` rows (`ec_*` fields; PRE/POST told apart by `source`; `row_type` TOTAL/PENDING handled). A pending-aware **GRAND TOTAL** row compares only indexes numeric on both sides — the tool's own semantics. |
+| **Replication** (`bucket_roller_replication`) | Summary (checked / pass / fail from the `# summary` line, or the PENDING reason) + per-bucket `rp_verdict` table (index, guid, bucketId, hosts, host_list). |
+
+Design rules baked in:
+
+- **Honest empty states** — a proof with no data shows what is missing and exactly how
+  to produce it (run `bucket_roller/bin/bucket_roller.sh` as root on the indexer;
+  `--mgmt-user/--mgmt-pass` for parity, `--cm-host/--cm-user/--cm-pass` for
+  replication). Never a wall of zeros.
+- **Brand** — Calaguard tokens only: aubergine `#3a1030` header bands, snow ground,
+  granite `#1e0f1c`/`#5f5360` text, hairlines `#e3d8e0`, success green `#1d7348` for
+  PASS, Swiss red `#d8232a` reserved for FAIL verdicts, grey for PENDING. Archivo +
+  JetBrains Mono are embedded (`appserver/static/fonts/`, SIL OFL) with the brand's
+  system-stack fallback. Every view carries the lowercase `calaguard` wordmark footer
+  with the app version; the Overview additionally shows the tool version that produced
+  the latest run (from audit data — they can differ, and that is visible on purpose).
+- **Version visibility** — app version in every footer (`[launcher] version`, house-rule
+  sync with `VERSION=` in the script); running-version question answerable from the UI.
+
+The view SPLs are plain `index=bucket_roller` searches (no custom commands,
+`earliest=-30d@d`); the examples in "Proof searches" above are their cores.
+
 ## Usage
 
 The script ships inside the Splunk app at `bucket_roller/bin/bucket_roller.sh`
@@ -128,7 +165,7 @@ The script ships inside the Splunk app at `bucket_roller/bin/bucket_roller.sh`
 sudo ./bucket_roller/bin/bucket_roller.sh            # normal migration run (prompts as before)
 sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mode (unchanged)
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.1.0
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.2.0
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 

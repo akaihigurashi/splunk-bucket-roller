@@ -1,0 +1,93 @@
+<form version="1.1" label="bucket_roller — Parity">
+  <label>bucket_roller — Parity</label>
+  <description>Eventcount parity proof: per-index PRE vs POST event counts from the latest run's dbinspect snapshots (bucket_roller:eventcount events in index=bucket_roller).</description>
+
+  <row>
+    <panel>
+      <html>
+        <style>
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/archivo-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/archivo-latin-500-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 600; src: url('/static/app/bucket_roller/fonts/archivo-latin-600-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 700; src: url('/static/app/bucket_roller/fonts/archivo-latin-700-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2'); }
+          .br { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; color: #1e0f1c; }
+          .br-band { background: #3a1030; color: #ffffff; border-radius: 16px; padding: 24px 32px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+          .br-wordmark { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 700; font-size: 26px; letter-spacing: -0.01em; color: #ffffff; }
+          .br-band-title { font-size: 14px; color: #cdb8c8; }
+          .br-h2 { font-weight: 600; font-size: 18px; color: #3a1030; margin: 24px 0 8px 0; }
+          .br-muted { color: #5f5360; font-size: 14px; }
+          .br-card { background: #ffffff; border: 1px solid #e3d8e0; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
+          .br-card p { margin: 6px 0; }
+          .br-foot { border-top: 1px solid #e3d8e0; margin-top: 24px; padding-top: 12px; color: #5f5360; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+          .br-foot .br-wordmark { font-size: 14px; color: #3a1030; }
+        </style>
+        <div class="br">
+          <div class="br-band">
+            <span class="br-wordmark">calaguard</span>
+            <span class="br-band-title">bucket_roller — customer proofs · eventcount parity</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <title>Per-index event counts — latest run (PRE vs POST)</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:eventcount earliest=-30d@d
+| eval side=if(match(source,"_pre\.tsv$"),"PRE","POST")
+| eval hdr_time=if(isnotnull(snapshot_ts),_time,null())
+| eventstats max(eval(if(side=="PRE",hdr_time,null()))) as pre_hdr, max(eval(if(side=="POST",hdr_time,null()))) as post_hdr
+| where (side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300) OR (side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300)
+| eval n=tonumber(ec_eventCount)
+| eval pre=if(side=="PRE" AND isnotnull(n),n,null())
+| eval post=if(side=="POST" AND isnotnull(n),n,null())
+| stats sum(pre) as pre_total, sum(post) as post_total by ec_index
+| where ec_index!="PENDING" AND ec_index!="TOTAL" AND isnotnull(ec_index)
+| eval comparable=if(isnotnull(pre_total) AND isnotnull(post_total),1,0)
+| eval verdict=case(comparable=0,"PENDING",pre_total=post_total,"PASS",true(),"FAIL")
+| eval delta=if(comparable=1,post_total-pre_total,null())
+| eval pre_show=if(isnull(pre_total),"—",tostring(pre_total))
+| eval post_show=if(isnull(post_total),"—",tostring(post_total))
+| eval delta_show=if(isnull(delta),"—",tostring(delta))
+| eval sort_key=1, index_label=ec_index
+| appendpipe [ stats count as c, sum(comparable) as comp_n, sum(eval(if(comparable=1,pre_total,0))) as comp_pre, sum(eval(if(comparable=1,post_total,0))) as comp_post
+              | eval any_pending=if(comp_n&lt;c,"yes","no")
+              | eval g_verdict=case(c=0,"NO DATA",comp_n=0,"PENDING",comp_pre=comp_post,if(any_pending="yes","PASS (partial)","PASS"),true(),"FAIL")
+              | eval g_pre=tostring(comp_pre), g_post=tostring(comp_post), g_delta=tostring(comp_post-comp_pre)
+              | eval index_label="GRAND TOTAL", pre_show=g_pre, post_show=g_post, delta_show=g_delta, verdict=g_verdict, sort_key=999
+              | fields index_label pre_show post_show delta_show verdict sort_key ]
+| sort sort_key, index_label
+| fields index_label pre_show post_show delta_show verdict
+| rename index_label as "Index"</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">50</option>
+        <format type="color">
+          <field>verdict</field>
+          <colorPalette type="map">{"PASS":"#1d7348","PASS (partial)":"#1d7348","FAIL":"#d8232a","PENDING":"#5f5360","NO DATA":"#5f5360"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. No table rows yet? Run bucket_roller/bin/bucket_roller.sh as root on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
+          <div class="br-foot">
+            <span class="br-wordmark">calaguard</span>
+            <span>bucket_roller app v1.2.0 · information security from the Swiss Alps</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+</form>

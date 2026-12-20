@@ -1,0 +1,143 @@
+<form version="1.1" label="bucket_roller — Overview">
+  <label>bucket_roller — Overview</label>
+  <description>Calaguard bucket_roller proof dashboard — landing. Three verdict tiles for the latest run (movements, eventcount parity, replication), all sourced from index=bucket_roller.</description>
+
+  <row>
+    <panel>
+      <html>
+        <style>
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/archivo-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/archivo-latin-500-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 600; src: url('/static/app/bucket_roller/fonts/archivo-latin-600-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 700; src: url('/static/app/bucket_roller/fonts/archivo-latin-700-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2'); }
+          .br { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; color: #1e0f1c; }
+          .br-band { background: #3a1030; color: #ffffff; border-radius: 16px; padding: 24px 32px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+          .br-wordmark { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 700; font-size: 26px; letter-spacing: -0.01em; color: #ffffff; }
+          .br-band-title { font-size: 14px; color: #cdb8c8; }
+          .br-h2 { font-weight: 600; font-size: 18px; color: #3a1030; margin: 24px 0 8px 0; }
+          .br-muted { color: #5f5360; font-size: 14px; }
+          .br-card { background: #ffffff; border: 1px solid #e3d8e0; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
+          .br-card p { margin: 6px 0; }
+          .br-foot { border-top: 1px solid #e3d8e0; margin-top: 24px; padding-top: 12px; color: #5f5360; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+          .br-foot .br-wordmark { font-size: 14px; color: #3a1030; }
+        </style>
+        <div class="br">
+          <div class="br-band">
+            <span class="br-wordmark">calaguard</span>
+            <span class="br-band-title">bucket_roller — customer proofs · overview</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <title>Movements (latest run)</title>
+      <single>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| where isnotnull(run_epoch) AND epoch&gt;=run_epoch
+| eval is_mov=if(action=="COLD_TO_WARM" OR action=="GUID_RENAME",1,0)
+| stats sum(is_mov) as movements, latest(run_epoch) as re
+| eval movements=if(isnull(re),"NO DATA",tostring(movements))
+| fields movements</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Parity (latest run)</title>
+      <single>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| where isnotnull(run_epoch) AND epoch&gt;=run_epoch AND action="PARITY"
+| eval verdict=case(match(detail,"FAIL"),"FAIL",match(detail,"PENDING"),"PENDING",match(detail,"PASS"),"PASS",true(),"UNKNOWN")
+| stats count as n, min(eval(if(verdict=="FAIL",1,if(verdict=="PENDING",2,if(verdict=="PASS",3,4))))) as worst, latest(run_epoch) as re
+| eval parity=case(isnull(re),"NO DATA",n=0,"NO DATA",worst=1,"FAIL",worst=2,"PENDING",worst=3,"PASS",true(),"UNKNOWN")
+| fields parity</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Replication (latest run)</title>
+      <single>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| where isnotnull(run_epoch) AND epoch&gt;=run_epoch AND action="REPLICATION"
+| rex field=detail "^checked=(?&lt;rp_checked&gt;\d+)\s+pass=(?&lt;rp_pass&gt;\d+)\s+fail=(?&lt;rp_fail&gt;\d+)$"
+| stats count as n, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(run_epoch) as re
+| eval replication=case(isnull(re),"NO DATA",isnull(checked),"PENDING (no summary line)",failed&gt;0,"FAIL "+failed+" of "+checked,passed=checked,"PASS "+passed+"/"+checked,true(),passed+"/"+checked+" pass")
+| fields replication</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+      </single>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br"><div class="br-h2">Displayed run</div>
+        <div class="br-muted">The three tiles above summarize this run only — run boundary = the most recent RUN line in the audit log. The run identifier below removes any ambiguity about which run is displayed. The tool version comes from the audit data (the version that actually ran), not from this app.</div></div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <title>Displayed run — latest RUN line</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:audit action=RUN earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| sort - epoch
+| head 1
+| eval run_started=strftime(epoch,"%Y-%m-%d %H:%M:%S")
+| rex field=detail "version=(?&lt;tool_version&gt;[^ ]+) mode=(?&lt;mode&gt;[^ ]+)"
+| table run_started tool_version mode epoch
+| rename epoch as run_epoch
+| appendpipe [ stats count | where count=0 | eval run_started="NO RUN DATA", tool_version="-", mode="-", run_epoch="-" ]</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">5</option>
+      </table>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-h2">The three proofs</div>
+          <div class="br-card">
+            <p><strong>Movements</strong> — every bucket moved or renamed in the latest run, from the audit log.</p>
+            <p><strong>Parity</strong> — event counts per index before vs. after the run (dbinspect snapshots).</p>
+            <p><strong>Replication</strong> — every GUID bucket present on at least two indexers (cluster-manager check).</p>
+          </div>
+          <div class="br-foot">
+            <span class="br-wordmark">calaguard</span>
+            <span>bucket_roller app v1.2.0 · information security from the Swiss Alps</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+</form>

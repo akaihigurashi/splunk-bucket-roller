@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.2.0 — 2026-12-20
+
+Customer-proof **UI**: four Simple XML views (Overview, Movements, Parity, Replication) in
+the app's nav, branded with the Calaguard kit, all sourced from `index=bucket_roller`.
+No changes to the migration flow, prompts, flags or report file formats (`bash -n` clean;
+shellcheck output identical to 1.1.0 baseline).
+
+### Added
+- **UI** — `default/data/ui/views/`: `bucket_roller_overview` (three latest-run verdict
+  tiles — movements count, parity PASS/FAIL/PENDING, replication summary — plus the
+  latest-run summary table with the tool version from the audit RUN line),
+  `bucket_roller_movements` (audit COLD_TO_WARM/GUID_RENAME table, filterable by action
+  and target_index), `bucket_roller_parity` (per-index PRE vs POST counts + delta +
+  verdict from the eventcount snapshots, pending-aware GRAND TOTAL row mirroring the
+  tool's own comparison), `bucket_roller_replication` (per-bucket rp_verdict table +
+  checked/pass/fail summary). App nav in `default/data/ui/nav/default.xml` (the XML
+  `<nav><view>` pattern Splunk 9.4 renders; the legacy INI `default.conf` parses but
+  renders no in-app view links on 9.4 — verified live on p1); `[ui] is_visible = true`.
+- **Brand** — Calaguard tokens only (aubergine `#3a1030` bands, snow ground, granite
+  text, success `#1d7348` PASS, Swiss red `#d8232a` reserved for FAIL verdicts, grey
+  PENDING). Archivo + JetBrains Mono embedded from `appserver/static/fonts/` (SIL OFL,
+  LICENSE shipped) with the brand's system-stack fallback. `calaguard` wordmark footer
+  with the app version on every view.
+- **Honest empty states** — every proof panel explains what is missing and exactly how
+  to produce it (run `bucket_roller/bin/bucket_roller.sh` as root; `--mgmt-*` for
+  parity, `--cm-*` for replication). Never a wall of zeros.
+- **Latest-run scoping** — all searches bound to the most recent RUN line in the audit
+  log (audit events by `audit_epoch`; TSV snapshots by the newest header's ingestion
+  time per side, ±300 s), so stale runs and historical report files never leak into a
+  proof. `earliest=-30d@d` keeps it index-time cheap; no custom commands.
+
+### Fixed
+- **TSV `_time` guard (props.conf)** — Splunk's default parsing treats an epoch-looking
+  number anywhere in a line as a UNIX timestamp; real dbinspect bucketIds are bare
+  epoch-style numbers (`1734567890.12345`), so eventcount/replication data rows landed
+  with `_time` years off (lab proof: bucketId `1765600123.456789` → `_time` 2025-12-13)
+  and were invisible to recent-window searches — the parity/replication views would have
+  shown false empty states. Both TSV sourcetypes now pin a never-matching `TIME_PREFIX`
+  (`^$`), forcing ingestion-time `_time` for every row; real times stay in the extracted
+  `snapshot_ts` / `proof_ts` fields. Audit + main-log parsing unchanged.
+- **In-app navigation (post-review fix round)** — nav converted from the legacy INI
+  `default.conf` to `default.xml`: on Splunk 9.4 the INI file is tolerated but renders
+  no in-app view links at all (verified live on p1: app-menu entry present, nav menu
+  empty); the XML `<nav><view>` pattern (as shipped by the search/launcher apps)
+  renders all four views. Overview: the run-identification table under the tiles is
+  now titled "Displayed run — latest RUN line" and carries a `run_epoch` column, so
+  the run the three tiles summarize is unambiguous.
+
+### Changed
+- **VERSION bumped 1.1.0 → 1.2.0** (`VERSION=` in `bin/bucket_roller.sh`, mirrored as
+  `[launcher] version = 1.2.0` in `default/app.conf` — house-rule sync). The version is
+  visible in every UI footer and in the Overview latest-run panel (tool version from
+  audit data). README gained a UI section.
+
 ## 1.1.0 — 2026-12-18
 
 Splunk app packaging + log ingestion into the `bucket_roller` index. No changes to

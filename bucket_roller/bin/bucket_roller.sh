@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.1.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.2.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -8,7 +8,7 @@
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 # Color definitions
 RED='\033[0;31m'
