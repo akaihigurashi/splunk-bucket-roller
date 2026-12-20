@@ -37,6 +37,14 @@ elsewhere (report file formats, audit schema, exit codes and flags all unchanged
   minute; the old message quoted the ceiling ("~180s") while actual consumption was
   ~31s/pair (fast curl + sleep). The message reports MEASURED elapsed time next to
   the ceiling.
+- **Start Migration view's JavaScript now loads and runs on Splunk 9.4.x.**
+  The view's root was a `<form>`; on 9.4.x the `script=` wiring on a form root
+  (without a `<fieldset>`) is ignored — the JS asset is fetched but never
+  executed, so the view stayed at its static defaults and the migration CTA
+  could not dispatch. The root is now a `<dashboard>` (the view has no inputs),
+  so the documented `script=` mechanism is honoured and the view initialises.
+  Found by browser clicktest on the lab node (p1, Splunk 9.4.16), 2026-12-20;
+  live re-verification pending.
 
 ### Provenance note (lab)
 The pre-fix replication TSV on the lab node (checked=3 pass=2 fail=1, written

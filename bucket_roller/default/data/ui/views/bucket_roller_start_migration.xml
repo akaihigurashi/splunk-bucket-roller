@@ -1,20 +1,32 @@
-<form version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration.js">
+<dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration.js">
   <label>bucket_roller — Start Migration</label>
   <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the bucket_roller_start custom command, which validates, refuses on lock/sudo problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
 
   <!--
-    WHY THIS VIEW LOOKS THE WAY IT DOES (all lab-verified on this product's
-    legacy line, Splunk 9.2.1, and re-verified for 9.4 in v1.2.0):
+    WHY THIS VIEW LOOKS THE WAY IT DOES:
     - Inline <script> in <html> panels is stripped by the sanitizer; custom JS
-      loads via the documented root-element `script=` attribute (Simple XML
-      Reference: "comma-separated list of custom .js files ... in
-      appserver/static"). See appserver/static/bucket_roller_start_migration.js
-      for the REST/CSRF citations (servicesNS/nobody shared-app namespace,
-      POST search/jobs -> sid -> dispatchState -> results).
+      loads via the root-element `script=` attribute (Splunk 9.4 Simple XML
+      Reference lists `script` for dashboard roots — "comma-separated list of
+      custom .js files ... in appserver/static"). See
+      appserver/static/bucket_roller_start_migration.js for the REST/CSRF
+      citations (servicesNS/nobody shared-app namespace, POST search/jobs ->
+      sid -> dispatchState -> results).
+    - ROOT IS <dashboard>, NOT <form> (corrected 2026-12-20; lab finding on
+      p1, Splunk 9.4.16): a <form> root WITHOUT a <fieldset> had the JS asset
+      XHR-preloaded (HTTP 200, text/javascript) but never executed — no
+      <script> tag injected, view JS init never ran. The dashboard root is
+      the fix (live re-verification pending). This view has no inputs — the
+      candidate list is JS-generated DOM, the timeline is a plain table panel
+      — so dashboard semantics are correct. Provenance correction: an earlier
+      note here implied script= loading was legacy-proven; that was false —
+      the legacy archive tree (archive/legacy-app-v3.2.2/source) contains
+      ZERO `script=` usages. The documented mechanism + this lab finding are
+      the true provenance. What IS legacy-proven and stays true: static anchors
+      in <html> panels are clickable (probe evidence), and the run's
+      detached-spawn / restart-survival design (README).
     - The CTA is a real <button> driven by that JS; if JS never runs, the list
       area says so honestly and the SPL fallback anchor below performs the
-      exact same action (static anchors in <html> panels are clickable —
-      legacy probe evidence).
+      exact same action.
     - Brand: ONE accent-red CTA per view (#d8232a); warnings are icon+word,
       never red alone; calm, precise voice.
   -->
@@ -142,4 +154,4 @@
       </html>
     </panel>
   </row>
-</form>
+</dashboard>
