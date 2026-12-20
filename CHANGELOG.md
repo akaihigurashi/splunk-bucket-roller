@@ -60,6 +60,13 @@ elsewhere (report file formats, audit schema, exit codes and flags all unchanged
   honest stderr error and exit 2, pointing at `--indexes` / `--yes`. The
   `--yes` and `--indexes` paths (and the CSC launcher, which always passes
   both) are unchanged; interactive TTY runs are unchanged.
+- **Start Migration view's JS no longer misreads Splunk 9.4's job-creation
+  response.** POST `/search/jobs` returns `text/xml` by default even when the
+  request accepts JSON, so the view falsely reported "session expired" and the
+  candidate list never loaded. Fixed by requesting `output_mode=json`
+  explicitly on the POST. Lab-proven on p1 (Splunk 9.4.16) by browser
+  clicktest: the job was created (201 + sid in `location`) — only the content
+  type was misread.
 
 ### Provenance note (lab)
 The pre-fix replication TSV on the lab node (checked=3 pass=2 fail=1, written

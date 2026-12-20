@@ -175,6 +175,7 @@
        Form-encoded body + the lab-proved XHR CSRF headers. */
     var body = new URLSearchParams();
     body.append("search", spl);
+    body.append("output_mode", "json"); // Splunk 9.4 defaults to text/xml; request JSON explicitly (lab-proven p1)
     var h = csrfHeaders();
     h["Content-Type"] = "application/x-www-form-urlencoded";
     h["Accept"] = "application/json";
