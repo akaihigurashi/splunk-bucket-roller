@@ -45,6 +45,13 @@ elsewhere (report file formats, audit schema, exit codes and flags all unchanged
   so the documented `script=` mechanism is honoured and the view initialises.
   Found by browser clicktest on the lab node (p1, Splunk 9.4.16), 2026-12-20;
   live re-verification pending.
+- **Start Migration view's JavaScript had a syntax error and never ran at all.**
+  The candidate-row builder in `renderList` was missing a `+` operator between
+  `esc(name)` and the string literal that follows it, so the entire view script
+  was unparseable (V8: `SyntaxError: Unexpected string`) and none of its code
+  executed on Splunk 9.4.x. Found via browser clicktest on the lab node (p1,
+  9.4.16) by parse bisect; fixed by inserting the missing operator. Pure syntax
+  fix — no behaviour change once the script parses.
 
 ### Provenance note (lab)
 The pre-fix replication TSV on the lab node (checked=3 pass=2 fail=1, written

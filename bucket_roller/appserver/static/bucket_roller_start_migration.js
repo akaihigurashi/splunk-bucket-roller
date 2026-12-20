@@ -127,7 +127,7 @@
       var name = rows[i].index;
       var n = rows[i].legacy_buckets;
       html += '<label class="br-idxrow">' +
-        '<input type="checkbox" class="br-idxcheck" value="' + esc(name) '" />' +
+        '<input type="checkbox" class="br-idxcheck" value="' + esc(name) + '" />' +
         '<span class="br-mono">' + esc(name) + "</span>" +
         '<span class="br-count">' + esc(n) + (n === 1 ? " legacy bucket" : " legacy buckets") + "</span>" +
         "</label>";
