@@ -567,12 +567,15 @@ rest_csv() {
     # which 9.4.x does not have, so every query burned the full budget and
     # returned ERROR. Note: isFinalized stays false even after
     # dispatchState=DONE on 9.4.16 — the completion signal is isDone.)
-    # Budget: worst case per try = curl (<=5s) + sleep 1, 30 tries -> hard ceiling
-    # ~180s per query. In practice dbinspect jobs finish in <2s on the lab
+    # Budget: the loop polls at most ready_tries+1 = 31 times (ready_tries 1s
+    # sleeps between polls). Worst case per poll = curl hitting its 5s max-time,
+    # so the hard ceiling per query = 31*5s curl + 30*1s sleep = ~185s — exactly
+    # what the timeout message spells out (the pre-round-2 formula said ~180s,
+    # off by the 31st poll). In practice dbinspect jobs finish in <2s on the lab
     # cluster, so a full verify typically completes in well under a minute; the
     # ceiling only binds when the CM itself stops answering. The timeout message
-    # reports MEASURED elapsed time — the old "~180s" wording quoted the ceiling,
-    # not reality (measured: ~31s/pair when curl answers fast).
+    # reports MEASURED elapsed time next to the ceiling (measured: ~31s/pair when
+    # curl answers fast — 31 fast polls dominated by the 1s sleeps).
     local ready_tries=30 ready_to=5 job_json is_done is_failed t0 elapsed
     t0=$(date +%s)
     while :; do
@@ -590,7 +593,7 @@ rest_csv() {
         tries=$((tries + 1))
         if [[ $tries -gt $ready_tries ]]; then
             elapsed=$(( $(date +%s) - t0 ))
-            echo "rest: search job $sid not finished within ${elapsed}s (hard budget ~$(( (ready_to + 1) * ready_tries ))s)" >&2
+            echo "rest: search job $sid not finished within ${elapsed}s (hard budget ~$(( (ready_tries + 1) * ready_to + ready_tries ))s)" >&2
             return 1
         fi
         sleep 1

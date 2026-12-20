@@ -29,12 +29,14 @@ elsewhere (report file formats, audit schema, exit codes and flags all unchanged
   existing no-GUID-buckets path, audit note `no-rows-on-cm`). Genuine query
   failures still write ERROR. (Eventcount snapshots keep their conservative
   PENDING-on-empty behaviour — unchanged on purpose.)
-- **Readiness budget made honest.** Per-query hard ceiling unchanged: 30 tries ×
-  (curl ≤5s + sleep 1) ≈ 180s worst case. Measured reality: dbinspect jobs finish
-  in <2s on the lab cluster, so a 12-pair verify typically completes in well under
-  a minute; the old timeout message quoted the ceiling ("~180s") while actual
-  consumption was ~31s/pair (fast curl + sleep). The message now reports MEASURED
-  elapsed time and labels the ceiling as a hard budget.
+- **Readiness budget made honest.** The gate polls at most 31 times with 1s sleeps
+  between polls; worst case per poll is curl's 5s max-time, so the hard ceiling per
+  query is ~185s — the timeout message now spells that out exactly (the old formula
+  said ~180s, off by the 31st poll). Measured reality: dbinspect jobs finish in <2s
+  on the lab cluster, so a 12-pair verify typically completes in well under a
+  minute; the old message quoted the ceiling ("~180s") while actual consumption was
+  ~31s/pair (fast curl + sleep). The message reports MEASURED elapsed time next to
+  the ceiling.
 
 ### Provenance note (lab)
 The pre-fix replication TSV on the lab node (checked=3 pass=2 fail=1, written
