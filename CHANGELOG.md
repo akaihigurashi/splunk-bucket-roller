@@ -73,6 +73,12 @@ elsewhere (report file formats, audit schema, exit codes and flags all unchanged
   had already finished read as "not done" and the candidate list falsely timed
   out after ~12 s. The poll now accepts both shapes. Lab-proven on p1
   (Splunk 9.4.16) by browser clicktest + REST probe.
+- **Start Migration view's search-job polling gave up too early.** The view's
+  job poller quit after ~12 s, but the candidate dbinspect query legitimately
+  runs longer on real instances — lab-proven on p1 (Splunk 9.4.16): the job
+  finished DONE with the correct results just after the JS quit, so the view
+  never rendered candidates. The budget is raised to ~60 s (119 × 500 ms
+  polls); the honest timeout message is unchanged in shape, only the figure.
 
 ### Provenance note (lab)
 The pre-fix replication TSV on the lab node (checked=3 pass=2 fail=1, written

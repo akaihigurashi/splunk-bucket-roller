@@ -151,7 +151,7 @@
         var arr = j && (j.entry || j.entries);
         var st = arr && arr[0] && arr[0].content ? arr[0].content.dispatchState : null;
         if (st === "DONE") { done(); return; }
-        if (tries++ > 24) { fail("search job " + sid + " did not finish within ~12 s"); return; }
+        if (tries++ > 119) { fail("search job " + sid + " did not finish within ~60 s"); return; }
         window.setTimeout(poll, 500);
       });
     })();
