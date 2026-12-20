@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.2.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — and now ships a **Calaguard-branded UI** that presents the three proofs from that index.
+**Version 1.3.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback).
 
 ## Purpose
 
@@ -25,18 +25,23 @@ The repository root contains a standard Splunk app directory `bucket_roller/`:
 ```
 bucket_roller/
 ├── appserver/
-│   └── static/fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
+│   └── static/
+│       ├── bucket_roller_start_migration.js  # Start Migration view logic (v1.3.0)
+│       └── fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
-│   ├── app.conf          # [launcher] version = 1.2.0 (keep in sync with the script)
+│   ├── app.conf          # [launcher] version = 1.3.0 (keep in sync with the script)
+│   ├── commands.conf     # bucket_roller_start CSC registration (v1.3.0)
+│   ├── searchbnf.conf    # Search Assistant syntax for the CSC (v1.3.0)
 │   ├── data/ui/
-│   │   ├── nav/default.conf            # app nav: Overview / Movements / Parity / Replication
-│   │   └── views/bucket_roller_*.xml   # the four Simple XML proof views
+│   │   ├── nav/default.xml            # app nav: Overview / Start Migration / Movements / Parity / Replication
+│   │   └── views/bucket_roller_*.xml   # the five Simple XML views (4 proofs + start migration)
 │   ├── inputs.conf       # monitor inputs for the 5 log/report files -> index=bucket_roller
 │   ├── props.conf        # field extraction per sourcetype (REPORT wiring) + TSV _time guard
 │   ├── transforms.conf   # extraction regexes (PCRE)
 │   └── indexes.conf      # [bucket_roller] index stanza (standalone auto-creates)
 ├── bin/
-│   └── bucket_roller.sh  # the tool itself (executable; run as root)
+│   ├── bucket_roller.sh       # the tool itself (executable; run as root)
+│   └── bucket_roller_start.py # CSC launcher for the UI (v1.3.0; runs as splunk, sudo -n spawn)
 └── metadata/
     └── default.meta      # object ACLs (house rule: every app ships one)
 ```
@@ -154,7 +159,73 @@ Design rules baked in:
   sync with `VERSION=` in the script); running-version question answerable from the UI.
 
 The view SPLs are plain `index=bucket_roller` searches (no custom commands,
-`earliest=-30d@d`); the examples in "Proof searches" above are their cores.
+`earliest=-30d@d`); the examples in "Proof searches" above are their cores. The v1.3.0
+**Start Migration** view is the app's one action view (custom command + live timeline) —
+see the next section.
+
+## Start migration from the UI (v1.3.0)
+
+The app nav carries a fifth view, **Start Migration** (`bucket_roller_start_migration`):
+a per-index checkbox multi-select populated from a local `| dbinspect` search (distinct
+indexes minus the always-exclude set; the count per index is the legacy-bucket directories
+— `db_*`/`rb_*`/`tb_*` **without** a GUID suffix — that is what a run would touch, so you
+can stage the migration per index instead of all at once), ONE red CTA, and a live audit
+timeline of the latest run below (auto-refresh 30 s; honest empty states: "no run yet" /
+actions appear as they happen — never a wall of zeros).
+
+How it works:
+
+- The CTA dispatches the app's custom search command **`bucket_roller_start`**
+  (`default/commands.conf` → `bin/bucket_roller_start.py`, executed by splunkd as the
+  `splunk` user) over same-origin Splunk REST:
+  `POST /en-US/splunkd/__raw/servicesNS/nobody/bucket_roller/search/jobs`
+  (`nobody` = the documented shared-app namespace; poll `dispatchState`, read `results`).
+- The CSC validates the index names (same allowlist as the script), **refuses** when
+  another run holds the lock or a prerequisite is missing, then spawns the run detached:
+  `setsid + nohup + sudo -n <app>/bin/bucket_roller.sh --yes --indexes <csv>
+  </dev/null >>/var/log/bucket_roller_launcher.log 2>&1 &`
+- The CSC returns ONE honest status line (`launched: …` / `refused: …`), which the view
+  displays. There is no mock data anywhere; if JavaScript cannot run in the view, an SPL
+  fallback anchor performs the exact same action.
+
+### Prerequisites (one-time, per instance)
+
+1. **sudoers** — the `splunk` user must run the script as root without a password.
+   Add this exact line via `visudo` (or a file in `/etc/sudoers.d/`):
+
+   ```
+   splunk ALL=(root) NOPASSWD: /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh
+   ```
+
+2. **Launcher log** — the detached run's console output is appended to
+   `/var/log/bucket_roller_launcher.log`, OUTSIDE the app dir (house lesson: runtime
+   files under `etc/apps` are wiped on redeploy). The splunk user must be able to append
+   to it; create it once:
+
+   ```
+   sudo touch /var/log/bucket_roller_launcher.log && sudo chmod 0666 /var/log/bucket_roller_launcher.log
+   ```
+
+If either prerequisite is missing the CSC refuses with the exact reason — including the
+sudoers line needed — never silently.
+
+### Safety notes
+
+- **The script STOPS Splunk mid-run** (GUID-rename phase) and starts it again. The
+  detached spawn is designed to survive that window: a lab rehearsal on this product's
+  legacy line proved a UI-launched run survived the 42 s splunkd-down window.
+  **Inference, not yet live-verified for this app:** whether the detached child also
+  survives systemd-cgroup teardown when splunkd itself is restarted under systemd —
+  verify on your install before relying on it there.
+- **One run at a time.** The script holds a whole-run lock (`flock` on
+  `/var/log/bucket_roller.lock`, override `BUCKET_ROLLER_LOCK`) for its entire run; the
+  CSC tests the same lock and refuses a second start. Overlapping starts are impossible:
+  the script's own `flock -n` is the authority (a lost race exits 1 into the launcher log).
+- **The CLI remains the fallback.** Everything the UI does is available from the shell:
+  `sudo /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh --yes --indexes web,os`
+  is the exact command the launcher spawns.
+- Take a backup or snapshot first if the instance holds data you cannot recreate —
+  bucket-directory renames have no built-in undo.
 
 ## Usage
 
@@ -165,7 +236,8 @@ The script ships inside the Splunk app at `bucket_roller/bin/bucket_roller.sh`
 sudo ./bucket_roller/bin/bucket_roller.sh            # normal migration run (prompts as before)
 sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mode (unchanged)
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.2.0
+sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.3.0
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 
@@ -174,6 +246,8 @@ sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication p
 | Flag | Env fallback | Meaning |
 |---|---|---|
 | `-m`, `--multi` | — | process multiple indexes |
+| `--yes` | — | non-interactive: auto-confirm the "Type yes" prompt (v1.3.0) |
+| `--indexes a,b,c` / `--index a` | — | non-interactive: process exactly these indexes — comma-separated and/or repeatable (v1.3.0). Every name is validated (`^[A-Za-z0-9_.-]+$`, no leading underscore, never an always-exclude index); invalid → exit 1 before anything is touched. Skips the interactive selection loop |
 | `--verify` | — | replication-proof mode (no migration, no prompts) |
 | `--mgmt-user USER` / `--mgmt-pass PASS` | `SPLUNK_MGMT_USER` / `SPLUNK_MGMT_PASS` | credentials for local dbinspect REST (Feature B). Never hardcoded; without them Feature B writes PENDING snapshots and the migration proceeds |
 | `--cm-host HOST` | `CM_HOST` | cluster-manager / search-head host for Feature C |
@@ -192,6 +266,7 @@ Flags accept `--flag value` and `--flag=value` forms. Passwords starting with `-
 | `BUCKET_ROLLER_LOG_DIR` | `/var/log` (base directory for all reports) |
 | `BUCKET_ROLLER_LOG` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller.log` |
 | `BUCKET_ROLLER_AUDIT_LOG` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller_audit.log` |
+| `BUCKET_ROLLER_LOCK` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller.lock` (whole-run flock; v1.3.0) |
 | `SPLUNK_MGMT_HOST` / `SPLUNK_MGMT_PORT` | `localhost` / `8089` (Feature B endpoint) |
 
 ## The three proofs
@@ -237,16 +312,16 @@ For each migrated index, every GUID bucket (name ends `_<guid>`) is checked agai
 | Code | Meaning |
 |---|---|
 | 0 | success (also: no indexes selected, `--verify` with nothing to check) |
-| 1 | error (not root, unwritable log, bad option, unknown GUID, aborted at prompt, `--verify` failure/PENDING) |
+| 1 | error (not root, unwritable log, bad option, unknown GUID, aborted at prompt, invalid `--indexes` name, another run holding the lock, `--verify` failure/PENDING) |
 | 2 | eventcount parity FAIL — migration completed, report files written |
 
 ## Dependencies
 
-bash, coreutils (find/mv/chown/date/sed/grep/awk), Splunk (`bin/splunk` via `su - splunk`), curl. Nothing else (no jq).
+bash, coreutils (find/mv/chown/date/sed/grep/awk), `flock` (util-linux — the whole-run lock, v1.3.0), Splunk (`bin/splunk` via `su - splunk`), curl. Nothing else (no jq). The CSC launcher (`bin/bucket_roller_start.py`) is Python 3 stdlib only.
 
 ## Legacy app archive
 
 The scrapped predecessor app (v3.x, pre-rebuild lineage) is archived under
 `archive/legacy-app-v3.2.2/`: source snapshot, full git history as a bundle
 (`git bundle verify history.bundle`), the build narrative (`audit-story.md`) and
-its rehearsal evidence. Kept for reference only — the shipped tool is v1.2.0+ at the repo root.
+its rehearsal evidence. Kept for reference only — the shipped tool is v1.3.0+ at the repo root.

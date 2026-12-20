@@ -1,5 +1,64 @@
 # Changelog
 
+## 1.3.0 — 2026-12-20
+
+**Start migration from the app UI** (CLI stays the fallback). The script gains a
+non-interactive mode + whole-run lock; the app gains a custom search command
+(`bucket_roller_start`) that validates, refuses on lock/sudo problems and spawns the
+migration detached via `sudo -n`; the UI gains a fifth nav view with per-index
+checkbox selection and a live audit timeline. No changes to the migration flow itself,
+prompts (without the new flags), report file formats or audit schema (`bash -n` clean;
+shellcheck warning set identical to the 1.2.0 baseline).
+
+### Added
+- **Script non-interactive mode** — `--yes` auto-confirms the "Type yes" prompt;
+  `--indexes a,b,c` (comma-separated and/or repeatable `--index`) skips the interactive
+  selection loop. Every selected name is validated BEFORE anything is touched:
+  `^[A-Za-z0-9_.-]+$`, no leading underscore, never an always-exclude index — invalid →
+  exit 1 with a clear error (zero side effects, not even a log file). All existing exit
+  codes, audit behavior and the flags-absent UX are preserved.
+- **Whole-run lock** — the script holds `flock` on `$LOG_DIR/bucket_roller.lock`
+  (override `BUCKET_ROLLER_LOCK`, mode 0666 so the splunk user can test it) for its
+  entire run; a second concurrent start is refused with exit 1. The CSC tests the same
+  lock to refuse overlapping UI starts.
+- **CSC `bucket_roller_start`** — `default/commands.conf` + `default/searchbnf.conf` +
+  `bin/bucket_roller_start.py` (Python 3 stdlib). Runs as the splunk user: validates
+  indexes (same allowlist as the script), refuses if the lock is held, if the script is
+  missing, if the launcher log is not writable (with the one-time fix) or if passwordless
+  sudo is unavailable (with the EXACT sudoers line needed:
+  `splunk ALL=(root) NOPASSWD: <app>/bin/bucket_roller.sh` — probed with a side-effect-
+  free `sudo -n <script> --version`), then spawns detached:
+  `setsid + nohup + sudo -n <script> --yes --indexes <csv> </dev/null >>/var/log/bucket_roller_launcher.log 2>&1 &`.
+  Launcher log lives OUTSIDE the app dir (house lesson: runtime files under etc/apps are
+  wiped on redeploy). Prints ONE honest CSV status line (`launched: …` / `refused: …`);
+  no mock data anywhere. Stanza/protocol shape is the legacy-app-proven one (live-verified
+  on Splunk 9.2.1: python `.py` filename required, `maxinputs=0`, `run_in_preview=false`,
+  CSV header line + rows, no `outputheader=true`).
+- **Fifth nav view "Start Migration"** (`bucket_roller_start_migration`) — per-index
+  checkbox multi-select populated from a local `| dbinspect` search (distinct indexes
+  minus the always-exclude set; legacy-bucket count per index = `db_*`/`rb_*`/`tb_*`
+  directories WITHOUT a GUID suffix — what a run would touch); "N indexes selected"
+  summary; ONE Swiss-red CTA (`#d8232a`, brand rule: one red CTA per view) dispatching
+  the CSC via same-origin Splunk REST
+  (`POST /en-US/splunkd/__raw/servicesNS/nobody/bucket_roller/search/jobs` → poll
+  `dispatchState` → `results`; CSRF via the lab-proved XHR + `X-Splunk-Form-Key` cookie
+  contract) and showing the returned status; live status panel: latest-run audit action
+  timeline (`bucket_roller:audit`, auto-refresh 30 s via the documented `<refresh>`
+  child), honest empty states, never a wall of zeros. JS loads through the documented
+  Simple XML root `script=` attribute (inline `<script>` is stripped); if JS cannot run,
+  an SPL fallback anchor performs the same action.
+- **README** — new section "Start migration from the UI": sudoers prerequisite (exact
+  line), launcher-log one-time setup, safety notes (script STOPS Splunk mid-run; the
+  detached spawn survived a 42 s splunkd-down window in a legacy-line lab rehearsal —
+  systemd-cgroup survival labeled INFERENCE until live-verified), CLI-remains-fallback.
+
+### Changed
+- **VERSION bumped 1.2.0 → 1.3.0** (`VERSION=` in `bin/bucket_roller.sh`, mirrored as
+  `[launcher] version = 1.3.0` in `default/app.conf` — house-rule sync). Footer version
+  bumped in all five views; nav comment synced. `metadata/default.meta` comment no longer
+  claims the app ships no search commands. README flags/env/exit-code/dependency tables
+  updated (`flock` added to dependencies; `BUCKET_ROLLER_LOCK` env override documented).
+
 ## 1.2.0 — 2026-12-20
 
 Customer-proof **UI**: four Simple XML views (Overview, Movements, Parity, Replication) in

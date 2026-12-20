@@ -1,0 +1,145 @@
+<form version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration.js">
+  <label>bucket_roller — Start Migration</label>
+  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the bucket_roller_start custom command, which validates, refuses on lock/sudo problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
+
+  <!--
+    WHY THIS VIEW LOOKS THE WAY IT DOES (all lab-verified on this product's
+    legacy line, Splunk 9.2.1, and re-verified for 9.4 in v1.2.0):
+    - Inline <script> in <html> panels is stripped by the sanitizer; custom JS
+      loads via the documented root-element `script=` attribute (Simple XML
+      Reference: "comma-separated list of custom .js files ... in
+      appserver/static"). See appserver/static/bucket_roller_start_migration.js
+      for the REST/CSRF citations (servicesNS/nobody shared-app namespace,
+      POST search/jobs -> sid -> dispatchState -> results).
+    - The CTA is a real <button> driven by that JS; if JS never runs, the list
+      area says so honestly and the SPL fallback anchor below performs the
+      exact same action (static anchors in <html> panels are clickable —
+      legacy probe evidence).
+    - Brand: ONE accent-red CTA per view (#d8232a); warnings are icon+word,
+      never red alone; calm, precise voice.
+  -->
+
+  <row>
+    <panel>
+      <html>
+        <style>
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/archivo-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/archivo-latin-500-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 600; src: url('/static/app/bucket_roller/fonts/archivo-latin-600-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 700; src: url('/static/app/bucket_roller/fonts/archivo-latin-700-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2'); }
+          .br { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; color: #1e0f1c; }
+          .br-band { background: #3a1030; color: #ffffff; border-radius: 16px; padding: 24px 32px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+          .br-wordmark { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 700; font-size: 26px; letter-spacing: -0.01em; color: #ffffff; }
+          .br-band-title { font-size: 14px; color: #cdb8c8; }
+          .br-h2 { font-weight: 600; font-size: 18px; color: #3a1030; margin: 24px 0 8px 0; }
+          .br-muted { color: #5f5360; font-size: 14px; }
+          .br-card { background: #ffffff; border: 1px solid #e3d8e0; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
+          .br-card p { margin: 6px 0; }
+          .br-mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace; font-size: 13px; }
+          .br-warnstrip { border: 1px solid #e3d8e0; border-left: 4px solid #3a1030; background: #ffffff; border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; display: flex; gap: 10px; align-items: baseline; font-size: 14px; }
+          .br-warnstrip .br-icon { color: #3a1030; font-weight: 700; }
+          .br-idxrow { display: flex; gap: 10px; align-items: baseline; padding: 7px 4px; border-bottom: 1px solid #e3d8e0; cursor: pointer; }
+          .br-idxrow:last-child { border-bottom: none; }
+          .br-idxcheck { accent-color: #3a1030; }
+          .br-count { color: #5f5360; font-size: 13px; margin-left: auto; white-space: nowrap; }
+          .br-summary { font-weight: 600; color: #3a1030; margin: 12px 0 8px 0; }
+          .br-cta { background: #d8232a; color: #ffffff; border: none; border-radius: 8px; padding: 10px 22px; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 600; font-size: 15px; cursor: pointer; }
+          .br-cta:disabled { opacity: 0.45; cursor: default; }
+          .br-status { display: flex; gap: 10px; align-items: baseline; border: 1px solid #e3d8e0; border-radius: 8px; background: #ffffff; padding: 10px 14px; margin-top: 12px; font-size: 14px; }
+          .br-status .br-icon { font-weight: 700; }
+          .br-ok .br-icon { color: #1d7348; }
+          .br-fail { border-color: #d8232a; }
+          .br-fail .br-icon { color: #d8232a; }
+          .br-warn .br-icon { color: #3a1030; }
+          .br-info .br-icon { color: #5f5360; }
+          .br-fallback a { color: #3a1030; }
+          .br-foot { border-top: 1px solid #e3d8e0; margin-top: 24px; padding-top: 12px; color: #5f5360; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+          .br-foot .br-wordmark { font-size: 14px; color: #3a1030; }
+        </style>
+        <div class="br" id="br-start">
+          <div class="br-band">
+            <span class="br-wordmark">calaguard</span>
+            <span class="br-band-title">bucket_roller — start migration</span>
+          </div>
+
+          <div class="br-warnstrip" role="alert">
+            <span class="br-icon">(!)</span>
+            <span><strong>Potentially disruptive:</strong> a migration run rolls hot buckets,
+            then <strong>stops Splunk</strong> while it renames bucket directories, and starts
+            Splunk again. The detached run is designed to survive that window (lab-rehearsed;
+            see README). One run at a time — the app refuses a second start while one is in
+            progress. Take a backup or snapshot first if this instance holds data you cannot
+            recreate.</span>
+          </div>
+
+          <div class="br-h2">1 — Migration candidates</div>
+          <div class="br-muted" style="margin-bottom:8px">Indexes carrying at least one legacy
+          (GUID-less) bucket directory — the same set the CLI would offer. The count is what a
+          run would touch; select per index because volume makes “migrate all at once” a bad
+          idea. dbinspect lists loaded buckets; the CLI filesystem scan stays authoritative.</div>
+          <div class="br-card" id="br-start-list">
+            <div class="br-muted">Loading migration candidates from dbinspect… If this message
+            stays, JavaScript did not run in this view — use the SPL fallback below, which
+            performs the exact same action.</div>
+          </div>
+
+          <div class="br-summary" id="br-start-summary">0 indexes selected</div>
+          <button type="button" class="br-cta" id="br-start-cta" disabled="disabled">Start migration for selected indexes</button>
+          <div class="br-status br-info" id="br-start-status"><span class="br-icon">(i)</span><span>Pick the indexes to migrate, then start.</span></div>
+
+          <div class="br-muted br-fallback" style="margin-top:16px">SPL fallback (same action,
+          no JavaScript needed): open
+          <a id="br-start-fallback" href="/app/search/search?q=%7C%20bucket_roller_start%20indexes%3D">| bucket_roller_start indexes=</a>
+          in the Search app, paste the index names after <span class="br-mono">indexes=</span>
+          (comma-separated, e.g. <span class="br-mono">web,os</span>) and press Run. The
+          command validates the names, refuses when a run is already in progress or the sudo
+          prerequisite is missing, and reports one status line.</div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <title>2 — Latest run — action timeline (auto-refreshes every 30 s)</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| where isnotnull(run_epoch) AND epoch&gt;=run_epoch
+| eval when=strftime(epoch,"%Y-%m-%d %H:%M:%S")
+| table when action target_index detail
+| sort when
+| appendpipe [ stats count | where count=0 | eval when="NO RUN YET", action="-", target_index="-", detail="No migration run is recorded in the last 30 days. Start one above — or run bucket_roller/bin/bucket_roller.sh as root on this indexer (CLI fallback). Actions appear as they happen." ]</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+          <refresh>30</refresh>
+          <refreshType>interval</refreshType>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">100</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-muted">Scoped to the most recent run: the newest RUN line in the audit
+          log defines the boundary. A run in progress shows its actions as they happen — a
+          completed run ends with PARITY and REPLICATION lines (error lines are shown too,
+          never hidden). Full per-bucket detail lives on the Movements view.</div>
+          <div class="br-foot">
+            <span class="br-wordmark">calaguard</span>
+            <span>bucket_roller app v1.3.0 · information security from the Swiss Alps</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+</form>

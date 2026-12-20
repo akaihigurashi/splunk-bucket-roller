@@ -1,14 +1,16 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.2.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.3.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
 #   C) replication proof (GUID buckets present on >= 2 indexers via cluster manager)
+# v1.3.0 adds non-interactive mode (--yes / --indexes) for the app's UI launcher
+# (bucket_roller_start custom search command) plus a whole-run lock file.
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 # Color definitions
 RED='\033[0;31m'
@@ -50,6 +52,21 @@ CM_PASS="${CM_PASS:-}"
 
 VERIFY_MODE=0
 multi_mode=0
+YES_MODE=0
+
+# Non-interactive index selection (v1.3.0): --yes / --indexes / --index.
+declare -a CLI_INDEXES=()
+
+# Indexes that can NEVER be migrated (the interactive loop already skips them;
+# --indexes validation rejects them too). Single source of truth for both.
+ALWAYS_EXCLUDE=(_internaldb audit _metrics _introspection _configtracker _telemetry)
+
+# Whole-run lock (v1.3.0): the script holds this lock (flock on fd 9) for its
+# ENTIRE run, so overlapping starts are impossible; the UI launcher
+# (bucket_roller_start CSC) tests the same lock to refuse a second start.
+# Mode 0666 so the splunk user can open it for the test without directory
+# write access. Override: BUCKET_ROLLER_LOCK.
+LOCK_FILE="${BUCKET_ROLLER_LOCK:-$LOG_DIR/bucket_roller.lock}"
 
 log() {
     local level="$1"
@@ -82,6 +99,14 @@ Usage: $(basename "$0") [options]
 
 Options:
   -m, --multi         process multiple indexes (interactive selection loop)
+  --yes               non-interactive: auto-confirm the "Type yes" prompt
+                      (used by the app's UI launcher; pair with --indexes)
+  --indexes a,b,c     non-interactive: process exactly these indexes (comma-
+                      separated); repeatable, and also accepted as --index.
+                      Every name is validated (^[A-Za-z0-9_.-]+$, no leading
+                      underscore, never an always-exclude index) — invalid
+                      names exit 1 before anything is touched. Skips the
+                      interactive selection loop entirely.
   --verify            replication-proof mode: re-runnable check that every
                       GUID bucket exists on >= 2 indexers (via cluster manager);
                       performs NO migration and asks no questions
@@ -102,11 +127,39 @@ Environment overrides (mainly for testing):
   BUCKET_ROLLER_LOG_DIR    directory for all log/report files (default /var/log)
   BUCKET_ROLLER_LOG        main log file path
   BUCKET_ROLLER_AUDIT_LOG  audit log file path
+  BUCKET_ROLLER_LOCK       whole-run lock file path (default <log dir>/bucket_roller.lock)
 
-Exit codes: 0 success (or PENDING), 1 error (incl. aborted at prompt),
+Exit codes: 0 success (or PENDING), 1 error (incl. aborted at prompt,
+invalid --indexes name, or another run holding the lock),
 2 eventcount parity FAIL (after everything else completed; all report
 files are still written).
 EOF
+}
+
+validate_cli_indexes() {
+    # Validate every --indexes/--index name BEFORE anything is touched
+    # (called right after parsing, before log files are created):
+    #   - must match ^[A-Za-z0-9_.-]+$
+    #   - no leading underscore (reserved for Splunk internal indexes)
+    #   - never a member of the always-exclude set
+    local idx ex
+    for idx in "${CLI_INDEXES[@]}"; do
+        if [[ ! "$idx" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+            echo "ERROR: invalid index name '$idx' — allowed characters: letters, digits, underscore, dot, hyphen (and no leading underscore)." >&2
+            return 1
+        fi
+        if [[ "$idx" == _* ]]; then
+            echo "ERROR: invalid index name '$idx' — leading underscore is reserved for Splunk internal indexes." >&2
+            return 1
+        fi
+        for ex in "${ALWAYS_EXCLUDE[@]}"; do
+            if [[ "$idx" == "$ex" ]]; then
+                echo "ERROR: index '$idx' is in the always-exclude set and can never be migrated." >&2
+                return 1
+            fi
+        done
+    done
+    return 0
 }
 
 parse_args() {
@@ -122,6 +175,26 @@ parse_args() {
                 ;;
             --verify)
                 VERIFY_MODE=1
+                shift
+                ;;
+            --yes)
+                YES_MODE=1
+                shift
+                ;;
+            # --indexes a,b,c / --index a (repeatable; comma-separated and/or
+            # repeated). Values are collected here, validated after parsing
+            # (before any log/file side effect — bad input mutates nothing).
+            --indexes|--index)
+                [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 1; }
+                local _p
+                IFS=',' read -r -a _idx_parts <<< "$2"
+                for _p in "${_idx_parts[@]}"; do CLI_INDEXES+=("$_p"); done
+                shift 2
+                ;;
+            --indexes=*|--index=*)
+                local _p
+                IFS=',' read -r -a _idx_parts <<< "${1#*=}"
+                for _p in "${_idx_parts[@]}"; do CLI_INDEXES+=("$_p"); done
                 shift
                 ;;
             --mgmt-user)
@@ -186,6 +259,12 @@ parse_args() {
 
 parse_args "$@"
 
+# v1.3.0: reject bad --indexes/--index names immediately — before any log
+# file is created or anything else is touched (bad input mutates nothing).
+if [[ ${#CLI_INDEXES[@]} -gt 0 ]]; then
+    validate_cli_indexes || exit 1
+fi
+
 # Ensure log file directory exists (after arg parsing so --version/--help work unprivileged)
 mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
 touch "$LOG_FILE" 2>/dev/null || {
@@ -207,6 +286,27 @@ touch "$AUDIT_LOG" 2>/dev/null || {
     exit 1
 }
 make_readable "$AUDIT_LOG"
+
+# ----------------------------------------------------------------------------
+# Whole-run lock (v1.3.0). Held via fd 9 for the ENTIRE run (any exit path
+# releases it). The UI launcher (bucket_roller_start CSC) tests this same
+# lock to refuse overlapping starts; the flock below is the authority.
+# Mode 0666 so the splunk user can open the file for its test without
+# directory write access. Refusing to start here preserves exit-code 1.
+# ----------------------------------------------------------------------------
+if ! command -v flock >/dev/null 2>&1; then
+    echo "ERROR: flock (util-linux) is required for the whole-run lock but was not found." >&2
+    exit 1
+fi
+if ! exec 9>"$LOCK_FILE"; then
+    echo "ERROR: Cannot open lock file $LOCK_FILE" >&2
+    exit 1
+fi
+chmod 0666 "$LOCK_FILE" 2>/dev/null
+if ! flock -n 9; then
+    echo -e "${RED}${BOLD}Another bucket_roller run is in progress${NC} (lock: ${YELLOW}$LOCK_FILE${NC}). Refusing to start — one run at a time." >&2
+    exit 1
+fi
 
 SPLUNK_HOME="${SPLUNK_HOME:-/opt/splunk}"
 SPLUNK_DB="$SPLUNK_HOME/var/lib/splunk"
@@ -816,17 +916,42 @@ audit RUN - "version=$VERSION mode=migrate pid=$$"
 
 print_header
 echo -e "${YELLOW}${BOLD}WARNING:${NC} This script will ${RED}roll hot buckets to warm${NC} for selected indexes and ${RED}shut down Splunk${NC}."
-read -p "$(echo -e "${YELLOW}Type '${BOLD}yes${NC}${YELLOW}' to continue: ${NC}")" confirm
-[[ "$confirm" != "yes" ]] && { echo -e "${RED}Aborted.${NC}"; exit 1; }
+# v1.3.0 non-interactive mode: --yes auto-confirms the prompt; --indexes /
+# --index replaces the interactive selection loop. With neither flag the
+# original UX (prompt + selection loop) is unchanged.
+if [[ $YES_MODE -eq 1 ]]; then
+    echo -e "${CYAN}--yes: auto-confirming the migration prompt (non-interactive mode).${NC}"
+else
+    read -p "$(echo -e "${YELLOW}Type '${BOLD}yes${NC}${YELLOW}' to continue: ${NC}")" confirm
+    [[ "$confirm" != "yes" ]] && { echo -e "${RED}Aborted.${NC}"; exit 1; }
+fi
 
 declare -a selected_indexes
 
-while :; do
-    echo -e "${GREEN}Non-clustered indexes:${NC}"
-    always_exclude=(_internaldb audit _metrics _introspection _configtracker _telemetry)
-    mapfile -t idx_list < <(list_nonclustered_indexes "${selected_indexes[@]}" "${always_exclude[@]}")
+if [[ ${#CLI_INDEXES[@]} -gt 0 ]]; then
+    # ------------------------------------------------------------------------
+    # v1.3.0 non-interactive selection (--indexes / --index): the interactive
+    # loop in the else branch is skipped entirely. Names were validated at
+    # parse time (validate_cli_indexes — bad names never got this far);
+    # dedupe here, first-seen order preserved.
+    # ------------------------------------------------------------------------
+    for idx in "${CLI_INDEXES[@]}"; do
+        dup=0
+        for s in "${selected_indexes[@]}"; do
+            [[ "$s" == "$idx" ]] && { dup=1; break; }
+        done
+        [[ $dup -eq 0 ]] && selected_indexes+=("$idx")
+    done
+    echo -e "${CYAN}Non-interactive mode (--indexes): ${#selected_indexes[@]} index(es) selected:${NC}"
+    for idx in "${selected_indexes[@]}"; do
+        echo -e "  ${BOLD}${idx}${NC}"
+    done
+else
+    while :; do
+        echo -e "${GREEN}Non-clustered indexes:${NC}"
+        mapfile -t idx_list < <(list_nonclustered_indexes "${selected_indexes[@]}" "${ALWAYS_EXCLUDE[@]}")
     if [[ ${#idx_list[@]} -eq 0 ]]; then
-        mapfile -t idx_list < <(list_nonclustered_indexes_cold "${selected_indexes[@]}" "${always_exclude[@]}")
+        mapfile -t idx_list < <(list_nonclustered_indexes_cold "${selected_indexes[@]}" "${ALWAYS_EXCLUDE[@]}")
         if [[ ${#idx_list[@]} -eq 0 ]]; then
             echo -e "${YELLOW}No more non-clustered indexes found.${NC}"
             break
@@ -867,11 +992,12 @@ while :; do
             continue
         fi
     fi
-    # In single mode, process immediately
-    if [[ $multi_mode -eq 0 ]]; then
-        break
-    fi
-done
+        # In single mode, process immediately
+        if [[ $multi_mode -eq 0 ]]; then
+            break
+        fi
+    done
+fi
 
 if [[ ${#selected_indexes[@]} -eq 0 ]]; then
     echo -e "${YELLOW}No indexes selected. Exiting.${NC}"
