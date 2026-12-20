@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# bucket_roller_start — custom search command (CSC) launcher for v1.3.0.
+# brstart — custom search command (CSC) launcher for v1.3.0.
 #
 # WHAT IT DOES: validates the requested indexes, refuses if another run is in
 # progress or the sudo prerequisite is missing, then spawns
@@ -19,7 +19,7 @@
 #
 # ARGV CONTRACT (live-verified on the legacy app line): splunkd executes app
 # bin/ scripts as the `splunk` user WITH THE COMMAND'S ARGUMENTS AS argv, so
-# `| bucket_roller_start indexes=a,b` arrives as sys.argv[1:] == ["indexes=a,b"].
+# `| brstart indexes=a,b` arrives as sys.argv[1:] == ["indexes=a,b"].
 #
 # OUTPUT PROTOCOL (legacy-proven, Splunk 9.2.1): the legacy custom search
 # command protocol is CSV; the command emits a header line + data rows (no
@@ -27,8 +27,8 @@
 # (that documented form swallows single-row output on that build). splunkd
 # uses the first line as column names.
 #
-# SPL usage:  | bucket_roller_start indexes=web,os
-#             | bucket_roller_start index=web --index os   (both spellings)
+# SPL usage:  | brstart indexes=web,os
+#             | brstart index=web --index os   (both spellings)
 #
 # Stdlib only (csv, io, os, re, subprocess, sys) — same dependency spirit as the
 # bash tool (bash/coreutils/curl/flock; no jq, no pip).
@@ -145,7 +145,7 @@ def main():
 
     names = parse_indexes(argv)
     if not names:
-        refuse("no indexes selected — usage: | bucket_roller_start"
+        refuse("no indexes selected — usage: | brstart"
                " indexes=<index>[,<index>...]")
 
     # Dedupe, first-seen order.

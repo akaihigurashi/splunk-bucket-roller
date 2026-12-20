@@ -6,7 +6,7 @@
 #   B) eventcount parity snapshots (pre vs post migration)
 #   C) replication proof (GUID buckets present on >= 2 indexers via cluster manager)
 # v1.3.0 adds non-interactive mode (--yes / --indexes) for the app's UI launcher
-# (bucket_roller_start custom search command) plus a whole-run lock file.
+# (brstart custom search command) plus a whole-run lock file.
 # v1.3.1 fixes the REST search-job gate in rest_csv(): Splunk 9.4.x job JSON has
 # no isReady field — the wait loop now polls isDone/isFailed, which 9.4.x returns.
 #
@@ -65,7 +65,7 @@ ALWAYS_EXCLUDE=(_internaldb audit _metrics _introspection _configtracker _teleme
 
 # Whole-run lock (v1.3.0): the script holds this lock (flock on fd 9) for its
 # ENTIRE run, so overlapping starts are impossible; the UI launcher
-# (bucket_roller_start CSC) tests the same lock to refuse a second start.
+# (brstart CSC) tests the same lock to refuse a second start.
 # Mode 0666 so the splunk user can open it for the test without directory
 # write access. Override: BUCKET_ROLLER_LOCK.
 LOCK_FILE="${BUCKET_ROLLER_LOCK:-$LOG_DIR/bucket_roller.lock}"
@@ -291,7 +291,7 @@ make_readable "$AUDIT_LOG"
 
 # ----------------------------------------------------------------------------
 # Whole-run lock (v1.3.0). Held via fd 9 for the ENTIRE run (any exit path
-# releases it). The UI launcher (bucket_roller_start CSC) tests this same
+# releases it). The UI launcher (brstart CSC) tests this same
 # lock to refuse overlapping starts; the flock below is the authority.
 # Mode 0666 so the splunk user can open the file for its test without
 # directory write access. Refusing to start here preserves exit-code 1.

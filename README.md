@@ -30,7 +30,7 @@ bucket_roller/
 │       └── fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
 │   ├── app.conf          # [launcher] version = 1.3.1 (keep in sync with the script)
-│   ├── commands.conf     # bucket_roller_start CSC registration (v1.3.0)
+│   ├── commands.conf     # brstart CSC registration (v1.3.0)
 │   ├── searchbnf.conf    # Search Assistant syntax for the CSC (v1.3.0)
 │   ├── data/ui/
 │   │   ├── nav/default.xml            # app nav: Overview / Start Migration / Movements / Parity / Replication
@@ -175,7 +175,7 @@ actions appear as they happen — never a wall of zeros).
 
 How it works:
 
-- The CTA dispatches the app's custom search command **`bucket_roller_start`**
+- The CTA dispatches the app's custom search command **`brstart`**
   (`default/commands.conf` → `bin/bucket_roller_start.py`, executed by splunkd as the
   `splunk` user) over same-origin Splunk REST:
   `POST /en-US/splunkd/__raw/servicesNS/nobody/bucket_roller/search/jobs`

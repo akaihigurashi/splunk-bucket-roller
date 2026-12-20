@@ -79,6 +79,24 @@ elsewhere (report file formats, audit schema, exit codes and flags all unchanged
   finished DONE with the correct results just after the JS quit, so the view
   never rendered candidates. The budget is raised to ~60 s (119 × 500 ms
   polls); the honest timeout message is unchanged in shape, only the figure.
+- **SPL command renamed `bucket_roller_start` → `brstart`.** SPL command names
+  must be alphanumeric only (dev.splunk.com, Custom Search Commands: "Search
+  command names can consist of only alphanumeric (a-z and 0-9) characters"), so
+  the old name with underscores was never valid SPL. Lab-proven on p1 (Splunk
+  9.4.16): `| bucket_roller_start indexes=br_fixtures` FAILED in 41 ms — the
+  parser truncated at the underscore into the built-in `bucket` command
+  ("Error in 'bucket' command: Invalid argument"), and a control probe
+  (`| zzz_test foo=bar` → "Unknown search command 'zzz'") confirmed the
+  truncation. The invocation is now `| brstart indexes=<csv>`. The CSC script,
+  view and asset filenames (`bin/bucket_roller_start.py`,
+  `bucket_roller_start_migration.js` / `.xml`) are unchanged — only the SPL
+  command token moved.
+- **Start Migration view's JS now surfaces FAILED search jobs honestly.** The
+  job poller treated only `dispatchState=DONE` as terminal, so a FAILED job
+  (e.g. a parse error) was polled until the ~60 s budget and reported a
+  misleading timeout. `FAILED` is now treated as terminal too, with an honest
+  error pointing at `/opt/splunk/var/log/splunk/search_messages.log`, where
+  dispatch errors land.
 
 ### Provenance note (lab)
 The pre-fix replication TSV on the lab node (checked=3 pass=2 fail=1, written

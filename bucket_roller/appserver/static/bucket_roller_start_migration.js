@@ -28,7 +28,7 @@
  *     splunkweb_csrf_token_<port> cookie (non-HttpOnly, readable here).
  *
  * The search dispatched is the app's own custom command:
- *   | bucket_roller_start indexes=<csv>
+ *   | brstart indexes=<csv>
  * (default/commands.conf). The command validates, refuses on lock/sudo
  * problems, spawns the migration detached and returns ONE status row.
  * This file shows that row honestly — no mock data anywhere.
@@ -107,7 +107,7 @@
     if (cta) cta.disabled = (n === 0);
     var fb = root.querySelector("#br-start-fallback");
     if (fb) {
-      var q = "| bucket_roller_start indexes=" + (n ? selectedNames(root).join(",") : "");
+      var q = "| brstart indexes=" + (n ? selectedNames(root).join(",") : "");
       fb.href = "/app/search/search?q=" + encodeURIComponent(q);
     }
   }
@@ -151,6 +151,14 @@
         var arr = j && (j.entry || j.entries);
         var st = arr && arr[0] && arr[0].content ? arr[0].content.dispatchState : null;
         if (st === "DONE") { done(); return; }
+        /* FAILED is terminal too (lab-proven p1 9.4.16: a parse error ends the
+           job in ms) — report it honestly instead of polling to the budget. */
+        if (st === "FAILED") {
+          fail("search job " + sid + " ended in state FAILED — check" +
+               " /opt/splunk/var/log/splunk/search_messages.log for the" +
+               " dispatch error");
+          return;
+        }
         if (tries++ > 119) { fail("search job " + sid + " did not finish within ~60 s"); return; }
         window.setTimeout(poll, 500);
       });
@@ -260,7 +268,7 @@
       });
     });
 
-    /* 2) the ONE red CTA: dispatch | bucket_roller_start indexes=<csv> */
+    /* 2) the ONE red CTA: dispatch | brstart indexes=<csv> */
     var cta = root.querySelector("#br-start-cta");
     cta.disabled = true;
     cta.addEventListener("click", function () {
@@ -270,8 +278,8 @@
         return;
       }
       cta.disabled = true;
-      setStatus(root, "info", "(i)", "Dispatching | bucket_roller_start indexes=" + names.join(",") + " ...");
-      postJob("| bucket_roller_start indexes=" + names.join(","), function (j, err) {
+      setStatus(root, "info", "(i)", "Dispatching | brstart indexes=" + names.join(",") + " ...");
+      postJob("| brstart indexes=" + names.join(","), function (j, err) {
         if (err) {
           setStatus(root, "fail", "(x)", "Dispatch failed: " + err);
           cta.disabled = false;

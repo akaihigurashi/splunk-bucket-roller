@@ -1,6 +1,6 @@
 <dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration.js">
   <label>bucket_roller — Start Migration</label>
-  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the bucket_roller_start custom command, which validates, refuses on lock/sudo problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
+  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the brstart custom command, which validates, refuses on lock/sudo problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
 
   <!--
     WHY THIS VIEW LOOKS THE WAY IT DOES:
@@ -103,7 +103,7 @@
 
           <div class="br-muted br-fallback" style="margin-top:16px">SPL fallback (same action,
           no JavaScript needed): open
-          <a id="br-start-fallback" href="/app/search/search?q=%7C%20bucket_roller_start%20indexes%3D">| bucket_roller_start indexes=</a>
+          <a id="br-start-fallback" href="/app/search/search?q=%7C%20brstart%20indexes%3D">| brstart indexes=</a>
           in the Search app, paste the index names after <span class="br-mono">indexes=</span>
           (comma-separated, e.g. <span class="br-mono">web,os</span>) and press Run. The
           command validates the names, refuses when a run is already in progress or the sudo
