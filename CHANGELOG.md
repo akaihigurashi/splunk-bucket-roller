@@ -67,6 +67,12 @@ elsewhere (report file formats, audit schema, exit codes and flags all unchanged
   explicitly on the POST. Lab-proven on p1 (Splunk 9.4.16) by browser
   clicktest: the job was created (201 + sid in `location`) — only the content
   type was misread.
+- **Start Migration JS no longer times out on a finished search job.** The view
+  polled `/search/jobs/{sid}` under the wrong response key: Splunk 9.4.16
+  returns `entry` (singular) where the code expected `entries`, so a job that
+  had already finished read as "not done" and the candidate list falsely timed
+  out after ~12 s. The poll now accepts both shapes. Lab-proven on p1
+  (Splunk 9.4.16) by browser clicktest + REST probe.
 
 ### Provenance note (lab)
 The pre-fix replication TSV on the lab node (checked=3 pass=2 fail=1, written

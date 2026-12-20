@@ -147,8 +147,9 @@
     (function poll() {
       restGet(JOBS + "/" + encodeURIComponent(sid) + "?output_mode=json", function (j, err) {
         if (err) { fail(err); return; }
-        var st = j && j.entries && j.entries[0] && j.entries[0].content
-          ? j.entries[0].content.dispatchState : null;
+        /* Lab proof (p1 Splunk 9.4.16): job status returns `entry` singular where docs show `entries`; accept both. */
+        var arr = j && (j.entry || j.entries);
+        var st = arr && arr[0] && arr[0].content ? arr[0].content.dispatchState : null;
         if (st === "DONE") { done(); return; }
         if (tries++ > 24) { fail("search job " + sid + " did not finish within ~12 s"); return; }
         window.setTimeout(poll, 500);
