@@ -52,6 +52,14 @@ elsewhere (report file formats, audit schema, exit codes and flags all unchanged
   executed on Splunk 9.4.x. Found via browser clicktest on the lab node (p1,
   9.4.16) by parse bisect; fixed by inserting the missing operator. Pure syntax
   fix — no behaviour change once the script parses.
+- **Interactive index selection no longer spins forever when stdin is not a
+  TTY.** The selection loop's `read` returns rc=1 on EOF and the loop only
+  continued — a bare non-interactive invocation (piped stdin) hung in an
+  endless "Invalid index name. Try again." cycle with no way out (reproduced:
+  1200+ iterations in 5s). A TTY guard now refuses such a run up front with an
+  honest stderr error and exit 2, pointing at `--indexes` / `--yes`. The
+  `--yes` and `--indexes` paths (and the CSC launcher, which always passes
+  both) are unchanged; interactive TTY runs are unchanged.
 
 ### Provenance note (lab)
 The pre-fix replication TSV on the lab node (checked=3 pass=2 fail=1, written

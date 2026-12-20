@@ -960,6 +960,14 @@ audit RUN - "version=$VERSION mode=migrate pid=$$"
 
 print_header
 echo -e "${YELLOW}${BOLD}WARNING:${NC} This script will ${RED}roll hot buckets to warm${NC} for selected indexes and ${RED}shut down Splunk${NC}."
+# v1.3.1 TTY guard: the prompt + selection loop below read stdin; with non-TTY
+# stdin the loop EOF-spins (read rc=1 → continue, no break). Refuse honestly
+# instead — unless a non-interactive path was requested (--yes / --indexes, as
+# the CSC launcher always does) or stdin is a TTY.
+if [[ ! -t 0 && $YES_MODE -eq 0 && ${#CLI_INDEXES[@]} -eq 0 ]]; then
+    echo "ERROR: interactive index selection requires a TTY — pass --indexes=index1,index2 (with --yes for non-interactive) and re-run." >&2
+    exit 2
+fi
 # v1.3.0 non-interactive mode: --yes auto-confirms the prompt; --indexes /
 # --index replaces the interactive selection loop. With neither flag the
 # original UX (prompt + selection loop) is unchanged.
