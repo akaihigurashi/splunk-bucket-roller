@@ -75,7 +75,14 @@ logged-in Splunk user's session (`| dbinspect` executes server-side AS THAT USER
   run boundary is an exact `action=="RUN"` match). The UI confirms the marker
   reached index=bucket_roller in the logged-in user's session (bounded ~240 s
   auto-rechecks; 80 × 3 s — widened from 10 after the p1 lab showed visibility
-  lag of up to ~300 s on sparse/idle indexes, hot-bucket flush cycling): PASS shows _time/host/sourcetype/marker, FAIL names the failing
+  lag of up to ~300 s on sparse/idle indexes, hot-bucket flush cycling). The
+  confirmation SPL ends in `| fields action detail _time host sourcetype` —
+  load-bearing, not cosmetic: lab-VERIFIED on p1 (gate G3, Splunk 9.4.16) that
+  Splunk's search optimizer materializes an extracted field ONLY where the SPL
+  references it; the pre-fix search consumed `detail` in JS without naming it
+  in SPL, so the field was dropped and the marker match could never hit. Any
+  SPL that consumes an extracted field must name it (fields/eval/where). PASS
+  shows _time/host/sourcetype/marker, FAIL names the failing
   check + fix. SPL fallback: `| brprobe`.
 - **Start Migration view: Session mode section** — two aubergine interface
   buttons (brand: the red CTA stays the view's ONE accent) on the SAME index

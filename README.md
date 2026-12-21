@@ -346,7 +346,10 @@ LOGGED-IN USER'S SESSION, that the marker reached `index=bucket_roller`
 (bounded ~240 s auto-rechecks for monitor latency — the window was 30 s until the
 p1 lab (gate G3/G4, 2026-12-21) showed search visibility on a sparse/idle
 index lags the write by a variable amount (hot-bucket flush cycling, observed
-up to ~300 s), which made the short window false-alarm): PASS shows
+up to ~300 s), which made the short window false-alarm; the confirmation SPL
+also names every field it consumes in a final `fields` clause — lab-verified:
+Splunk's optimizer materializes an extracted field only where the SPL
+references it, so an unnamed consumed field silently never matches): PASS shows
 `_time`/`host`/`sourcetype`/`marker`; FAIL names the failing preflight check and
 its fix. SPL fallback: `| brprobe`, then
 `index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE`.

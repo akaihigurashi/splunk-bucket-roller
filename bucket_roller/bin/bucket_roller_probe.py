@@ -55,7 +55,10 @@ index=bucket_roller (bounded ~240s auto-rechecks for monitor latency — the
 window was 30s until the p1 lab (gate G3/G4, 2026-12-21) showed search
 visibility on a sparse/idle index lags the write by a variable amount
 (hot-bucket flush cycling; observed up to ~300 s), which made the short
-window false-alarm).
+window false-alarm). The confirmation SPL names every field it consumes in a
+final `fields` clause — lab-verified truth (p1, gate G3): Splunk's optimizer
+materializes an extracted field only where the SPL references it, so a
+JS-side match on an unnamed field silently never hits.
 
 Stdlib only (os, re, subprocess, sys, time, datetime, csv, io) — same
 dependency spirit as the other CSCs (no jq, no pip, no requests).

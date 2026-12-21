@@ -567,8 +567,16 @@
     /* Explicit `search ` prefix — same lab truth as the capture confirm
      * (p1 bisect 2026-12-21: bare field-start searches are rejected by the
      * REST dispatch with "Unknown search command 'index'"). */
+    /* `fields ...` is LOAD-BEARING, not cosmetic (p1 lab truth, gate G3,
+     * 2026-12-21): Splunk's search optimizer (transforms CAN_OPTIMIZE=True)
+     * MATERIALIZES an extracted field only where the SPL references it. The
+     * action=INGEST_PROBE filter references `action`, but nothing referenced
+     * `detail` — so rows[i].detail was undefined on every event and the
+     * marker match could NEVER hit, no matter how fast visibility was. Any
+     * SPL here that consumes an extracted field must name it (fields/eval/
+     * where) or the optimizer drops it. */
     var spl = "search index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE" +
-      " | sort - _time";
+      " | sort - _time | fields action detail _time host sourcetype";
     postJob(spl, function (j, err) {
       if (err) {
         setProbeStatus(root, "warn", "(!)",
