@@ -2046,7 +2046,9 @@ fi
 # continuing into it (the old behavior). On failure: clear error, ONE
 # additive SPLUNK_STOP_ERROR audit row, a best-effort `splunk start` to
 # restore service (harmless "already running" if splunkd never went down),
-# exit 1. SPLUNK_STOP's own shape is unchanged (success-only, as before).
+# exit 1. SPLUNK_STOP's line format is unchanged; emission is now success-only
+# (v1.3.x emitted it unconditionally after run_splunk stop — part of the bug
+# M4 kills).
 run_splunk "stop"
 stop_rc=$?
 if [[ $stop_rc -ne 0 ]]; then
