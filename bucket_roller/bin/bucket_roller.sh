@@ -32,6 +32,11 @@
 # the monitor stanzas cannot work without it). Credentials gain a second,
 # splunk-writable source: $SPLUNK_HOME/var/lib/bucket-roller/credentials.conf
 # (same KEY=VALUE format; precedence flags > env > /etc file > var-lib file).
+# v1.4.0 also adds DETECTION-ONLY thaweddb disclosure (item D): legacy
+# non-GUID bucket dirs inside <idx>/thaweddb/ are audited as a THAWEDDB_NOTE
+# WARN (index + count + paths) — thaweddb is Splunk's restore path and is
+# NEVER renamed/moved by this tool; detection only, silent when nothing is
+# found.
 # See README "Running without root (customer mode)".
 #
 # See README.md for usage, flags, environment variables and report file locations.
@@ -935,6 +940,63 @@ append_guid_to_buckets() {
         fi
     done
     shopt -u nullglob
+}
+
+# Detection-only thaweddb disclosure (v1.4.0 item D). <index>/thaweddb/ is
+# Splunk's restore path for archived/frozen buckets: thawed data is exempt
+# from the aging scheme, does not count against the license, and is NOT
+# replicated in a cluster. The migration deliberately does NOT touch it —
+# renaming mid-run is riskier than the db/colddb path (manifest references,
+# per-peer semantics) — so this pass RENAMES/MOVES/CHMODS NOTHING. It only
+# DETECTS legacy (non-GUID-suffixed) bucket dirs and discloses them honestly:
+# ONE audit WARN per index (action THAWEDDB_NOTE; index in the target_index
+# field, count + path list in the detail, list capped at 5 entries like the
+# parity missing-detail) + a paired main-log WARNING. Zero found (the normal
+# case — thaweddb is usually empty) -> completely silent. Bucket prefixes and
+# the suffix convention are the ones append_guid_to_buckets uses (db_*/rb_*/
+# tb_*, migrated iff the name ends with the instance GUID from get_guid).
+# Read-only: safe in both privilege modes; missing/empty/unreadable thaweddb
+# never errors or crashes the run.
+detect_thaweddb_legacy() {
+    local index="$1" guid="$2"
+    local thawed_dir="$SPLUNK_DB/$index/thaweddb"
+    local bucket bucket_name count=0 shown=0 shown_paths=""
+    # Defensive: without an instance GUID legacy-ness cannot be judged. (The
+    # main flow exits 1 on an empty GUID before this pass is ever reached.)
+    [[ -n "$guid" ]] || return 0
+    [[ -d "$thawed_dir" ]] || return 0
+    if [[ ! -r "$thawed_dir" ]]; then
+        log DEBUG "thaweddb detection for index $index skipped: $thawed_dir exists but is not readable by $(id -un 2>/dev/null || echo "uid=$EUID") — detection-only pass, nothing renamed"
+        return 0
+    fi
+    shopt -s nullglob
+    for bucket in "$thawed_dir"/*; do
+        [[ -d "$bucket" ]] || continue
+        bucket_name=$(basename "$bucket")
+        case "$bucket_name" in
+            db_*|rb_*|tb_*)
+                # Same suffix convention as append_guid_to_buckets: a bucket is
+                # migrated iff its name ends with the instance GUID.
+                [[ "$bucket_name" == *"_${guid}" ]] && continue
+                count=$((count + 1))
+                if [[ $shown -lt 5 ]]; then
+                    shown_paths="${shown_paths:+$shown_paths }$thawed_dir/$bucket_name"
+                    shown=$((shown + 1))
+                fi
+                ;;
+        esac
+    done
+    shopt -u nullglob
+    if [[ $count -gt 0 ]]; then
+        local detail="count=$count legacy non-GUID bucket dir(s) in $thawed_dir paths=[$shown_paths]"
+        if [[ $count -gt $shown ]]; then
+            detail="$detail ...+$((count - shown)) more"
+        fi
+        detail="$detail — detection-only: thaweddb is Splunk's restore path (NOT renamed, NOT moved by this tool)"
+        log WARNING "index $index: $count legacy non-GUID bucket dir(s) found in $thawed_dir — thaweddb is deliberately NOT migrated (Splunk's restore path); detection-only note audited as THAWEDDB_NOTE."
+        audit THAWEDDB_NOTE "$index" "$detail"
+    fi
+    return 0
 }
 
 # Microwave cold buckets (explicit loop so every move is audited; behavior
@@ -1851,6 +1913,9 @@ if [[ -z "$guid" ]]; then
 fi
 
 for idx in "${selected_indexes[@]}"; do
+    # v1.4.0 (item D): detection-only thaweddb disclosure at the enumeration
+    # point — read-only, never mutates thawed buckets (see function header).
+    detect_thaweddb_legacy "$idx" "$guid"
     echo -e "${CYAN}Appending GUID to buckets in index: ${BOLD}$idx${NC}"
     append_guid_to_buckets "$idx" "$guid"
     # v1.4.0: ownership PRE-CHECK + privilege-aware fix. Root: today's

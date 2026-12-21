@@ -52,10 +52,11 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
 
 ### Audit schema
 - New actions: `MODE` (unprivileged runs only), `CHOWN_WARN` (ownership step
-  downgraded; detail names the admin fix command). No existing action or detail
-  format changed — the views' RUN-boundary/timeline queries render the new
-  actions without modification (the timeline shows every action at/after the
-  latest `RUN` line; `MODE`/startup `CHOWN_WARN` are written after it on purpose).
+  downgraded; detail names the admin fix command), `THAWEDDB_NOTE` (detection-
+  only thaweddb disclosure — see below). No existing action or detail format
+  changed — the views' RUN-boundary/timeline queries render the new actions
+  without modification (the timeline shows every action at/after the latest
+  `RUN` line; `MODE`/startup `CHOWN_WARN` are written after it on purpose).
 
 ### Overview tiles + run summary (fix)
 - **Root cause of the "Waiting for data..." tiles (evidence-verified on live p1
@@ -90,6 +91,29 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
   back to whole-index comparison via `coalesce`); `delta_show` = post−pre on the
   matched subset. transforms: `br-extract-eventcount-row` gains optional
   trailing groups — old rows still parse.
+
+### Thaweddb legacy-bucket detection (feat, detection-only)
+- **`THAWEDDB_NOTE` audit WARN — honest disclosure of what the migration
+  deliberately does NOT touch.** `<index>/thaweddb/` is Splunk's restore path
+  for archived/frozen buckets (thawed data is exempt from the aging scheme,
+  does not count against the license, and is NOT replicated in a cluster);
+  renaming it mid-run would be riskier than the db/colddb path (manifest
+  references, per-peer semantics), so the scope stays `db/` + `colddb/`. New
+  detection pass (`detect_thaweddb_legacy`, called per selected index at the
+  enumeration point, reusing `get_guid` and the `append_guid_to_buckets`
+  prefix/suffix convention `db_*|rb_*|tb_*` + instance-GUID suffix): if a run
+  finds legacy non-GUID bucket dirs in any selected index's `thaweddb/`, it
+  emits ONE audit WARN per index — action `THAWEDDB_NOTE`, index in the
+  `target_index` field, detail carrying the count + path list (capped at 5
+  entries, then `...+N more`, same house pattern as the parity missing-detail)
+  — plus a paired main-log WARNING. Zero found (the normal case — thaweddb is
+  usually empty) = completely silent. **Detection only: nothing in `thaweddb/`
+  is ever renamed, moved or otherwise modified** — read-only scan, safe in
+  both privilege modes; missing/empty/unreadable `thaweddb/` never errors or
+  crashes the run (an unreadable dir is noted as a main-log DEBUG only).
+  Migration runs only (`--verify` performs no enumeration pass). No existing
+  audit action or detail format changed; the views render `THAWEDDB_NOTE`
+  without modification.
 
 ## 1.3.2 — 2026-12-21
 

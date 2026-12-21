@@ -12,6 +12,8 @@ On a standalone Splunk indexer, `bucket_roller.sh`:
 4. stops Splunk, appends the server GUID to every `db_*`/`rb_*`/`tb_*` bucket directory name, fixes ownership,
 5. starts Splunk and prints a replication-monitor command.
 
+`<index>/thaweddb/` (Splunk's restore path for archived/frozen buckets) is **deliberately never touched** — since v1.4.0 the tool runs a detection-only pass there: legacy non-GUID bucket dirs are disclosed as an audit `THAWEDDB_NOTE` WARN (index + count + paths), never renamed or moved.
+
 Version 1.0.0 adds, without changing that flow:
 
 - **Feature A — audit log**: one structured line per mutation in `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_audit.log` (runtime dir; see "Hardened or custom-SPLUNK_HOME hosts").
