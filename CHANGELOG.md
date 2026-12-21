@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.3.2 — 2026-12-21
+
+**All runtime files move into Splunk's own var tree — hardened-host fix.** The
+customer constraint: monitor inputs (and the UI launcher's lock probe) run as the
+`splunk` user, and on hardened hosts `/var/log` is often not readable/writable by
+that user — the old default log dir simply did not work there. Everything the tool
+writes now lives in one directory under Splunk's own var tree:
+`$SPLUNK_HOME/var/log/bucket_roller` (standard install:
+`/opt/splunk/var/log/bucket_roller`).
+
+### Changed
+- **Runtime dir relocated.** Moved from the system log dir to
+  `$SPLUNK_HOME/var/log/bucket_roller`: main log, audit log, both eventcount TSVs,
+  the replication TSV, the CSC launcher log (`bucket_roller_launcher.log`) and the
+  whole-run lock (`bucket_roller.lock`). The script (root) creates the dir on every
+  start as `splunk:splunk` mode `0755` and writes report files `0644` (lock stays
+  `0666`), so the splunk user reads/writes everything by construction — no manual
+  `chmod`/`touch` prerequisites left for the launcher log.
+- **Monitor stanzas repointed.** All 5 stanzas in `default/inputs.conf` now monitor
+  `/opt/splunk/var/log/bucket_roller/<same filenames>` (same index, same
+  sourcetypes).
+- **Self-healing `local/` override.** Whenever the tool's resolved log dir differs
+  from the packaged default (custom `SPLUNK_HOME`, or a `BUCKET_ROLLER_LOG_DIR`
+  override — mounted volumes, dedicated log mounts), the script regenerates
+  `$SPLUNK_HOME/etc/apps/bucket_roller/local/inputs.conf` on every start with the
+  same 5 stanzas pointed at the resolved dir (byte-identical each time, root-owned
+  `0644`). Customers with a non-default SPLUNK_HOME or log location therefore edit
+  NOTHING by hand; when the resolved dir IS the packaged default no `local/` file
+  is written. The override survives app redeploys only insofar as the dir differs —
+  redeploys may wipe `local/`, and the next run recreates it. Indexer-cluster note
+  in README: bundle distribution lands in `etc/peer-apps` and never touches
+  `etc/apps`, so the per-instance override survives bundle pushes.
+- **UI launcher follows the new defaults.** `bin/bucket_roller_start.py` derives
+  its launcher-log path and lock-probe path from the same `SPLUNK_HOME` /
+  `BUCKET_ROLLER_LOG_DIR` / `BUCKET_ROLLER_LOCK` resolution as the script, and
+  creates the runtime dir when missing (first-ever UI launch before any root run).
+  Its unwritable-launcher-log refusal names the new path.
+
+### Unchanged
+- **Environment overrides keep working exactly as before**: `BUCKET_ROLLER_LOG_DIR`,
+  `BUCKET_ROLLER_LOG`, `BUCKET_ROLLER_AUDIT_LOG`, `BUCKET_ROLLER_LOCK` (the lock
+  file and launcher log now default under the new dir instead of the system log
+  dir; an explicit override still wins).
+- Migration flow, prompts, report file formats, audit schema, exit codes, flags —
+  all unchanged.
+
+### House-rule sync
+VERSION bumped 1.3.1 → 1.3.2 in lockstep: `VERSION=` in `bin/bucket_roller.sh`,
+`[launcher] version` in `default/app.conf`, CSC `VERSION` in
+`bin/bucket_roller_start.py`, all five view footers + app nav comment, and the
+Start Migration JS header comment (was stale at 1.3.0).
+
 ## 1.3.1 — 2026-12-20
 
 **Replication proof now works on Splunk 9.4.x** — bug fix, no behaviour changes

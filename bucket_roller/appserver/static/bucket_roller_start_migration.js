@@ -1,4 +1,4 @@
-/* calaguard · bucket_roller — "Start Migration" view logic (v1.3.0).
+/* calaguard · bucket_roller — "Start Migration" view logic (v1.3.2).
  *
  * LOADING MECHANISM (Splunk docs): inline <script> tags in Simple XML <html>
  * panels are stripped by the sanitizer (live-verified on the legacy app line,
@@ -227,7 +227,7 @@
           if (!rows.length) {
             setStatus(root, "warn", "(!)",
               "The search job finished but returned no status row — check the search job " +
-              "and /var/log/bucket_roller_launcher.log for details.");
+              "and the launcher log under $SPLUNK_HOME/var/log/bucket_roller for details.");
             return;
           }
           var r = rows[0];

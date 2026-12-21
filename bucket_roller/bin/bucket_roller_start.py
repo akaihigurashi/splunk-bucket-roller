@@ -5,9 +5,11 @@
 # progress or the sudo prerequisite is missing, then spawns
 #   sudo -n /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh \
 #       --yes --indexes <csv>
-# DETACHED (new session, stdin </dev/null, stdout+stderr appended to
-# /var/log/bucket_roller_launcher.log — OUTSIDE the app dir: runtime files
-# under etc/apps are wiped on redeploy) and prints ONE honest status line:
+# DETACHED (new session, stdin </dev/null, stdout+stderr appended to the
+# launcher log under Splunk's own var tree ($SPLUNK_HOME/var/log/
+# bucket_roller/bucket_roller_launcher.log by default) — OUTSIDE the app dir:
+# runtime files under etc/apps are wiped on redeploy; splunk-user writable by
+# construction on hardened hosts) and prints ONE honest status line:
 #   launched:<details>  or  refused:<reason>
 # It never migrates anything itself and holds no mock data.
 #
@@ -40,17 +42,26 @@ import re
 import subprocess
 import sys
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
-# Absolute paths — the app ships to /opt/splunk/etc/apps on every instance;
-# the CSC resolves its own location so a non-standard SPLUNK_HOME still works
-# for the script path, with the standard path as the documented fallback.
+# Runtime paths (v1.3.2): all runtime files live under Splunk's own var tree
+# ($SPLUNK_HOME/var/log/bucket_roller by default) — splunk-user accessible by
+# construction on hardened hosts. Mirrors bin/bucket_roller.sh: the
+# SPLUNK_HOME / BUCKET_ROLLER_LOG_DIR / BUCKET_ROLLER_LOCK env overrides keep
+# working exactly as before. The app ships to /opt/splunk/etc/apps on every
+# instance; the CSC resolves its own location so a non-standard SPLUNK_HOME
+# still works for the script path, with the standard path as the documented
+# fallback.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(_HERE, "bucket_roller.sh")
-LAUNCHER_LOG = "/var/log/bucket_roller_launcher.log"
-# Must mirror the script's LOCK_FILE default ($LOG_DIR/bucket_roller.lock,
-# LOG_DIR=/var/log) — the launcher tests the SAME lock the script holds.
-LOCK_FILE = "/var/log/bucket_roller.lock"
+_SPLUNK_HOME = os.environ.get("SPLUNK_HOME") or "/opt/splunk"
+LOG_DIR = (os.environ.get("BUCKET_ROLLER_LOG_DIR")
+           or os.path.join(_SPLUNK_HOME, "var", "log", "bucket_roller"))
+LAUNCHER_LOG = os.path.join(LOG_DIR, "bucket_roller_launcher.log")
+# Must mirror the script's LOCK_FILE default ($LOG_DIR/bucket_roller.lock) —
+# the launcher tests the SAME lock the script holds.
+LOCK_FILE = (os.environ.get("BUCKET_ROLLER_LOCK")
+             or os.path.join(LOG_DIR, "bucket_roller.lock"))
 
 # Must mirror ALWAYS_EXCLUDE in bin/bucket_roller.sh (single source of truth
 # lives in the script; this list is the launcher-side copy — keep in sync).
@@ -173,17 +184,23 @@ def main():
         refuse("migration script not found or not executable: %s" % SCRIPT)
 
     # Launcher log: OUTSIDE the app dir (house lesson: runtime files under
-    # etc/apps are wiped on redeploy). The splunk user must be able to append
-    # to it; a missing/unwritable file is a loud refusal with the one-time
-    # fix, never a silent drop of the run's console output.
+    # etc/apps are wiped on redeploy) and under Splunk's own var tree
+    # (v1.3.2: splunk-user writable by construction). The splunk user must be
+    # able to append to it; a missing/unwritable dir or file is a loud refusal,
+    # never a silent drop of the run's console output.
     try:
+        # v1.3.2: create the runtime dir when missing so a FIRST-EVER UI
+        # launch works before any root run happened (the script's own startup
+        # fixes ownership to splunk:splunk 0755 on every run anyway).
+        os.makedirs(LOG_DIR, exist_ok=True)
         log_fd = os.open(LAUNCHER_LOG,
                          os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
     except OSError as exc:
-        refuse("launcher log %s not writable by user splunk (%s) — one-time"
-               " setup: sudo touch %s && sudo chmod 0666 %s (see README"
+        refuse("launcher log %s not writable by user splunk (%s) — the runtime"
+               " dir %s must exist and be splunk-writable (the migration script"
+               " creates it 0755 splunk:splunk on its first root run; see README"
                " 'Start migration from the UI')" % (LAUNCHER_LOG, exc.strerror,
-                                                    LAUNCHER_LOG, LAUNCHER_LOG))
+                                                    LOG_DIR))
 
     # sudo prerequisite, probed with the EXACT command shape the spawn uses
     # (--version is side-effect-free: it exits before any log/lock/mutation).

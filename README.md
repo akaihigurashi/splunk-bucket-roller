@@ -14,7 +14,7 @@ On a standalone Splunk indexer, `bucket_roller.sh`:
 
 Version 1.0.0 adds, without changing that flow:
 
-- **Feature A — audit log**: one structured line per mutation in `/var/log/bucket_roller_audit.log`.
+- **Feature A — audit log**: one structured line per mutation in `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_audit.log` (runtime dir; see "Hardened or custom-SPLUNK_HOME hosts").
 - **Feature B — eventcount parity**: dbinspect snapshots before shutdown and after restart; PASS/FAIL comparison; exit code 2 on mismatch (after everything else completed).
 - **Feature C — replication proof**: verify every GUID bucket exists on ≥ 2 indexers via the cluster manager (`--verify` mode, plus an optional post-restart check during migration).
 
@@ -29,7 +29,7 @@ bucket_roller/
 │       ├── bucket_roller_start_migration.js  # Start Migration view logic (v1.3.0)
 │       └── fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
-│   ├── app.conf          # [launcher] version = 1.3.1 (keep in sync with the script)
+│   ├── app.conf          # [launcher] version = 1.3.2 (keep in sync with the script)
 │   ├── commands.conf     # brstart CSC registration (v1.3.0)
 │   ├── searchbnf.conf    # Search Assistant syntax for the CSC (v1.3.0)
 │   ├── data/ui/
@@ -75,20 +75,60 @@ The app monitors:
 
 | File | Sourcetype |
 |---|---|
-| `/var/log/bucket_roller.log` | `bucket_roller:log` |
-| `/var/log/bucket_roller_audit.log` | `bucket_roller:audit` |
-| `/var/log/bucket_roller_eventcount_pre.tsv` | `bucket_roller:eventcount` |
-| `/var/log/bucket_roller_eventcount_post.tsv` | `bucket_roller:eventcount` |
-| `/var/log/bucket_roller_replication.tsv` | `bucket_roller:replication` |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller.log` | `bucket_roller:log` |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_audit.log` | `bucket_roller:audit` |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_eventcount_pre.tsv` | `bucket_roller:eventcount` |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_eventcount_post.tsv` | `bucket_roller:eventcount` |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_replication.tsv` | `bucket_roller:replication` |
 
-All five land in `index=bucket_roller`. Because the script runs as root and umask
-varies, it now `chmod o+r`s each report file after creating it so the splunk user
-(which runs the monitor inputs) can read them.
+All five land in `index=bucket_roller`. The packaged stanzas in
+`default/inputs.conf` monitor the standard path (`/opt/splunk/var/log/bucket_roller`,
+i.e. `$SPLUNK_HOME/var/log/bucket_roller` with a default install); a non-default
+resolved log dir is covered automatically by the tool-generated `local/` override
+(see below — nothing to edit by hand).
 
-**Non-default log dir is test-only.** The script honours `BUCKET_ROLLER_LOG_DIR`;
-the monitor stanzas above cover the standard `/var/log` paths. If you point the
-script elsewhere, add matching monitor stanzas for the new paths (e.g. in
-`local/inputs.conf`).
+**Permissions.** Since v1.3.2 all runtime files live under Splunk's own var tree,
+not a system log dir. The script (root) creates the dir `0755 splunk:splunk` on
+every start and writes the report files `0644` (the lock file stays `0666`), so
+the splunk user — which runs the monitor inputs — reads everything by
+construction, on hardened hosts included.
+
+### Hardened or custom-SPLUNK_HOME hosts
+
+**Nothing to edit by hand.** The tool resolves its log dir (env override
+`BUCKET_ROLLER_LOG_DIR`, else `$SPLUNK_HOME/var/log/bucket_roller`) and, whenever
+that differs from the packaged default (`/opt/splunk/var/log/bucket_roller`),
+regenerates `$SPLUNK_HOME/etc/apps/bucket_roller/local/inputs.conf` on every
+start with the same 5 monitor stanzas pointed at the resolved dir (same
+filenames, sourcetypes and index). `BUCKET_ROLLER_LOG_DIR` may point at any
+splunk-readable location (mounted volume etc.) and the override follows it. The
+`local/` file is tool-managed and regenerated on every run; app redeploys may
+safely wipe it (the next run recreates it). When the resolved dir IS the
+packaged default, no `local/` file is written at all.
+
+**Why the runtime dir lives under `$SPLUNK_HOME/var/log`:** the monitor inputs
+run as the splunk user, which on hardened hosts often cannot read system log
+dirs — under Splunk's own var tree the dir is splunk-owned by construction. The
+location also survives `etc/apps` redeploys (runtime files never live under
+`etc/apps`), and because it is plain file-based monitoring the ingestion is
+lossless across the splunkd-down window mid-run (monitor inputs buffer; no
+events are dropped when the script stops Splunk).
+
+**Indexer-cluster note.** Bundled distribution via the cluster manager is the
+STANDARD post-join path for this app. Pre-join, the app is installed per-instance
+on the indexer being prepared: the tool logs to `$SPLUNK_HOME/var/log/bucket_roller`
+and the monitor stanzas come from the packaged app. Post-join, the CM distributes
+the app as a bundle; on peers the bundle contents live in
+`$SPLUNK_HOME/etc/peer-apps` and overwrite only the peer's previous bundle there —
+`etc/apps` is untouched, so the tool's per-instance override at
+`$SPLUNK_HOME/etc/apps/bucket_roller/local/inputs.conf` survives every bundle push.
+Peer configuration-file precedence (admin manual: peer-apps/local > system/local >
+apps/local > peer-apps/default > apps/default) puts the override above the bundled
+defaults for identical keys; differently-named stanzas coexist, and the packaged
+stanza is a no-op whenever an override is active (the tool writes to exactly one
+resolved dir), so there is no duplicate ingestion in any combination. The bundled
+app copy is the shipped repo tip, so `bin/`, the CSC and the views behave
+identically from `peer-apps`.
 
 ### Version sync (house rule)
 
@@ -183,7 +223,7 @@ How it works:
 - The CSC validates the index names (same allowlist as the script), **refuses** when
   another run holds the lock or a prerequisite is missing, then spawns the run detached:
   `setsid + nohup + sudo -n <app>/bin/bucket_roller.sh --yes --indexes <csv>
-  </dev/null >>/var/log/bucket_roller_launcher.log 2>&1 &`
+  </dev/null >>$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_launcher.log 2>&1 &`
 - The CSC returns ONE honest status line (`launched: …` / `refused: …`), which the view
   displays. There is no mock data anywhere; if JavaScript cannot run in the view, an SPL
   fallback anchor performs the exact same action.
@@ -198,15 +238,14 @@ How it works:
    ```
 
 2. **Launcher log** — the detached run's console output is appended to
-   `/var/log/bucket_roller_launcher.log`, OUTSIDE the app dir (house lesson: runtime
-   files under `etc/apps` are wiped on redeploy). The splunk user must be able to append
-   to it; create it once:
+   `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_launcher.log`, OUTSIDE the app
+   dir (house lesson: runtime files under `etc/apps` are wiped on redeploy) and
+   under Splunk's own var tree so the splunk user can write it by construction.
+   **No manual step (v1.3.2):** the runtime dir is splunk-owned (`0755`) and the
+   tool creates it itself — the CSC creates the dir when missing, the script
+   fixes ownership on every root run.
 
-   ```
-   sudo touch /var/log/bucket_roller_launcher.log && sudo chmod 0666 /var/log/bucket_roller_launcher.log
-   ```
-
-If either prerequisite is missing the CSC refuses with the exact reason — including the
+If a prerequisite is missing the CSC refuses with the exact reason — including the
 sudoers line needed — never silently.
 
 ### Safety notes
@@ -218,7 +257,7 @@ sudoers line needed — never silently.
   survives systemd-cgroup teardown when splunkd itself is restarted under systemd —
   verify on your install before relying on it there.
 - **One run at a time.** The script holds a whole-run lock (`flock` on
-  `/var/log/bucket_roller.lock`, override `BUCKET_ROLLER_LOCK`) for its entire run; the
+  `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller.lock`, override `BUCKET_ROLLER_LOCK`) for its entire run; the
   CSC tests the same lock and refuses a second start. Overlapping starts are impossible:
   the script's own `flock -n` is the authority (a lost race exits 1 into the launcher log).
 - **The CLI remains the fallback.** Everything the UI does is available from the shell:
@@ -258,12 +297,12 @@ sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interac
 
 Flags accept `--flag value` and `--flag=value` forms. Passwords starting with `-` should use the `=` form.
 
-### Environment overrides (mainly for testing)
+### Environment overrides
 
 | Variable | Default |
 |---|---|
 | `SPLUNK_HOME` | `/opt/splunk` |
-| `BUCKET_ROLLER_LOG_DIR` | `/var/log` (base directory for all reports) |
+| `BUCKET_ROLLER_LOG_DIR` | `$SPLUNK_HOME/var/log/bucket_roller` (base directory for all runtime files; v1.3.2 — may point at any splunk-readable location, the tool-generated `local/inputs.conf` override follows it) |
 | `BUCKET_ROLLER_LOG` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller.log` |
 | `BUCKET_ROLLER_AUDIT_LOG` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller_audit.log` |
 | `BUCKET_ROLLER_LOCK` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller.lock` (whole-run flock; v1.3.0) |
@@ -299,13 +338,19 @@ For each migrated index, every GUID bucket (name ends `_<guid>`) is checked agai
 
 ## Report file locations (defaults)
 
+All runtime files live under `$SPLUNK_HOME/var/log/bucket_roller` (v1.3.2; standard
+install: `/opt/splunk/var/log/bucket_roller`) — Splunk's own var tree, splunk-user
+accessible by construction:
+
 | File | Content |
 |---|---|
-| `/var/log/bucket_roller.log` | classic console log (unchanged) |
-| `/var/log/bucket_roller_audit.log` | Feature A audit trail |
-| `/var/log/bucket_roller_eventcount_pre.tsv` | Feature B pre snapshot |
-| `/var/log/bucket_roller_eventcount_post.tsv` | Feature B post snapshot |
-| `/var/log/bucket_roller_replication.tsv` | Feature C replication report |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller.log` | classic console log |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_audit.log` | Feature A audit trail |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_eventcount_pre.tsv` | Feature B pre snapshot |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_eventcount_post.tsv` | Feature B post snapshot |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_replication.tsv` | Feature C replication report |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_launcher.log` | CSC-launched run console output (UI path) |
+| `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller.lock` | whole-run lock (flock) |
 
 ## Exit codes
 

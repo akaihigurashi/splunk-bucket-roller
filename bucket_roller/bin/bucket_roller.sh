@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.3.1 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.3.2 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -9,10 +9,16 @@
 # (brstart custom search command) plus a whole-run lock file.
 # v1.3.1 fixes the REST search-job gate in rest_csv(): Splunk 9.4.x job JSON has
 # no isReady field — the wait loop now polls isDone/isFailed, which 9.4.x returns.
+# v1.3.2 moves ALL runtime files (logs, reports, lock) out of the system log
+# directory into Splunk's own var tree ($SPLUNK_HOME/var/log/bucket_roller): the
+# app's monitor inputs and the CSC lock probe run as the splunk user, which
+# cannot always read system log dirs on hardened hosts. A non-default resolved
+# log dir additionally regenerates the installed app's local/inputs.conf so
+# ingestion follows it.
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.3.1"
+VERSION="1.3.2"
 
 # Color definitions
 RED='\033[0;31m'
@@ -22,22 +28,40 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m' # No Color
 
-# Log / report locations (overridable for testing; defaults unchanged)
-LOG_DIR="${BUCKET_ROLLER_LOG_DIR:-/var/log}"
+# Splunk locations (env-overridable; defaults = standard install)
+SPLUNK_HOME="${SPLUNK_HOME:-/opt/splunk}"
+SPLUNK_DB="$SPLUNK_HOME/var/lib/splunk"
+SPLUNK_BIN="$SPLUNK_HOME/bin/splunk"
+SPLUNK_USER="splunk"
+SPLUNK_GROUP="splunk"
+
+# Log / report locations (overridable for testing). v1.3.2: all runtime files
+# live under Splunk's OWN var tree ($SPLUNK_HOME/var/log/bucket_roller), NOT the
+# system log dir — the app's monitor inputs and the CSC lock probe run as the
+# splunk user, which cannot always read system log dirs on hardened hosts. The
+# script (root) creates the dir 0755 splunk:splunk; report files stay 0644
+# inside it, the lock file 0666 (see below).
+BR_DEFAULT_LOG_DIR="/opt/splunk/var/log/bucket_roller"
+LOG_DIR="${BUCKET_ROLLER_LOG_DIR:-$SPLUNK_HOME/var/log/bucket_roller}"
 LOG_FILE="${BUCKET_ROLLER_LOG:-$LOG_DIR/bucket_roller.log}"
 AUDIT_LOG="${BUCKET_ROLLER_AUDIT_LOG:-$LOG_DIR/bucket_roller_audit.log}"
 PRE_TSV="$LOG_DIR/bucket_roller_eventcount_pre.tsv"
 POST_TSV="$LOG_DIR/bucket_roller_eventcount_post.tsv"
 REPLICATION_TSV="$LOG_DIR/bucket_roller_replication.tsv"
 
-# Make a report file world-readable so the Splunk user (which runs the Splunk
-# app's monitor inputs over these files) can read it — the script itself runs
-# as root and umask varies. Never fails the run. Call after every file
-# creation (appends to an existing file keep the mode).
+# Make runtime files readable for the Splunk user (which runs the app's monitor
+# inputs over these files) — the script itself runs as root and umask varies.
+# v1.3.2: dirs get 0755, files 0644 (root keeps write access as owner; splunk
+# reads fine). Never fails the run. Call after every file/dir creation (appends
+# to an existing file keep the mode).
 make_readable() {
     local f
     for f in "$@"; do
-        [[ -f "$f" ]] && chmod o+r "$f" 2>/dev/null
+        if [[ -d "$f" ]]; then
+            chmod 0755 "$f" 2>/dev/null
+        elif [[ -f "$f" ]]; then
+            chmod 0644 "$f" 2>/dev/null
+        fi
     done
     return 0
 }
@@ -126,7 +150,8 @@ Options:
 
 Environment overrides (mainly for testing):
   SPLUNK_HOME              Splunk home (default /opt/splunk)
-  BUCKET_ROLLER_LOG_DIR    directory for all log/report files (default /var/log)
+  BUCKET_ROLLER_LOG_DIR    directory for all log/report files
+                           (default $SPLUNK_HOME/var/log/bucket_roller)
   BUCKET_ROLLER_LOG        main log file path
   BUCKET_ROLLER_AUDIT_LOG  audit log file path
   BUCKET_ROLLER_LOCK       whole-run lock file path (default <log dir>/bucket_roller.lock)
@@ -292,6 +317,50 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
+# v1.3.2: runtime dir under Splunk's own var tree — owned by splunk:splunk,
+# mode 0755, so the splunk user can read the report files (app monitor inputs)
+# and open the lock file (CSC probe) by construction. root creates/fixes it on
+# every start; report files inside stay 0644 (make_readable), lock 0666.
+mkdir -p "$LOG_DIR" 2>/dev/null
+chown "$SPLUNK_USER:$SPLUNK_GROUP" "$LOG_DIR" 2>/dev/null
+make_readable "$LOG_DIR"
+
+# v1.3.2 self-healing local override: default/inputs.conf monitors the packaged
+# default path ($BR_DEFAULT_LOG_DIR). Whenever the RESOLVED log dir differs
+# (custom SPLUNK_HOME, or a BUCKET_ROLLER_LOG_DIR override — e.g. hardened
+# hosts, mounted volumes), regenerate the installed app's local/inputs.conf
+# with the same 5 stanzas pointed at the resolved dir, so ingestion follows
+# the tool with no manual edit. Idempotent: byte-identical on every start,
+# root-owned 0644. When the resolved dir IS the packaged default, nothing is
+# written (tree stays clean).
+if [[ "$LOG_DIR" != "$BR_DEFAULT_LOG_DIR" ]]; then
+    BR_LOCAL_INPUTS="$SPLUNK_HOME/etc/apps/bucket_roller/local/inputs.conf"
+    mkdir -p "$(dirname "$BR_LOCAL_INPUTS")" 2>/dev/null
+    {
+        echo "# GENERATED by bin/bucket_roller.sh v$VERSION — tool-managed, do not edit."
+        echo "# Regenerated on every run: the resolved log dir differs from the packaged"
+        echo "# default ($BR_DEFAULT_LOG_DIR). Mirrors default/inputs.conf with paths"
+        echo "# derived from the resolved log dir: $LOG_DIR"
+        echo ""
+        for br_pair in \
+            "bucket_roller.log|bucket_roller:log" \
+            "bucket_roller_audit.log|bucket_roller:audit" \
+            "bucket_roller_eventcount_pre.tsv|bucket_roller:eventcount" \
+            "bucket_roller_eventcount_post.tsv|bucket_roller:eventcount" \
+            "bucket_roller_replication.tsv|bucket_roller:replication"; do
+            echo "[monitor://$LOG_DIR/${br_pair%%|*}]"
+            echo "index = bucket_roller"
+            echo "sourcetype = ${br_pair##*|}"
+            echo ""
+        done
+    } > "$BR_LOCAL_INPUTS" 2>/dev/null || {
+        echo "ERROR: Cannot write $BR_LOCAL_INPUTS" >&2
+        exit 1
+    }
+    chown root:root "$BR_LOCAL_INPUTS" 2>/dev/null
+    chmod 0644 "$BR_LOCAL_INPUTS" 2>/dev/null
+fi
+
 # Audit log setup (Feature A). Fail hard like the main log if unwritable.
 mkdir -p "$(dirname "$AUDIT_LOG")" 2>/dev/null
 touch "$AUDIT_LOG" 2>/dev/null || {
@@ -311,6 +380,10 @@ if ! command -v flock >/dev/null 2>&1; then
     echo "ERROR: flock (util-linux) is required for the whole-run lock but was not found." >&2
     exit 1
 fi
+# v1.3.2: an explicit BUCKET_ROLLER_LOCK override may point at a not-yet-existing
+# directory — create it like the log/audit dirs above (default lives in $LOG_DIR,
+# already created).
+mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null
 if ! exec 9>"$LOCK_FILE"; then
     echo "ERROR: Cannot open lock file $LOCK_FILE" >&2
     exit 1
@@ -320,12 +393,6 @@ if ! flock -n 9; then
     echo -e "${RED}${BOLD}Another bucket_roller run is in progress${NC} (lock: ${YELLOW}$LOCK_FILE${NC}). Refusing to start — one run at a time." >&2
     exit 1
 fi
-
-SPLUNK_HOME="${SPLUNK_HOME:-/opt/splunk}"
-SPLUNK_DB="$SPLUNK_HOME/var/lib/splunk"
-SPLUNK_BIN="$SPLUNK_HOME/bin/splunk"
-SPLUNK_USER="splunk"
-SPLUNK_GROUP="splunk"
 
 # Run a Splunk command as the splunk user.
 # v1.3.1 (review MAJOR): close the lock fd (9) inside EVERY child before the

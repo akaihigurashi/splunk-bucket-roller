@@ -88,7 +88,7 @@
           <div class="br-muted">Scoped to the most recent run: the newest RUN line in the audit log defines the boundary. An empty table means the latest run recorded no bucket movements — check the Overview for the run summary.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.3.1 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.3.2 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>
