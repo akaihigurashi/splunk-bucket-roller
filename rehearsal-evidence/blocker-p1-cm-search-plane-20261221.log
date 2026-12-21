@@ -1,0 +1,89 @@
+BLOCKER LOG — bucket_roller v1.3.1 clicktest (evidence 53+), 2026-12-21 ~00:55–01:40 UTC
+==========================================================================================
+Target: p1 (172.20.20.92) UI http://172.20.20.92:8000, app deployed = repo tip 3674095 (v1.3.1),
+md5-verified at session start (bucket_roller.sh 5dc5a062…, CSC 1f01ed0b…, view JS 1a3f06c1…,
+view XML 7ac18cd2… — repo vs deployed identical).
+
+OUTCOME: clicktest could NOT be completed. p1's splunkd search dispatch is DEAD and CM's search
+dispatch is SEVERELY CONGESTED. Every app view search (candidate list, timeline, all data views)
+and the CTA dispatch (| brstart is a search job) requires search dispatch. No migration was run.
+No config changes, no installs, no splunkd restart by this agent.
+
+1) p1 SEARCH DISPATCH DEAD SINCE THE 00:48 DEPLOY RESTART
+   - splunkd process: started 00:48 UTC (`splunkd -p 8089 restart` — the orchestrator's v1.3.x
+     deploy restart per handoff §5.2; NOT this agent).
+   - splunkd.log: ZERO "Completed dispatch" since that start; DispatchReaper loops every second:
+     "ERROR DispatchManager - The maximum number of concurrent historical searches on this
+     instance has been reached" + "WARN enforceQuotas ... QUEUED" — even with an EMPTY job table.
+   - Control: trivial job `| rest /services/server/info` created 01:01:58 UTC (sid 1797814918.27,
+     server-side POST = 201 in 0.1 s) stayed QUEUED >7 minutes with zero other jobs running.
+     Cancelled by this agent afterwards (DELETE -> 200).
+   - Every search dispatched by the UI page loads (4 overview-panel searches 00:59:08, dbinspect +
+     timeline search 00:59:34) stuck in PARSING indefinitely.
+   - Cluster membership ALSO broken on p1: CMSlave loop since 00:49:12 —
+     "Failed to register with cluster master ... manager=172.20.20.91:8089 ...
+     actual_response_code=500 ... status_line=\"Internal Server Error\" remote_error=Cannot add"
+     retrying every 60 s. p1->CM connectivity itself fine (GET /services/server/info = 200).
+   - KV store degraded: RecentlyViewedKO 503 (also in console logs; pre-existing platform noise —
+     identical to prior baseline console-*.txt of Dec 20).
+
+2) CLEANUP THIS AGENT PERFORMED ON p1 (all REST DELETE, own-session + stuck-zombie jobs only)
+   - Cancelled 6 stuck jobs created by THIS session's page loads (admin__admin_YnVja2V0X3JvbGxlcg__
+     search1-4_1797814748.11-14, search1_1797814774.19, 1797814774.21) + own probe 1797814918.27.
+   - Cancelled 3 system zombies wedged since 00:49 (alertsmanager_1797814161.1 -> 204;
+     scheduler__nobody_..._archiver_..._at_1797808620_1 -> 200; ..._at_1797812220_8 -> 200;
+     monitoring_console one already gone -> 404).
+   - Job table after cleanup: only the (cancelled) probe remained; dispatch STILL did not recover.
+
+3) CM (172.20.20.91) SEARCH DISPATCH CONGESTED — step 64 --verify diagnostic
+   - Ran deployed tip's `--verify` (sudo, CM_HOST/CM_USER/CM_PASS via stdin->env, never argv):
+     all 12 (index,GUID) pairs failed with "rest: search job <sid> not finished within 31s
+     (hard budget ~185s)" -> "Replication proof: dbinspect failed for index X on CM".
+     TSV /var/log/bucket_roller_replication.tsv overwritten: 12 ERROR rows +
+     "# summary checked=0 pass=0 fail=12" (v1.3.1, 2026-12-21T01:11:33+00:00).
+     Audit +14 lines 01:11-01:17 UTC (RUN mode=verify pid, 12x REPLICATION_CHECK ... ERROR
+     dbinspect-failed, REPLICATION SUMMARY checked=0 pass=0 fail=12).
+   - Control (decisive): manual CM job `| dbinspect index=br_fixtures` created 01:20:53 UTC
+     (sid 1797816053.560, creation 200) -> QUEUED >30 s, never dispatched.
+   - CM job list at 01:21 UTC: 24 jobs — long-running RUNNING (copybuckets, archivebuckets,
+     dbinspect index=*, dbinspect audit/_telemetry/_internaldb) + 9 QUEUED dbinspect jobs
+     (incl. the script's 12 orphaned verify jobs, still queued after client-side 31 s timeouts).
+   - VERDICT: step 64 failure is ENVIRONMENTAL (CM congestion), not proven product logic; the
+     script's 31 s/pair budget is simply too tight for a congested CM. No >=2-indexer verdicts
+     exist to paste — honest absence, not fakery.
+
+4) FIXTURE DISCREPANCY (task said 3 legacy buckets; disk truth at session start)
+   /opt/splunk/var/lib/splunk/br_fixtures/db/:
+     db_1797155800_1797155800_900001            (legacy, no GUID — the ONLY legacy dir)
+     db_1797155801_1797155801_900002_0F42465D-… (already GUID-renamed)
+     db_1797155802_1797155802_900003_0F42465D-… (already GUID-renamed)
+     + DISABLED-db_…900001_0F42465D-…, DISABLED-db_…900002, DISABLED-db_…900003 (Splunk-disabled twins)
+   Audit log proves the Dec-20 23:09:26 UTC v1.3.1 run (pid 252888) already renamed all three
+   (3x GUID_RENAME|br_fixtures). A today-run would have migrated 1 bucket, not 3. Re-seed fixtures
+   if a 3-bucket migration is wanted.
+
+5) EVENTCOUNT CREDENTIAL GAP IN THE UI PATH (GOAL 2 risk, independent of the blocker)
+   - The CSC spawns `sudo -n bucket_roller.sh --yes --indexes <csv>`; sudo resets the environment
+     (empirically: `sudo -n env | grep SPLUNK|CM_|BUCKET` -> none survive). Script defaults
+     SPLUNK_MGMT_USER/PASS empty -> PRE/POST snapshots = "PENDING no-credentials"
+     (Dec-20 23:09 run logged exactly that: SNAPSHOT|PRE/POST|PENDING no-credentials).
+   - => ANY UI-launched run records eventcount as PENDING unless sudoers gains env_keep or the
+     script grows a credential source. Orchestrator/product decision needed.
+
+6) REPO DRIFT DURING SESSION (for the evidence commit)
+   - Session-start tip: 3674095 (v1.3.1, deployed on p1). Mid-session the repo tip moved to
+     4d69786 "fix(v1.3.2): relocate ALL runtime files into Splunk's own var tree …" (parallel
+     worker; handoff §9 warned). p1 STILL runs the 1.3.1 tip bytes (--verify header + TSV header
+     both say v1.3.1; v1.3.2 NOT deployed).
+   - This agent left UNTRACKED in rehearsal-evidence/: 53-nav-five-entries.png,
+     blocker-start-migration-loading.png, console-nav-v131.txt, console-start-migration-v131.txt,
+     plus this log. No commits, no pushes.
+
+7) WHAT MUST HAPPEN BEFORE A CLICKTEST RETRY (54-67)
+   a. Restart splunkd on p1 (orchestrator deploy authority — dispatch is dead since the 00:48
+      restart; zero dispatches since boot; only a restart can clear it).
+   b. Fix CM congestion: long-running copybuckets/archivebuckets + 9-job dbinspect backlog
+      (the script's 12 orphaned verify jobs may need cancelling CM-side; check TTL reaping).
+   c. Fix p1 peer registration (CM 500 "Cannot add" loop) — cluster health gates GOAL 3 anyway.
+   d. Decide the eventcount credential story (5) before claiming GOAL 2 via UI.
+   e. Re-seed br_fixtures if a 3-legacy-bucket migration is the goal (4).

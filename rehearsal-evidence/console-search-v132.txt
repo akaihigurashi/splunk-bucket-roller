@@ -1,0 +1,11 @@
+Total messages: 2 (Errors: 2, Warnings: 0)  [Search & Reporting app pages used for steps 65-67]
+
+[ERROR] Failed to load resource: the server responded with a status of 404 (Not Found) @ http://172.20.20.92:8000/en-US/splunkd/__raw/servicesNS/admin/search/data/ui/prefs/search?output_mode=json&_=1797819776371:1
+[ERROR] Failed to load resource: the server responded with a status of 404 (Not Found) @ http://172.20.20.92:8000/en-US/splunkd/__raw/servicesNS/admin/search/static/appLogo.png:1
+
+Classification vs baseline:
+- search/static/appLogo.png 404 = same unbranded-icon noise as the app-page baseline (search app variant).
+- servicesNS/admin/search/data/ui/prefs/search 404 = Splunk Search-app platform noise on first visit
+  (user prefs object absent); NOT produced by bucket_roller code. Deviation from the stated baseline
+  list, reported for completeness; not an app defect.
+No bucket_roller-origin console messages on these pages.

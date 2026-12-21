@@ -1,0 +1,28 @@
+bucket_roller v1.3.2 clicktest — parity VIEW boundary finding (step 61)
+
+Observed in UI (default window): br_fixtures pre_show=24 post_show=45 delta=21 FAIL.
+Source of truth (audit + TSV, run 3): PRE=24 POST=24 PASS (see 58-audit-actions.txt).
+
+Root cause (view query, bucket_roller_parity.xml):
+- run boundary = time-window heuristic: PRE rows with _time >= pre_hdr-300, POST rows with
+  _time >= post_hdr-300 — LOWER bounds only, no upper bound, no run_id/epoch field.
+- This clicktest ran 3 migration runs ~5 min apart (02:01, 02:09, 02:14 p1 time).
+  run-2 POST header 02:10:36 >= run-3 post_hdr(02:15:35)-300 = 02:10:35 -> run-2 POST rows
+  (sum 21) fall inside run-3's POST window -> post_show = 24+21 = 45.
+  run-2 PRE header 02:09:17 vs run-3 pre_hdr(02:14:27)-300 = 02:09:27 -> excluded by a 10 s
+  margin (pure luck).
+- With runs spaced >5 min apart (normal operation) the view is correct; rapid consecutive
+  runs cross-contaminate.
+
+Recommendation for owner trial: bound the run window by the run epoch/run_id carried on the
+audit RUN line (or an upper bound at next run start) instead of a ±300 s time heuristic.
+
+Evidence: 61-parity-default-window-contaminated.png (as-shipped default view),
+61-parity-run3-window.png (attempted URL time-range override — did NOT change results,
+confirming the query pins earliest=-30d@d against URL params).
+
+Same boundary bug, second manifestation (replication view, bucket_roller_replication.xml):
+per-bucket verdict table shows EVERY bucketId TWICE (48 rows for 24 buckets) — run-2 verdict
+rows (02:10:43) fall inside the run-3 window (post/hdr - 300 s = 02:10:35). See
+62-replication-latest-run.png. Summary counts come from the summary line and are correct
+(checked=24 fail=24); only the per-bucket table double-lists.

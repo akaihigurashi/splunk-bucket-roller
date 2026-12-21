@@ -1,0 +1,14 @@
+bucket_roller v1.3.2 clicktest — ingestion source check (step 68)
+Command: sudo -n /opt/splunk/bin/splunk btool inputs list | grep '^\[monitor:'   (read-only, p1)
+
+bucket_roller monitors (all under the NEW runtime dir):
+[monitor:///opt/splunk/var/log/bucket_roller/bucket_roller.log]
+[monitor:///opt/splunk/var/log/bucket_roller/bucket_roller_audit.log]
+[monitor:///opt/splunk/var/log/bucket_roller/bucket_roller_eventcount_post.tsv]
+[monitor:///opt/splunk/var/log/bucket_roller/bucket_roller_eventcount_pre.tsv]
+[monitor:///opt/splunk/var/log/bucket_roller/bucket_roller_replication.tsv]
+
+Stale /var/log/bucket_roller* monitors: grep -cE '^\[monitor:///var/log/bucket_roller' = 0
+Other monitors present are stock Splunk (client_events, introspection, splunk logs, watchdog, splunk.version) — untouched.
+
+VERDICT: PASS — monitored paths are /opt/splunk/var/log/bucket_roller/* only; no stale monitoring of the old /var/log location.

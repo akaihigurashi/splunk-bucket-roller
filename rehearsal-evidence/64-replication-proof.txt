@@ -1,0 +1,39 @@
+bucket_roller v1.3.2 clicktest — replication proof evidence (step 64)
+
+== In-run TSV (run 3, latest) — /opt/splunk/var/log/bucket_roller/bucket_roller_replication.tsv ==
+# bucket_roller replication proof v1.3.2 2026-12-21T02:15:35+00:00
+# index	guid	bucketId	hosts	host_list	verdict
+br_fixtures	0F42465D-3E96-4CEA-BC46-792FD80169F8	br_fixtures~0~0F42465D-...	1	splunk-p2	FAIL
+... (24 rows, all hosts=1 host_list=splunk-p2 verdict=FAIL) ...
+br_fixtures	0F42465D-3E96-4CEA-BC46-792FD80169F8	br_fixtures~900303~0F42465D-...	1	splunk-p2	FAIL
+# summary	checked=24	pass=0	fail=24
+
+== p2 read-only disk cross-check (ssh splunk@172.20.20.93, ls only) ==
+rb_ dirs for run-3 migrated buckets on splunk-p2:
+rb_1797155800_1797155800_900301_0F42465D-3E96-4CEA-BC46-792FD80169F8
+rb_1797155801_1797155801_900302_0F42465D-3E96-4CEA-BC46-792FD80169F8
+rb_1797155802_1797155802_900303_0F42465D-3E96-4CEA-BC46-792FD80169F8
+rb_ dirs for run-1 migrated buckets on splunk-p2: 3 (900101-900103, GUID-suffixed)
+
+== Steady-state cluster view (read-only dbinspect via CM 172.20.20.91:8089, admin session) ==
+| dbinspect index=br_fixtures | stats count BY splunk_server   →   splunk-p1: 24, splunk-p2: 24
+i.e. every GUID bucket (incl. 90010X/90020X/90030X) is present on BOTH indexers once cluster
+replication has settled (~1-2 min after splunkd start).
+
+== Two-indexer verdict rows DO exist — B2 verify run (alt dir, run outside the restart race) ==
+/opt/splunk/var/log/bucket_roller-alt/bucket_roller_replication.tsv (CLI --verify, 02:26 p1 time):
+  113 PASS rows, hosts=2, host_list="splunk-p2 splunk-p1", incl. the migrated fixture buckets:
+  br_fixtures <guid> br_fixtures~900301~<guid>  2  splunk-p2 splunk-p1  PASS
+Those alt-TSV events were ingested into index=bucket_roller (sourcetype bucket_roller:replication,
+116 events from the alt source) AFTER the B2 splunkd restart — i.e. two-indexer verdict rows with
+host lists are present in the TSV and in the index. Console of that run:
+  "Replication proof: PASS — all 113 GUID buckets present on >= 2 indexers."
+
+== Verdict ==
+The replication feature works end-to-end (CM dbinspect query, per-bucket rows with host lists,
+SUMMARY line, TSV + index landing). BUT the in-run check fires ~7s after the POST snapshot,
+i.e. ~19s after SPLUNK_START, before p1 re-announces its buckets to the CM — so every in-run
+verdict undercounts hosts (hosts=1 [splunk-p2], FAIL) although both indexers hold the buckets
+seconds later. Root cause: no wait/retry for peer visibility in run_replication_check().
+Recommendation for owner trial: poll dbinspect-on-CM until hosts>=2 (bounded timeout) before
+writing verdicts, or re-run the check post-settlement. NOT faked here: in-run rows reported as-is.

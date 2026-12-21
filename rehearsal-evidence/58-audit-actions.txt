@@ -1,0 +1,36 @@
+bucket_roller v1.3.2 clicktest — audit-log action evidence (step 58)
+Source: /opt/splunk/var/log/bucket_roller/bucket_roller_audit.log on p1 (read-only grep, 2026-12-21)
+
+== RUN 1 (UI-launched, 900101-900103) — action lines for the migrated buckets ==
+1797818514|2026-12-21T02:01:54+00:00|RUN|-|version=1.3.2 mode=migrate pid=286757
+1797818519|2026-12-21T02:01:59+00:00|SNAPSHOT|PRE|indexes=1 total=18 pending=0
+1797818522|2026-12-21T02:02:02+00:00|ROLL_HOT_ERROR|br_fixtures|REST POST /data/indexes/br_fixtures/roll-hot-buckets FAILED rc=1
+1797818559|2026-12-21T02:02:39+00:00|SPLUNK_STOP|-|run_splunk stop
+1797818559|2026-12-21T02:02:39+00:00|GUID_RENAME|br_fixtures|db_1797155800_1797155800_900101 -> db_..._900101_0F42465D-3E96-4CEA-BC46-792FD80169F8
+1797818559|2026-12-21T02:02:39+00:00|GUID_RENAME|br_fixtures|db_1797155801_1797155801_900102 -> db_..._900102_0F42465D-3E96-4CEA-BC46-792FD80169F8
+1797818559|2026-12-21T02:02:39+00:00|GUID_RENAME|br_fixtures|db_1797155802_1797155802_900103 -> db_..._900103_0F42465D-3E96-4CEA-BC46-792FD80169F8
+1797818560|2026-12-21T02:02:40+00:00|CHOWN|br_fixtures|-R splunk:splunk /opt/splunk/var/lib/splunk/br_fixtures
+1797818590|2026-12-21T02:03:10+00:00|SPLUNK_START|-|run_splunk start
+1797818593|2026-12-21T02:03:13+00:00|SNAPSHOT|POST|indexes=1 total=18 pending=0
+1797818593|2026-12-21T02:03:13+00:00|PARITY|br_fixtures|PRE=18 POST=18 PASS
+1797818593|2026-12-21T02:03:13+00:00|PARITY|TOTAL|PRE=18 POST=18 PASS
+1797818593|2026-12-21T02:03:13+00:00|REPLICATION|-|PENDING cluster manager not configured (set CM_HOST/CM_USER/CM_PASS or use --cm-host/--cm-user/--cm-pass)
+
+== RUN 3 (UI-launched, 900301-900303) — LATEST run; full journey incl. ROLL_HOT success ==
+1797819267|2026-12-21T02:14:27+00:00|SNAPSHOT|PRE|indexes=1 total=24 pending=0
+1797819268|2026-12-21T02:14:28+00:00|ROLL_HOT|br_fixtures|REST POST /data/indexes/br_fixtures/roll-hot-buckets
+1797819291|2026-12-21T02:14:51+00:00|SPLUNK_STOP|-|run_splunk stop
+1797819291|2026-12-21T02:14:51+00:00|GUID_RENAME|br_fixtures|db_1797155800_1797155800_900301 -> db_..._900301_<guid>
+1797819291|2026-12-21T02:14:51+00:00|GUID_RENAME|br_fixtures|db_1797155801_1797155801_900302 -> db_..._900302_<guid>
+1797819291|2026-12-21T02:14:51+00:00|GUID_RENAME|br_fixtures|db_1797155802_1797155802_900303 -> db_..._900303_<guid>
+1797819291|2026-12-21T02:14:51+00:00|CHOWN|br_fixtures|-R splunk:splunk /opt/splunk/var/lib/splunk/br_fixtures
+1797819325|2026-12-21T02:15:25+00:00|SPLUNK_START|-|run_splunk start
+1797819335|2026-12-21T02:15:35+00:00|SNAPSHOT|POST|indexes=1 total=24 pending=0
+1797819335|2026-12-21T02:15:35+00:00|PARITY|br_fixtures|PRE=24 POST=24 PASS
+1797819335|2026-12-21T02:15:35+00:00|PARITY|TOTAL|PRE=24 POST=24 PASS
+1797819342|2026-12-21T02:15:42+00:00|REPLICATION|SUMMARY|checked=24 pass=0 fail=24  (see 64-replication-proof.txt: in-run host undercount race)
+
+== Notes ==
+- COLD_TO_WARM absent in ALL runs: br_fixtures colddb contains no legacy buckets (fixture shape — seed script places dirs under db/; colddb listing empty at run time). Not an app failure.
+- ROLL_HOT_ERROR in runs 1-2: splunk CLI ("su - splunk -c splunk _internal call ...") had no saved session; a splunkd restart invalidates the CLI session, so login must precede the launch. Run 3 (login immediately before launch) shows ROLL_HOT success. Environmental provisioning gap, handled honestly by the app (ERROR line + run continues).
+- Run 2 (900201-900203, UI-launched, 02:09:13-02:10:43) is in the same audit log between the two blocks above.

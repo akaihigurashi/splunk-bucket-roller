@@ -1,0 +1,17 @@
+bucket_roller v1.3.2 clicktest — runtime dir + launcher log ownership (step 69)
+Command: ls -l /opt/splunk/var/log/bucket_roller/   (p1, after run 3)
+
+total 72
+-rw-rw-rw- 1 root   root       0 Dec 21 02:14 bucket_roller.lock
+-rw-r--r-- 1 root   root    1287 Dec 21 02:15 bucket_roller.log
+-rw-r--r-- 1 root   root   13100 Dec 21 02:15 bucket_roller_audit.log
+-rw-r--r-- 1 root   root    1760 Dec 21 02:15 bucket_roller_eventcount_post.tsv
+-rw-r--r-- 1 root   root    1759 Dec 21 02:14 bucket_roller_eventcount_pre.tsv
+-rw------- 1 splunk splunk 32874 Dec 21 02:15 bucket_roller_launcher.log
+-rw-r--r-- 1 root   root    3044 Dec 21 02:15 bucket_roller_replication.tsv
+
+VERDICT: PASS — bucket_roller_launcher.log is owned splunk:splunk under the new dir
+(/opt/splunk/var/log/bucket_roller/), written by the SPLUNK user (launcher runs detached as
+splunk via the sudo probe); run-owned files are root:root (script runs as root), 0644/0666
+except the launcher log at 0600. Directory itself created by the v1.3.2 script (mkdir -p +
+chown splunk) — did NOT exist before the first UI-launched v1.3.2 run.

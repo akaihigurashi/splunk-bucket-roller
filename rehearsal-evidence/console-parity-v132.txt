@@ -1,0 +1,6 @@
+Total messages: 2 (Errors: 2, Warnings: 0)
+
+[ERROR] Failed to load resource: the server responded with a status of 404 (Not Found) @ http://172.20.20.92:8000/en-US/splunkd/__raw/servicesNS/admin/bucket_roller/static/appLogo.png:1
+[ERROR] Failed to load resource: the server responded with a status of 503 (Service Unavailable) @ http://172.20.20.92:8000/en-US/splunkd/__raw/servicesNS/admin/system/storage/collections/data/RecentlyViewedKO?limit=1&query=%7B%22%24and%22%3A%5B%7B%22type%22%3A1%7D%2C%7B%22id%22%3A%22bucket_roller_parity%22%7D%2C%7B%22app%22%3A%22bucket_roller%22%7D%5D%7D:1
+
+Baseline: ACCEPTED (appLogo.png 404 + RecentlyViewedKO KV-store 503). No other messages.
