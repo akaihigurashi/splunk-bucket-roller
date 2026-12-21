@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""brprobe — v1.5.1 INGESTION PROBE (custom search command).
+"""brprobe — v1.5.2 INGESTION PROBE (custom search command).
 
 WHAT IT DOES: a zero-credential end-to-end SELF-TEST of the audit-ingestion
 path — file -> inputs.conf monitor stanza -> index=bucket_roller -> visible
@@ -73,7 +73,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 
 # Verified truth about whether splunkd picks up a regenerated local/inputs.conf
 # WITHOUT a manual restart — established on the p1 lab (Splunk 9.4.16, gate

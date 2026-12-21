@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.5.2 — 2026-12-21
+
+Two hardenings of the "Test ingestion now" probe path — lab incident 2026-12-21
+(p1): the button sat on "Running ingestion preflight + writing a probe line…"
+forever.
+
+### Fixed
+- **postJob() client-side timeout** (`bucket_roller_start_migration.js`): the
+  POST /search/jobs dispatch via splunkweb can HANG (the job never reaches
+  splunkd) and the fetch had no timeout, so the button spun forever. The fetch
+  now runs under an `AbortController` with a 30 s budget; on abort the status
+  names the suspect ("server did not answer within 30 s — splunkweb/splunkd may
+  be wedged; check the node (splunk status, splunkd.log)"). All pre-existing
+  error paths byte-compatible; browsers without AbortController keep the old
+  behaviour.
+- **jobState() dispatchState feedback** (`bucket_roller_start_migration.js`):
+  the poll loop only recognised DONE/FAILED and otherwise polled silently every
+  500 ms — with a deadlocked search queue (base_max_searches slots exhausted by
+  zombie QUEUED/PARSING jobs) the user got zero feedback that their job was
+  QUEUED; on a customer node that reads as "the button does nothing". jobState
+  now takes an optional 4th arg `onState(state)`, fired ONLY on dispatchState
+  transitions (never per poll), and the probe call site wires it to a warn
+  status ("search job dispatched but QUEUED behind other searches
+  (dispatchState=QUEUED) — node may cap concurrent searches; close extra
+  bucket_roller tabs"). Other jobState call sites unchanged.
+
+### Changed
+- Version bump 1.5.1 → 1.5.2 everywhere it pins the current version: app.conf
+  `[launcher] version`, `VERSION=` in `bin/bucket_roller.sh` + header line 3,
+  `VERSION` + header tag in all four `bin/*.py` CSCs, all six view footers,
+  README `--version` output line. Historical "v1.5.x adds …" annotations kept.
+
 ## 1.5.1 — 2026-12-21
 
 Two fixes; no behaviour change outside the two items below.

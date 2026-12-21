@@ -175,16 +175,22 @@
     updateSummary(root);
   }
 
-  function jobState(sid, done, fail) {
+  function jobState(sid, done, fail, onState) {
     /* GET /search/jobs/{sid} -> entries[0].content.dispatchState (DONE = finished).
-       REST API tutorial "Creating searches using the REST API": poll the job. */
+       REST API tutorial "Creating searches using the REST API": poll the job.
+       v1.5.2 (lab incident 2026-12-21, p1): optional onState(state) fires ONLY on
+       dispatchState TRANSITIONS (QUEUED -> PARSING -> RUNNING -> DONE), never on
+       every poll — a deadlocked search queue parks jobs in QUEUED and the user
+       deserves feedback instead of silence. Existing 3-arg call sites unaffected. */
     var tries = 0;
+    var lastState = null;
     (function poll() {
       restGet(JOBS + "/" + encodeURIComponent(sid) + "?output_mode=json", function (j, err) {
         if (err) { fail(err); return; }
         /* Lab proof (p1 Splunk 9.4.16): job status returns `entry` singular where docs show `entries`; accept both. */
         var arr = j && (j.entry || j.entries);
         var st = arr && arr[0] && arr[0].content ? arr[0].content.dispatchState : null;
+        if (st && onState && st !== lastState) { lastState = st; onState(st); }
         if (st === "DONE") { done(); return; }
         /* FAILED is terminal too (lab-proven p1 9.4.16: a parse error ends the
            job in ms) — report it honestly instead of polling to the budget. */
@@ -230,9 +236,19 @@
     var h = csrfHeaders();
     h["Content-Type"] = "application/x-www-form-urlencoded";
     h["Accept"] = "application/json";
-    fetch(JOBS, {
+    /* v1.5.2 (lab incident 2026-12-21, p1): POST /search/jobs via splunkweb can
+       HANG — the job never reaches splunkd (deadlocked search queue) and without
+       a client-side timeout the button sat on "Running…" forever. Abort after
+       30 s and name the suspect. AbortController guard: browsers without it keep
+       the pre-v1.5.2 behaviour byte-for-byte. */
+    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = window.setTimeout(function () { if (ctrl) ctrl.abort(); }, 30000);
+    var opts = {
       method: "POST", credentials: "same-origin", headers: h, body: body.toString()
-    }).then(function (resp) {
+    };
+    if (ctrl) opts.signal = ctrl.signal;
+    fetch(JOBS, opts).then(function (resp) {
+      window.clearTimeout(timer);
       var ct = resp.headers.get("content-type") || "";
       if (resp.redirected || ct.indexOf("json") < 0) {
         cb(null, "session expired or non-JSON answer — reload the page / sign in again");
@@ -248,7 +264,15 @@
         }
         cb(j && j.sid ? j : null, j && j.sid ? null : "no sid in job-creation response");
       });
-    }).catch(function (e) { cb(null, String(e && e.message || e)); });
+    }).catch(function (e) {
+      window.clearTimeout(timer);
+      if (e && e.name === "AbortError") {
+        cb(null, "server did not answer within 30 s — splunkweb/splunkd may be wedged; " +
+                 "check the node (splunk status, splunkd.log)");
+        return;
+      }
+      cb(null, String(e && e.message || e));
+    });
   }
 
   function showJobStatus(root, sid) {
@@ -724,6 +748,17 @@
       }, function (err2) {
         setProbeStatus(root, "fail", "(x)", "brprobe job problem: " + err2);
         probeBusy = false; reenableProbe(root);
+      }, function (st) {
+        /* v1.5.2 (lab incident 2026-12-21, p1): the node's search queue can be
+           deadlocked (base_max_searches slots exhausted by zombie QUEUED/PARSING
+           jobs) — the probe job then parks in QUEUED and silent polling read as
+           "the button does nothing". Surface the state on transitions. */
+        if (st === "QUEUED" || st === "PARSING") {
+          setProbeStatus(root, "warn", "(!)",
+            "search job dispatched but " + st + " behind other searches" +
+            " (dispatchState=" + st + ") — node may cap concurrent searches;" +
+            " close extra bucket_roller tabs");
+        }
       });
     });
   }
