@@ -117,16 +117,17 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
 
 ### Any-GUID rename guard (feat)
 - **Renaming is now idempotent per bucket**: a bucket directory that already
-  carries a GUID suffix is no longer renamed again — skip decisions surface as
-  ADDITIVE audit rows (e.g. `GUID_SKIP`); every existing audit row shape stays
-  byte-identical (`GUID_RENAME`, `GUID_RENAME_ERROR`, per-index `PARITY`,
+  carries a valid GUID anywhere in the name is no longer renamed again — skip
+  decisions surface as ADDITIVE audit rows (e.g. `GUID_SKIP`); every existing
+  audit row shape stays byte-identical (`GUID_RENAME`, `GUID_RENAME_ERROR`, per-index `PARITY`,
   `SNAPSHOT` PRE/POST, `MODE`, `CHOWN`, `CHOWN_WARN`, `REPLICATION SUMMARY`).
 
 ### Legacy-only parity scope (feat)
 - **The console's parity comparison is scoped to buckets that were LEGACY at
-  PRE** — the bucket directories the run actually renames (no GUID suffix at
-  PRE time). The PRE snapshot records this as a 7th TSV column `pre_legacy`
-  (1/0 on PRE rows, blank on POST rows; additive — older rows still parse).
+  PRE** — the bucket directories the run actually renames (carrying no valid
+  GUID anywhere in the name at PRE time). The PRE snapshot records this as a
+  7th TSV column `pre_legacy` (1/0 on PRE rows, blank on POST rows; additive —
+  older rows still parse).
 - **The Parity view mirrors the scope**: the index-level totals panel's PRE
   side is now legacy-at-PRE-scoped (rows without `ec_pre_legacy` — pre-v1.4.0
   snapshots — fall back to whole-index comparison via `isnull`).
