@@ -117,7 +117,8 @@
     delta) / MISSING@POST (a scoped PRE bucket gone at POST = the console's
     hard FAIL, per bucket). PENDING = no numeric count on one side. Rows with
     ec_pre_legacy null/blank (pre-v1.4.0 snapshots, POST rows) never enter the
-    PRE side; the index-level totals panel above keeps the whole-index view.
+    PRE side; the index-level totals panel above keeps its per-index view
+    (PRE side likewise legacy-scoped).
   -->
   <row>
     <panel>
