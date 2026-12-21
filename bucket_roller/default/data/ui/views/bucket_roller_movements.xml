@@ -70,7 +70,7 @@
 | eval when=strftime(epoch,"%Y-%m-%d %H:%M:%S")
 | table when action target_index detail
 | sort - when
-| appendpipe [ stats count | where count=0 | eval when="NO MOVEMENT DATA", action="-", target_index="-", detail="The latest run recorded no bucket movements — or no run is recorded yet. To produce data: run bucket_roller/bin/bucket_roller.sh as root on this indexer; with --mgmt-user/--mgmt-pass for parity, --cm-host/--cm-user/--cm-pass for the replication proof." ]</query>
+| appendpipe [ stats count | where count=0 | eval when="NO MOVEMENT DATA", action="-", target_index="-", detail="The latest run recorded no bucket movements — or no run is recorded yet. To produce data: run bucket_roller/bin/bucket_roller.sh on this indexer; with --mgmt-user/--mgmt-pass for parity, --cm-host/--cm-user/--cm-pass for the replication proof." ]</query>
           <earliest>-30d@d</earliest>
           <latest>now</latest>
         </search>

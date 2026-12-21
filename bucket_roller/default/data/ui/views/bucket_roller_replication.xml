@@ -62,7 +62,7 @@
 | where keep=1
 | stats count as rows, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(rp_pending_reason) as pending_reason
 | eval state=case(rows=0,"NO DATA",isnotnull(checked),if(failed&gt;0,"FAIL","PASS"),isnotnull(pending_reason),"PENDING",true(),"UNKNOWN")
-| eval detail=case(rows=0,"No replication proof ingested yet. To produce one: run bucket_roller/bin/bucket_roller.sh as root on this indexer with --cm-host/--cm-user/--cm-pass (cluster manager), or re-run just the check with --verify.",isnotnull(pending_reason),"Cluster manager issue when the proof ran: "+pending_reason,true(),checked+" GUID buckets checked via the cluster manager.")
+| eval detail=case(rows=0,"No replication proof ingested yet. To produce one: run bucket_roller/bin/bucket_roller.sh on this indexer with --cm-host/--cm-user/--cm-pass (cluster manager), or re-run just the check with --verify.",isnotnull(pending_reason),"Cluster manager issue when the proof ran: "+pending_reason,true(),checked+" GUID buckets checked via the cluster manager.")
 | eval checked_show=if(isnull(checked),"-",tostring(checked))
 | eval passed_show=if(isnull(passed),"-",tostring(passed))
 | eval failed_show=if(isnull(failed),"-",tostring(failed))

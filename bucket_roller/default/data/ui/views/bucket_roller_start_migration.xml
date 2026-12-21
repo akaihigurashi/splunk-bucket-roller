@@ -125,7 +125,7 @@
 | eval when=strftime(epoch,"%Y-%m-%d %H:%M:%S")
 | table when action target_index detail
 | sort when
-| appendpipe [ stats count | where count=0 | eval when="NO RUN YET", action="-", target_index="-", detail="No migration run is recorded in the last 30 days. Start one above — or run bucket_roller/bin/bucket_roller.sh as root on this indexer (CLI fallback). Actions appear as they happen." ]</query>
+| appendpipe [ stats count | where count=0 | eval when="NO RUN YET", action="-", target_index="-", detail="No migration run is recorded in the last 30 days. Start one above — or run bucket_roller/bin/bucket_roller.sh on this indexer (CLI fallback). Actions appear as they happen." ]</query>
           <earliest>-30d@d</earliest>
           <latest>now</latest>
           <refresh>30</refresh>
