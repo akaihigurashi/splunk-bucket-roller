@@ -155,7 +155,7 @@
            job in ms) — report it honestly instead of polling to the budget. */
         if (st === "FAILED") {
           fail("search job " + sid + " ended in state FAILED — check" +
-               " /opt/splunk/var/log/splunk/search_messages.log for the" +
+               " <SPLUNK_HOME>/var/log/splunk/search_messages.log for the" +
                " dispatch error");
           return;
         }

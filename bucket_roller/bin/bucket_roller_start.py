@@ -54,17 +54,32 @@ import sys
 
 VERSION = "1.4.0"
 
-# Runtime paths (v1.3.2): all runtime files live under Splunk's own var tree
-# ($SPLUNK_HOME/var/log/bucket_roller by default) — splunk-user accessible by
-# construction on hardened hosts. Mirrors bin/bucket_roller.sh: the
-# SPLUNK_HOME / BUCKET_ROLLER_LOG_DIR / BUCKET_ROLLER_LOCK env overrides keep
-# working exactly as before. The app ships to /opt/splunk/etc/apps on every
-# instance; the CSC resolves its own location so a non-standard SPLUNK_HOME
-# still works for the script path, with the standard path as the documented
-# fallback.
+# Runtime paths (v1.3.2/v1.4.0): all runtime files live under Splunk's own var
+# tree ($SPLUNK_HOME/var/log/bucket_roller by default) — splunk-user accessible
+# by construction on hardened hosts. Mirrors bin/bucket_roller.sh: the
+# BUCKET_ROLLER_LOG_DIR / BUCKET_ROLLER_LOCK env overrides keep working exactly
+# as before. SPLUNK_HOME is DERIVED from this file's own location (bin/ is
+# always <SPLUNK_HOME>/etc/apps/bucket_roller/bin — four levels up): customer
+# homes are not /opt/splunk and a sudo-launched environment strips SPLUNK_HOME.
+# Sanity: the derived home must contain etc/. The explicit SPLUNK_HOME env
+# override is honoured ONLY when the derivation fails the sanity check.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(_HERE, "bucket_roller.sh")
-_SPLUNK_HOME = os.environ.get("SPLUNK_HOME") or "/opt/splunk"
+
+
+def _resolve_splunk_home():
+    """Derive SPLUNK_HOME from this file's location; env override only when the
+    derived path fails the sanity check (derived/etc must exist)."""
+    derived = os.path.abspath(os.path.join(_HERE, "..", "..", "..", ".."))
+    if os.path.isdir(os.path.join(derived, "etc")):
+        return derived
+    env_home = os.environ.get("SPLUNK_HOME")
+    if env_home and os.path.isdir(os.path.join(env_home, "etc")):
+        return env_home
+    return "/opt/splunk"  # standard-install last resort (documented default)
+
+
+_SPLUNK_HOME = _resolve_splunk_home()
 LOG_DIR = (os.environ.get("BUCKET_ROLLER_LOG_DIR")
            or os.path.join(_SPLUNK_HOME, "var", "log", "bucket_roller"))
 LAUNCHER_LOG = os.path.join(LOG_DIR, "bucket_roller_launcher.log")
