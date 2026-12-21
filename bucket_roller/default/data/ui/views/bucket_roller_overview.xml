@@ -122,7 +122,7 @@
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
 | where isnotnull(run_epoch) AND epoch&gt;=run_epoch
-| eval is_warn_err=if(match(action,"_ERROR$") OR action=="CHOWN_WARN",1,0)
+| eval is_warn_err=if(match(action,"_ERROR$") OR action=="CHOWN_WARN" OR action=="THAWEDDB_NOTE" OR (action=="PARITY" AND target_index!="TOTAL" AND match(detail,"FAIL")),1,0)
 | stats min(epoch) as run_start, max(epoch) as run_end,
       latest(eval(if(action=="RUN",detail,null()))) as run_detail,
       latest(eval(if(action=="MODE",detail,null()))) as mode_detail,
