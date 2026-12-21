@@ -59,7 +59,7 @@
 | eval side=if(match(source,"_pre\.tsv$"),"PRE","POST")
 | eval hdr_time=if(isnotnull(snapshot_ts),_time,null())
 | eventstats max(eval(if(side=="PRE",hdr_time,null()))) as pre_hdr, max(eval(if(side=="POST",hdr_time,null()))) as post_hdr
-| eval keep=case(isnotnull(run_epoch), _time &gt;= run_epoch - 120, side=="PRE" AND isnotnull(pre_hdr), _time &gt;= pre_hdr - 300, side=="POST" AND isnotnull(post_hdr), _time &gt;= post_hdr - 300, true(), 0)
+| eval keep=case(isnotnull(run_epoch) AND _time &gt;= run_epoch - 120, 1, side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0)
 | where keep=1
 | eval n=tonumber(ec_eventCount)
 | eval pre=if(side=="PRE" AND isnotnull(n),n,null())
@@ -99,7 +99,7 @@
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest snapshot window. No table rows yet? Run bucket_roller/bin/bucket_roller.sh as root on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
+          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest snapshot window. A --verify-only run produces no eventcount snapshots, so this view shows NO DATA until the next migration run. No table rows yet? Run bucket_roller/bin/bucket_roller.sh as root on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
             <span>bucket_roller app v1.3.2 · information security from the Swiss Alps</span>
