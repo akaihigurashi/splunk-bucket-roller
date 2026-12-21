@@ -1,4 +1,12 @@
-/* calaguard · bucket_roller — "Start Migration" view logic (v1.4.0).
+/* calaguard · bucket_roller — "Start Migration" view logic (v1.5.0).
+ *
+ * v1.5.0 adds the SESSION MODE flow (zero credentials): step 1 dispatches
+ * the brcapture PRE-capture pipeline (| dbinspect ... | brcapture ... |
+ * collect) as the logged-in user's session and then | brstart ...
+ * mode=session (detached rename-only spawn); step 2 dispatches the brverify
+ * POST-verify pipeline. Both commands make NO network call — the dbinspect
+ * rows arrive on their stdin because splunkd ran dbinspect server-side AS
+ * THIS USER; that is the whole channel. See the session section in the view.
  *
  * LOADING MECHANISM (Splunk docs): inline <script> tags in Simple XML <html>
  * panels are stripped by the sanitizer (live-verified on the legacy app line,
@@ -97,6 +105,8 @@
     return names;
   }
 
+  var sessionBusy = false;   /* v1.5.0: a session action is in flight */
+
   function updateSummary(root) {
     var el = root.querySelector("#br-start-summary");
     var n = selectedNames(root).length;
@@ -105,6 +115,12 @@
     }
     var cta = root.querySelector("#br-start-cta");
     if (cta) cta.disabled = (n === 0);
+    /* v1.5.0: the session-mode buttons act on the SAME selection; they stay
+       disabled while a session action is in flight (sessionBusy). */
+    var s1 = root.querySelector("#br-session-start");
+    var s2 = root.querySelector("#br-session-verify");
+    if (s1) s1.disabled = sessionBusy || (n === 0);
+    if (s2) s2.disabled = sessionBusy || (n === 0);
     var fb = root.querySelector("#br-start-fallback");
     if (fb) {
       var q = "| brstart indexes=" + (n ? selectedNames(root).join(",") : "");
@@ -245,6 +261,415 @@
     });
   }
 
+  /* ======================================================================
+   * v1.5.0 SESSION MODE (zero credentials) — step 1: PRE capture + session
+   * rename; step 2: POST verify. Channel: every search step runs as the
+   * logged-in user's session (the dbinspect pipeline below executes
+   * server-side as this user); the brcapture/brverify commands make NO
+   * network call and hold NO credential. Brand: aubergine interface buttons;
+   * the red migration CTA stays this view's ONE accent.
+   * ==================================================================== */
+
+  var SESSION_SOURCETYPE = "bucket_roller:session_snapshot";
+
+  function dbinspectPipeline(names, tail) {
+    /* Mirrors v1.4.0's exact dbinspect query (take_eventcount_snapshot in
+     * bin/bucket_roller.sh) as a search pipeline. rec_index rides along
+     * because `collect` RENAMES a result field named `index` on metadata
+     * collision (the census rec_index pattern). */
+    return "| dbinspect index=" + names.join(",") +
+      " | eval local=replace(bucketId,\"^[^~]+~([0-9]+)~.*\",\"\\\\1\")" +
+      " | eval rec_index=mvindex(split(bucketId,\"~\"),0)" +
+      " | table rec_index,bucketId,startEpoch,local,eventCount,state,path" +
+      " | " + tail;
+  }
+
+  function sessionRunId() {
+    /* Deterministic per invocation: UTC timestamp to the millisecond. */
+    return "run_" + new Date().toISOString().replace(/[^0-9A-Za-z]/g, "");
+  }
+
+  function setSessionStatus(root, kind, icon, text) {
+    var el = root.querySelector("#br-session-status");
+    if (!el) return;
+    el.className = "br-status br-" + kind;
+    el.innerHTML = '<span class="br-icon">' + esc(icon) + "</span><span>" + esc(text) + "</span>";
+  }
+
+  function confirmIndexedCapture(root, names, runId, tries) {
+    /* If `collect` consumed the rows, the capture job's results come back
+     * EMPTY — confirm the capture through the index instead (the rows land
+     * as sourcetype bucket_roller:session_snapshot). Bounded poll; the
+     * timeout is honest ("pending — check the audit log"), never a guess. */
+    var spl = "index=bucket_roller sourcetype=" + SESSION_SOURCETYPE +
+      " run_id=" + runId + " earliest=0 | stats count as n";
+    postJob(spl, function (j, err) {
+      if (err) {
+        setSessionStatus(root, "warn", "(!)",
+          "Capture dispatched (run_id=" + runId + ") but the index confirmation " +
+          "failed: " + err + " — check the SESSION_CAPTURE audit line below.");
+        sessionBusy = false; updateSummary(root);
+        return;
+      }
+      jobState(j.sid, function () {
+        restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=10",
+          function (res, rerr) {
+            var rows = (res && res.results) || [];
+            var n = rows.length ? parseInt(rows[0].n, 10) : 0;
+            if (rerr || !rows.length || !(n > 0)) {
+              if (tries > 0) {
+                window.setTimeout(function () { confirmIndexedCapture(root, names, runId, tries - 1); }, 2000);
+                return;
+              }
+              setSessionStatus(root, "warn", "(!)",
+                "Capture dispatched (run_id=" + runId + "); the index confirmation is still pending — " +
+                "check the SESSION_CAPTURE audit line below or search " + SESSION_SOURCETYPE + ".");
+              sessionBusy = false; updateSummary(root);
+              return;
+            }
+            setSessionStatus(root, "ok", "(ok)",
+              "PRE captured: " + n + " bucket rows indexed (run_id=" + runId + ").");
+            sessionBusy = false; updateSummary(root);
+          });
+      }, function (err2) {
+        setSessionStatus(root, "warn", "(!)",
+          "Capture dispatched (run_id=" + runId + "); index confirmation problem: " + err2);
+        sessionBusy = false; updateSummary(root);
+      });
+    });
+  }
+
+  function launchSessionRename(root, names) {
+    /* The detached spawn: | brstart indexes=<csv> mode=session — validates,
+     * tests the run lock, spawns bucket_roller.sh --session detached (survives
+     * the splunkd restart by design). */
+    var spl = "| brstart indexes=" + names.join(",") + " mode=session";
+    postJob(spl, function (j, err) {
+      if (err) {
+        setSessionStatus(root, "fail", "(x)", "Session rename dispatch failed: " + err);
+        sessionBusy = false; updateSummary(root);
+        return;
+      }
+      jobState(j.sid, function () {
+        restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=10",
+          function (res, rerr) {
+            var rows = (res && res.results) || [];
+            if (!rerr && rows.length) {
+              var r = rows[0];
+              if (r.status === "launched") {
+                setSessionStatus(root, "ok", "(ok)",
+                  "launched: " + (r.detail || "") + " — Splunk now stops for the rename window; " +
+                  "this browser will drop and reconnect. After SPLUNK_START appears in the timeline, run step 2 (Verify).");
+              } else if (r.status === "refused") {
+                setSessionStatus(root, "fail", "(x)", "rename refused: " + (r.detail || "(no detail)"));
+              } else {
+                setSessionStatus(root, "warn", "(!)", (r.status || "?") + ": " + (r.detail || ""));
+              }
+            } else {
+              setSessionStatus(root, "warn", "(!)",
+                "Session rename dispatched but the status line is unavailable" +
+                (rerr ? " (" + rerr + ")" : "") + " — splunkd may already be restarting; " +
+                "after the reconnect, watch the timeline below (SPLUNK_STOP → SPLUNK_START).");
+            }
+            sessionBusy = false; updateSummary(root);
+          });
+      }, function (err2) {
+        /* Transport failure while polling: most likely splunkd is already in
+         * the restart window (the spawn survives it) — honest uncertainty,
+         * never a fabricated launched/refused. */
+        setSessionStatus(root, "warn", "(!)",
+          "Session rename dispatched; status unknown (" + err2 + ") — splunkd may be " +
+          "restarting already. After the reconnect, watch the timeline below.");
+        sessionBusy = false; updateSummary(root);
+      });
+    });
+  }
+
+  function sessionStart(root) {
+    var names = selectedNames(root);
+    if (!names.length) {
+      setSessionStatus(root, "warn", "(!)", "Select at least one index first (the list above).");
+      return;
+    }
+    sessionBusy = true; updateSummary(root);
+    var runId = sessionRunId();
+    setSessionStatus(root, "info", "(i)",
+      "Step 1/2 — capturing PRE eventcounts as your session (run_id=" + runId + ")…");
+    var spl = dbinspectPipeline(names,
+      "brcapture indexes=" + names.join(",") + " run_id=" + runId +
+      " | collect index=bucket_roller sourcetype=" + SESSION_SOURCETYPE);
+    postJob(spl, function (j, err) {
+      if (err) {
+        setSessionStatus(root, "fail", "(x)", "PRE capture dispatch failed: " + err);
+        sessionBusy = false; updateSummary(root);
+        return;
+      }
+      jobState(j.sid, function () {
+        restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=5000",
+          function (res, rerr) {
+            var rows = (res && res.results) || [];
+            if (!rerr && rows.length && rows[0].status === "refused") {
+              setSessionStatus(root, "fail", "(x)", "capture refused: " + (rows[0].detail || "(no detail)"));
+              sessionBusy = false; updateSummary(root);
+              return;
+            }
+            if (!rerr && rows.length && typeof rows[0].run_id !== "undefined") {
+              /* collect passed the rows through — status straight from them. */
+              setSessionStatus(root, "ok", "(ok)",
+                "PRE captured: " + rows.length + " bucket rows (run_id=" + rows[0].run_id + ") — launching the session rename…");
+              launchSessionRename(root, names);
+              return;
+            }
+            /* rows empty/consumed by collect: confirm via the index. */
+            setSessionStatus(root, "info", "(i)",
+              "PRE capture dispatched — confirming in the index…");
+            confirmIndexedCapture(root, names, runId, 5);
+          });
+      }, function (err2) {
+        setSessionStatus(root, "fail", "(x)", "PRE capture job problem: " + err2);
+        sessionBusy = false; updateSummary(root);
+      });
+    });
+  }
+
+  function sessionVerify(root) {
+    var names = selectedNames(root);
+    if (!names.length) {
+      setSessionStatus(root, "warn", "(!)", "Select the index(es) to verify first (the list above).");
+      return;
+    }
+    sessionBusy = true; updateSummary(root);
+    setSessionStatus(root, "info", "(i)",
+      "Step 2/2 — verifying as your session (POST dbinspect vs the latest incomplete PRE run)…");
+    var spl = dbinspectPipeline(names, "brverify indexes=" + names.join(","));
+    postJob(spl, function (j, err) {
+      if (err) {
+        setSessionStatus(root, "fail", "(x)", "Verify dispatch failed: " + err);
+        sessionBusy = false; updateSummary(root);
+        return;
+      }
+      jobState(j.sid, function () {
+        restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=5000",
+          function (res, rerr) {
+            if (rerr) {
+              setSessionStatus(root, "fail", "(x)", "Verify results unavailable: " + rerr);
+              sessionBusy = false; updateSummary(root);
+              return;
+            }
+            var rows = (res && res.results) || [];
+            if (!rows.length) {
+              setSessionStatus(root, "warn", "(!)",
+                "Verify finished but returned no rows — check the search job / audit log.");
+              sessionBusy = false; updateSummary(root);
+              return;
+            }
+            if (rows[0].status === "refused") {
+              setSessionStatus(root, "fail", "(x)", "verify refused: " + (rows[0].detail || "(no detail)"));
+              sessionBusy = false; updateSummary(root);
+              return;
+            }
+            var tally = { MATCH: 0, NOTE: 0, MISMATCH: 0, MISSING: 0 };
+            for (var i = 0; i < rows.length; i++) {
+              if (typeof tally[rows[i].verdict] !== "undefined") tally[rows[i].verdict]++;
+            }
+            var verdict = (tally.MISMATCH + tally.MISSING) > 0 ? "FAIL" : "PASS";
+            setSessionStatus(root, verdict === "PASS" ? "ok" : "fail",
+              verdict === "PASS" ? "(ok)" : "(x)",
+              "verified — verdict " + verdict + ": MATCH=" + tally.MATCH +
+              " · NOTE=" + tally.NOTE + " (legacy hot buckets, never FAIL) · MISMATCH=" + tally.MISMATCH +
+              " · MISSING=" + tally.MISSING +
+              ". PARITY_DETAIL statements are in the audit log — see Movements/Parity.");
+            sessionBusy = false; updateSummary(root);
+          });
+      }, function (err2) {
+        setSessionStatus(root, "fail", "(x)", "Verify job problem: " + err2);
+        sessionBusy = false; updateSummary(root);
+      });
+    });
+  }
+
+  /* ======================================================================
+   * v1.5.0 INGESTION SELF-TEST (zero credentials) — "Test ingestion now".
+   * Dispatches | brprobe (preflight checks + writes ONE INGEST_PROBE audit
+   * line), renders the check rows, then CONFIRMS IN THE LOGGED-IN USER'S
+   * SESSION that the marker line reached index=bucket_roller (bounded ~30s
+   * auto-rechecks for monitor latency). No credentials anywhere: brprobe runs
+   * as the splunk user (filesystem stat + local `splunk btool` + its own
+   * script), and the confirmation search runs as THIS user via the same-origin
+   * REST dispatch above. The marker is matched JS-side (substring of the
+   * detail field) — robust to Splunk tokenizing the hyphenated node GUID
+   * inside it, and independent of the job time window.
+   * ==================================================================== */
+
+  var probeBusy = false;
+
+  function setProbeStatus(root, kind, icon, text) {
+    var el = root.querySelector("#br-probe-status");
+    if (!el) return;
+    el.className = "br-status br-" + kind;
+    el.innerHTML = '<span class="br-icon">' + esc(icon) + "</span><span>" + esc(text) + "</span>";
+  }
+
+  function reenableProbe(root) {
+    var b = root.querySelector("#br-probe-run");
+    if (b) b.disabled = false;
+  }
+
+  function renderProbeRows(root, rows) {
+    var box = root.querySelector("#br-probe-results");
+    if (!box) return;
+    if (!rows.length) { box.style.display = "none"; return; }
+    var html = '<div class="br-muted" style="margin-bottom:6px">Preflight checks (brprobe) — each row names the exact fix command on FAIL:</div>';
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var st = String(r.status || "?").toUpperCase();
+      var cls = st === "OK" ? "ok" : (st === "FAIL" ? "fail" : "warn");
+      var icon = st === "OK" ? "(ok)" : (st === "FAIL" ? "(x)" : "(!)");
+      html += '<div class="br-probe-row">' +
+        '<span class="br-probe-check">' + esc(r.check || "?") + "</span>" +
+        '<span class="br-probe-st ' + cls + '">' + icon + " " + esc(st) + "</span>" +
+        '<span class="br-probe-detail">' + esc(r.detail || "") + "</span>" +
+        "</div>";
+    }
+    box.innerHTML = html;
+    box.style.display = "block";
+  }
+
+  function extractMarker(rows) {
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].check === "probe_write") {
+        var m = /marker=(\S+)/.exec(rows[i].detail || "");
+        if (m) return m[1];
+      }
+    }
+    return "";
+  }
+
+  function preflightFailNames(rows) {
+    var bad = [];
+    for (var i = 0; i < rows.length; i++) {
+      if (String(rows[i].status || "").toUpperCase() === "FAIL") bad.push(rows[i].check);
+    }
+    return bad;
+  }
+
+  function confirmIngestion(root, marker, tries) {
+    /* Verify in the logged-in user's session: the probe line must appear as
+     * index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE.
+     * Bounded auto-rechecks (~3s x `tries`) for monitor latency. The marker is
+     * matched JS-side; the search is all-time (postJob pins earliest_time=0)
+     * with newest-first sort, so this probe's line (the newest marker) is the
+     * match regardless of the window. */
+    var spl = "index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE" +
+      " | sort - _time";
+    postJob(spl, function (j, err) {
+      if (err) {
+        setProbeStatus(root, "warn", "(!)",
+          "Probe line written, but the ingestion confirmation search failed: " + err +
+          " — re-run Test ingestion, or check index=bucket_roller action=INGEST_PROBE manually.");
+        probeBusy = false; reenableProbe(root);
+        return;
+      }
+      jobState(j.sid, function () {
+        restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=100",
+          function (res, rerr) {
+            var rows = (res && res.results) || [];
+            var hit = null;
+            for (var i = 0; i < rows.length; i++) {
+              if ((rows[i].detail || "").indexOf(marker) >= 0) { hit = rows[i]; break; }
+            }
+            if (hit) {
+              setProbeStatus(root, "ok", "(ok)",
+                "Ingestion CONFIRMED in your session — the probe line reached index=bucket_roller. " +
+                "_time=" + (hit._time || "?") + " · host=" + (hit.host || "?") +
+                " · sourcetype=" + (hit.sourcetype || "?") + " · marker=" + marker +
+                ". The audit path (file → monitor stanza → index → search) works on this node.");
+              probeBusy = false; reenableProbe(root);
+              return;
+            }
+            if (tries > 0) {
+              window.setTimeout(function () { confirmIngestion(root, marker, tries - 1); }, 3000);
+              return;
+            }
+            /* Timeout: written but not visible in ~30s. Name the likely cause
+             * (splunkd has not picked up the monitor config for the resolved
+             * dir) + the fix (restart), honestly — never a fabricated PASS. */
+            setProbeStatus(root, "fail", "(x)",
+              "Ingestion NOT confirmed within ~30s — the probe line was written to the audit log " +
+              "but has not appeared in index=bucket_roller yet. Most likely splunkd has not picked " +
+              "up the monitor config for the resolved log dir: restart splunkd to force the reload, " +
+              "then re-run Test ingestion. If a preflight row above is FAIL, fix that first — its " +
+              "detail names the exact command.");
+            probeBusy = false; reenableProbe(root);
+          });
+      }, function (err2) {
+        setProbeStatus(root, "warn", "(!)",
+          "Probe line written; ingestion confirmation job problem: " + err2 +
+          " — check index=bucket_roller action=INGEST_PROBE manually.");
+        probeBusy = false; reenableProbe(root);
+      });
+    });
+  }
+
+  function probeRun(root) {
+    if (probeBusy) return;
+    probeBusy = true;
+    var b = root.querySelector("#br-probe-run");
+    if (b) b.disabled = true;
+    setProbeStatus(root, "info", "(i)", "Running ingestion preflight + writing a probe line…");
+    var box = root.querySelector("#br-probe-results");
+    if (box) { box.style.display = "none"; box.innerHTML = ""; }
+    postJob("| brprobe", function (j, err) {
+      if (err) {
+        setProbeStatus(root, "fail", "(x)", "brprobe dispatch failed: " + err);
+        probeBusy = false; reenableProbe(root);
+        return;
+      }
+      jobState(j.sid, function () {
+        restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=50",
+          function (res, rerr) {
+            if (rerr) {
+              setProbeStatus(root, "fail", "(x)", "brprobe results unavailable: " + rerr);
+              probeBusy = false; reenableProbe(root);
+              return;
+            }
+            var rows = (res && res.results) || [];
+            renderProbeRows(root, rows);
+            if (!rows.length) {
+              setProbeStatus(root, "warn", "(!)", "brprobe returned no rows — check the search job.");
+              probeBusy = false; reenableProbe(root);
+              return;
+            }
+            var fails = preflightFailNames(rows);
+            var marker = extractMarker(rows);
+            if (!marker) {
+              /* The probe line was NOT written (probe_write failed or absent):
+               * nothing to confirm. Name the failing check(s) + fix. */
+              setProbeStatus(root, fails.length ? "fail" : "warn",
+                fails.length ? "(x)" : "(!)",
+                (fails.length ? "Preflight FAIL on " + fails.join(", ") + " — " : "brprobe did not write a probe line — ") +
+                "see the rows above for the exact fix command(s); re-run after fixing.");
+              probeBusy = false; reenableProbe(root);
+              return;
+            }
+            if (fails.length) {
+              setProbeStatus(root, "info", "(i)",
+                "Preflight FAIL on " + fails.join(", ") + " (see rows) — probe line written; " +
+                "confirming ingestion anyway…");
+            } else {
+              setProbeStatus(root, "info", "(i)",
+                "Preflight OK — probe line written; confirming it reached index=bucket_roller in " +
+                "your session (~30s)…");
+            }
+            confirmIngestion(root, marker, 10);  /* ~30s bounded */
+          });
+      }, function (err2) {
+        setProbeStatus(root, "fail", "(x)", "brprobe job problem: " + err2);
+        probeBusy = false; reenableProbe(root);
+      });
+    });
+  }
+
   function init(root) {
     /* 1) load the candidate list */
     setStatus(root, "info", "(i)", "Loading migration candidates from dbinspect...");
@@ -297,6 +722,19 @@
         window.setTimeout(function () { cta.disabled = selectedNames(root).length === 0; }, 15000);
       });
     });
+
+    /* 3) v1.5.0 session-mode buttons (same selection; aubergine interface
+     *    actions — the red CTA above stays the view's ONE accent). */
+    var scta = root.querySelector("#br-session-start");
+    if (scta) scta.addEventListener("click", function () { sessionStart(root); });
+    var vcta = root.querySelector("#br-session-verify");
+    if (vcta) vcta.addEventListener("click", function () { sessionVerify(root); });
+
+    /* 4) v1.5.0 ingestion self-test (aubergine interface button; NOT tied to
+     *    the index selection — the probe takes no arguments and proves the
+     *    audit-ingestion path for the whole node). */
+    var pcta = root.querySelector("#br-probe-run");
+    if (pcta) pcta.addEventListener("click", function () { probeRun(root); });
 
     updateSummary(root);
   }

@@ -1,5 +1,116 @@
 # Changelog
 
+## 1.5.0 — 2026-12-21
+
+**Session mode — migration verification with ZERO credentials.** Customer hard
+constraint: no credential files, no password env vars, no password CLI flags in the
+UI flow. Every search/REST step of the PRE → rename → verify cycle now runs as the
+logged-in Splunk user's session (`| dbinspect` executes server-side AS THAT USER).
+
+### Added
+- **`brcapture` custom search command** (`bin/bucket_roller_capture.py`). Consumes
+  the dbinspect rows of a search pipeline on stdin, writes them to the run file
+  `$SPLUNK_HOME/var/lib/bucket-roller/runs/<run_id>.tsv` (dir 0700, files 0600,
+  splunk-writable, OUTSIDE the app dir), and re-emits them enriched with
+  run_id/phase so a trailing `| collect index=bucket_roller
+  sourcetype=bucket_roller:session_snapshot` indexes them. `run_id` optional
+  (generated `run_<UTCts>` with collision suffix when absent); the UI passes its
+  own millisecond run_id so the status poll can name it. Audits one
+  `SESSION_CAPTURE` line per index. Refusals are honest single rows (the brstart
+  precedent). Stdlib only.
+- **`brverify` custom search command** (`bin/bucket_roller_verify.py`). Consumes
+  the POST dbinspect rows, AUTO-DISCOVERS the latest INCOMPLETE session run for
+  the requested indexes (no operator run-id copy-paste), compares PRE vs POST per
+  bucket and writes: per-bucket `PARITY_DETAIL` lines in v1.4.0's EXACT detail
+  format, per-index `PARITY` + `PARITY TOTAL` aggregates (v1.4.0 shapes — the
+  Overview tiles parse them unchanged), one `SESSION_VERIFY` summary, and a
+  `# phase=VERIFIED` marker that completes the run (discovery skips it next
+  time). Verdict rows also come back on stdout. Verdict rules: scope = legacy-at-
+  PRE buckets matched POST by `(creationTime, localId)`; warm/cold legacy buckets
+  require exact eventcount equality (MATCH / MISMATCH / MISSING); legacy HOT
+  buckets get verdict **NOTE** with pre/post/delta — never FAIL (their counts may
+  legitimately grow until the splunkd stop; session mode never rolls hot).
+- **`--session` flag in `bin/bucket_roller.sh`** — the rename-only half of the
+  zero-credential flow: NO REST, NO credential resolution, NO hot roll (audited
+  `ROLL_HOT_SKIPPED_SESSION` per index; hot buckets reopen on restart, new
+  buckets get the peer GUID natively), usual audited renames + splunkd
+  stop/restart. Discovers the session run files per index, marks them
+  `# phase=RENAMED` and audits `SESSION_RUN` (run_id + path). CM replication
+  proof SKIPPED BY DESIGN (audited `REPLICATION … SKIPPED session-mode` naming
+  the CM Proof view). RUN line carries `mode=session`. `--session` + `--verify`
+  refuse with exit 1 (session verification is `| brverify`). **All v1.4.0
+  flags/audit shapes/exit codes are byte-identical when `--session` is absent.**
+- **`brstart` `mode=session`** (`bin/bucket_roller_start.py`) — spawns the script
+  with `--session`; `mode=full` (default, the v1.4.0 spelling) keeps exact
+  v1.4.0 behaviour. Invalid mode refuses honestly.
+- **CM Proof view** (`bucket_roller_cm_proof`, nav entry added) — the session-mode
+  replication proof: the exact user-session queries for the cluster MANAGER
+  (`| rest /services/cluster/master/buckets` — per-bucket replica count + ≥2
+  verdict) and for any cluster member (peer-side `| rest /services/cluster/peer/
+  buckets` — cluster-ack semantics, honest that per-indexer replica counts are
+  master-only), screenshot guidance, and a panel rendering any census-style
+  placement rows already in index=bucket_roller. Zero credentials anywhere.
+- **Ingestion self-test — `brprobe` custom search command** (`bin/bucket_roller_probe.py`)
+  + a **"Test ingestion now"** button on the Start Migration view. A zero-credential
+  end-to-end self-test of the audit-ingestion path (file → inputs.conf monitor
+  stanza → index=bucket_roller → visible in search), proving/repairing the classic
+  trap: on a peer whose SPLUNK_HOME is not /opt/splunk the shipped config still
+  monitors the packaged /opt/splunk path (absent there), so audit lines are written
+  but never ingested until the self-heal regenerates local/inputs.conf on a run.
+  Preflight checks, each an honest result row (`check,status,detail` + exact fix
+  command on FAIL): `log_dir` (resolved dir exists + writable, created if needed);
+  `inputs_conf` (regenerates local/inputs.conf through the tool's SHARED generation
+  path — new internal `bucket_roller.sh --write-inputs-only` flag calling the
+  extracted `write_inputs_override()` function, ONE copy of the logic, no divergent
+  duplicate — and mirrors the self-heal removal when resolved dir == default);
+  `index_defined` (`splunk btool indexes list bucket_roller` — no auth; missing →
+  CM-bundle hint); `monitor_stanza` (`splunk btool inputs list` effective config
+  points at the resolved dir, naming a stale /opt/splunk path with the lab-verified
+  reload truth). Then writes ONE `INGEST_PROBE` audit line through the EXACT
+  `audit()` writer path (same file/format/sourcetype) with a unique marker (epoch +
+  random + node GUID) — grep-verified that no view can read it as a RUN line (every
+  run boundary is an exact `action=="RUN"` match). The UI confirms the marker
+  reached index=bucket_roller in the logged-in user's session (bounded ~30 s
+  auto-rechecks): PASS shows _time/host/sourcetype/marker, FAIL names the failing
+  check + fix. SPL fallback: `| brprobe`.
+- **Start Migration view: Session mode section** — two aubergine interface
+  buttons (brand: the red CTA stays the view's ONE accent) on the SAME index
+  selection: step 1 dispatches the brcapture PRE-capture pipeline (+ collect) and
+  then `| brstart … mode=session` (detached rename; survives the splunkd restart
+  by design); step 2 dispatches the brverify POST-verify pipeline and reports the
+  MATCH/NOTE/MISMATCH/MISSING tally. Honest empty/pending states throughout
+  (index-confirmation poll when `collect` consumes the rows; transport-failure
+  wording that names the restart window instead of fabricating a status). SPL
+  fallback for every step (no-JS path).
+- **Parity view: NOTE verdict** — third rex shape for the audit-statement panel
+  (`… verdict=NOTE delta=<d>`), aubergine `#3a1030` palette entry, and a
+  session-mode paragraph in the view's explanatory text.
+
+### Changed
+- **`write_inputs_override()` extracted in `bin/bucket_roller.sh`** — the v1.3.2
+  self-heal local/inputs.conf generation block becomes a shared function, called
+  by the normal run (`write_inputs_override || exit 1`, byte-identical behaviour)
+  AND by the new internal `--write-inputs-only` flag (the brprobe ingestion
+  self-test path). ONE copy of the logic, no divergent duplicate. Existing
+  fixture suite stays green (t1/t2 exercise the regeneration branch unchanged).
+- **Overview replication tiles** — additive SKIPPED case: a session-mode run's
+  `REPLICATION … SKIPPED` line renders the tile as "SKIPPED (session mode)" and
+  the run-summary row's replication note names the CM Proof view (no PENDING
+  misread).
+- **Version sync (house rule)** — `VERSION=` bumped in `bucket_roller.sh`,
+  `bucket_roller_start.py` (and carried by both new CSCs); `app.conf [launcher]
+  version` → 1.5.0 (served by `/services/apps/local/bucket_roller`); every view
+  footer → v1.5.0. README "Version sync" now documents the full mapping
+  (app inventory + per-component VERSION= + RUN audit line + footers).
+
+### Session-mode run-file contract
+`<runs>/<run_id>.tsv`: header `# bucket_roller session run v<ver> run_id=<R>
+phase=PRE indexes=<csv> created=<iso>`, column comment, then 8-column TSV rows
+(the v1.4.0 eventcount layout: index, bucketId, eventCount, creationTime,
+localId, bucketState, pre_legacy, dirName). Phase markers appended as comment
+lines: `# phase=RENAMED …` (rename half), `# phase=VERIFIED …` (brverify — run
+complete). `BUCKET_ROLLER_RUNS_DIR` overrides the directory.
+
 ## 1.4.0 — 2026-12-21
 
 **Root-optional / unprivileged customer mode.** Customer constraint: the operator

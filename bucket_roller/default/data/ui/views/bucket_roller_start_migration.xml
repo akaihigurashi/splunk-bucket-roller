@@ -1,6 +1,6 @@
 <dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration.js">
   <label>bucket_roller — Start Migration</label>
-  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the brstart custom command, which validates, refuses on lock/prerequisite problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
+  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the brstart custom command, which validates, refuses on lock/prerequisite problems and spawns the run detached. v1.5.0 adds an INGESTION SELF-TEST (zero credentials): a "Test ingestion now" button dispatches the brprobe command (preflight checks on the resolved log dir, local/inputs.conf regeneration for non-default SPLUNK_HOME peers, index definition + effective monitor stanza via btool — no auth), writes one INGEST_PROBE audit line, then confirms it reached index=bucket_roller in the logged-in user's session — proving the audit path before trusting a run. v1.5.0 also adds SESSION MODE (zero credentials): the same selection drives a brcapture PRE capture + session rename + brverify POST verify flow — every search step runs as the logged-in user's session. Live audit timeline of the latest run below. CLI remains the fallback.</description>
 
   <!--
     WHY THIS VIEW LOOKS THE WAY IT DOES:
@@ -59,6 +59,11 @@
           .br-summary { font-weight: 600; color: #3a1030; margin: 12px 0 8px 0; }
           .br-cta { background: #d8232a; color: #ffffff; border: none; border-radius: 8px; padding: 10px 22px; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 600; font-size: 15px; cursor: pointer; }
           .br-cta:disabled { opacity: 0.45; cursor: default; }
+          /* v1.5.0 session-mode actions: aubergine (interface) fill — the view
+             keeps exactly ONE accent-red CTA (the migration button above);
+             brand rule: red is the accent, aubergine is the interface. */
+          .br-cta2 { background: #3a1030; color: #ffffff; border: none; border-radius: 8px; padding: 10px 22px; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 600; font-size: 15px; cursor: pointer; }
+          .br-cta2:disabled { opacity: 0.45; cursor: default; }
           .br-status { display: flex; gap: 10px; align-items: baseline; border: 1px solid #e3d8e0; border-radius: 8px; background: #ffffff; padding: 10px 14px; margin-top: 12px; font-size: 14px; }
           .br-status .br-icon { font-weight: 700; }
           .br-ok .br-icon { color: #1d7348; }
@@ -66,6 +71,15 @@
           .br-fail .br-icon { color: #d8232a; }
           .br-warn .br-icon { color: #3a1030; }
           .br-info .br-icon { color: #5f5360; }
+          /* v1.5.0 ingestion self-test result rows (brprobe preflight) */
+          .br-probe-row { display: flex; gap: 8px; align-items: baseline; padding: 5px 0; border-bottom: 1px solid #e3d8e0; font-size: 13px; }
+          .br-probe-row:last-child { border-bottom: none; }
+          .br-probe-check { font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace; color: #3a1030; font-weight: 600; min-width: 128px; }
+          .br-probe-st { font-weight: 700; white-space: nowrap; }
+          .br-probe-st.ok { color: #1d7348; }
+          .br-probe-st.fail { color: #d8232a; }
+          .br-probe-st.warn { color: #3a1030; }
+          .br-probe-detail { color: #5f5360; flex: 1; }
           .br-fallback a { color: #3a1030; }
           .br-foot { border-top: 1px solid #e3d8e0; margin-top: 24px; padding-top: 12px; color: #5f5360; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
           .br-foot .br-wordmark { font-size: 14px; color: #3a1030; }
@@ -86,6 +100,20 @@
             recreate.</span>
           </div>
 
+          <!-- v1.5.0 INGESTION SELF-TEST (zero credentials). Brand: aubergine
+               interface button — the red migration CTA below stays the view's
+               ONE accent. This is the prerequisite proof: the migration's
+               Movements/Parity/Replication verdicts are only as trustworthy as
+               the audit ingestion behind them. -->
+          <div class="br-h2">Ingestion self-test — prove the audit path before you trust a run</div>
+          <div class="br-muted" style="margin-bottom:8px">A migration's proofs (Movements, Parity, Replication) read the tool's <span class="br-mono">bucket_roller_audit.log</span> through <span class="br-mono">index=bucket_roller</span>. This zero-credential self-test walks the whole path — log file → <span class="br-mono">inputs.conf</span> monitor stanza → index → visible in a search <strong>in your logged-in session</strong> — and repairs the classic trap: on a peer whose SPLUNK_HOME is not <span class="br-mono">/opt/splunk</span> the shipped config still monitors the packaged <span class="br-mono">/opt/splunk</span> path (which does not exist there), so audit lines are written but never ingested until the tool's self-heal regenerates <span class="br-mono">local/inputs.conf</span> on a run. It also confirms the <span class="br-mono">bucket_roller</span> index definition actually reached this node (CM bundle). No credential files, no password env vars, no password flags, no sudo.</div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+            <button type="button" class="br-cta2" id="br-probe-run">Test ingestion now</button>
+          </div>
+          <div class="br-status br-info" id="br-probe-status"><span class="br-icon">(i)</span><span>Click to run the preflight checks + write a probe line, then confirm it reached the index in your session (~30s).</span></div>
+          <div class="br-card" id="br-probe-results" style="display:none;margin-top:12px"></div>
+          <div class="br-muted br-fallback" style="margin-top:8px">SPL fallback (no JavaScript): run <span class="br-mono">| brprobe</span> in the Search app (it prints the preflight rows and writes the probe line), then confirm ingestion with <span class="br-mono">index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE</span>.</div>
+
           <div class="br-h2">1 — Migration candidates</div>
           <div class="br-muted" style="margin-bottom:8px">Indexes carrying at least one legacy
           (GUID-less) bucket directory — the same set the CLI would offer. The count is what a
@@ -100,6 +128,22 @@
           <div class="br-summary" id="br-start-summary">0 indexes selected</div>
           <button type="button" class="br-cta" id="br-start-cta" disabled="disabled">Start migration for selected indexes</button>
           <div class="br-status br-info" id="br-start-status"><span class="br-icon">(i)</span><span>Pick the indexes to migrate, then start.</span></div>
+
+          <!-- v1.5.0 SESSION MODE (zero credentials). The actions use the SAME
+               index selection as above. Brand: aubergine interface buttons —
+               the red CTA above stays the view's ONE accent. -->
+          <div class="br-h2">Session mode — migration verification with zero credentials</div>
+          <div class="br-muted" style="margin-bottom:8px">Uses the SAME index selection as above. Every search step runs as <strong>your logged-in Splunk user</strong> — no credential files, no password env vars, no password flags anywhere. Flow: <strong>step 1</strong> captures the PRE eventcounts (| dbinspect rows → run file + index), then launches the session rename — it stops Splunk while it renames the legacy bucket directories (no hot roll; hot buckets reopen on restart) and survives the restart by design; <strong>step 2</strong> (after Splunk is back — the timeline below shows SPLUNK_START) verifies PRE vs POST per bucket and writes the PARITY_DETAIL statements the Movements and Parity views render. The rename window drops this browser for ~a minute — reconnect, then verify.</div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+            <button type="button" class="br-cta2" id="br-session-start" disabled="disabled">1 · Capture PRE + start session rename</button>
+            <button type="button" class="br-cta2" id="br-session-verify" disabled="disabled">2 · Verify after the restart</button>
+          </div>
+          <div class="br-status br-info" id="br-session-status"><span class="br-icon">(i)</span><span>Pick the indexes above, then run step 1. After the restart completes (timeline shows SPLUNK_START), run step 2.</span></div>
+          <div class="br-muted br-fallback" style="margin-top:8px">SPL fallback (no JavaScript): capture —
+            <span class="br-mono">| dbinspect index=&lt;idx&gt; | eval local=replace(bucketId,"^[^~]+~([0-9]+)~.*","\\1") | eval rec_index=mvindex(split(bucketId,"~"),0) | table rec_index,bucketId,startEpoch,local,eventCount,state,path | brcapture indexes=&lt;idx&gt;</span>;
+            rename — <span class="br-mono">| brstart indexes=&lt;idx&gt; mode=session</span>;
+            verify — <span class="br-mono">same dbinspect pipeline as capture, ending in | brverify indexes=&lt;idx&gt;</span>
+            (full pipelines incl. the collect clause: README “Session mode”).</div>
 
           <div class="br-muted br-fallback" style="margin-top:16px">SPL fallback (same action,
           no JavaScript needed): open
@@ -148,7 +192,7 @@
           never hidden). Full per-bucket detail lives on the Movements view.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.4.0 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.5.0 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

@@ -81,8 +81,9 @@
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
 | where isnotnull(run_epoch) AND epoch&gt;=run_epoch AND action="REPLICATION"
 | rex field=detail "^checked=(?&lt;rp_checked&gt;\d+)\s+pass=(?&lt;rp_pass&gt;\d+)\s+fail=(?&lt;rp_fail&gt;\d+)"
-| stats count as n, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(run_epoch) as re
-| eval replication=case(isnull(re),"NO DATA",isnull(checked),"PENDING (no summary line)",failed&gt;0,"FAIL "+failed+" of "+checked,passed=checked,"PASS "+passed+"/"+checked,true(),passed+"/"+checked+" pass")
+| eval rp_skipped=if(match(detail,"^SKIPPED"),detail,null())
+| stats count as n, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(rp_skipped) as skipped, latest(run_epoch) as re
+| eval replication=case(isnull(re),"NO DATA",isnotnull(skipped),"SKIPPED (session mode)",isnull(checked),"PENDING (no summary line)",failed&gt;0,"FAIL "+failed+" of "+checked,passed=checked,"PASS "+passed+"/"+checked,true(),passed+"/"+checked+" pass")
 | appendpipe [ stats count | where count=0 | eval replication="NO DATA" ]
 | fields replication</query>
           <earliest>-30d@d</earliest>
@@ -131,6 +132,7 @@
       dc(eval(if(action=="COLD_TO_WARM" OR action=="COLD_TO_WARM_ERROR" OR action=="GUID_RENAME" OR action=="GUID_RENAME_ERROR" OR (action=="PARITY" AND target_index!="TOTAL"),target_index,null()))) as idx_count,
       latest(eval(if(action=="PARITY" AND target_index=="TOTAL",detail,null()))) as parity_detail,
       latest(eval(if(action=="REPLICATION" AND target_index=="SUMMARY",detail,null()))) as repl_summary,
+      latest(eval(if(action=="REPLICATION" AND target_index=="-" AND match(detail,"^SKIPPED"),detail,null()))) as repl_skipped,
       latest(eval(if(action=="REPLICATION" AND target_index=="-",detail,null()))) as repl_pending
 | eval run_started=if(isnull(run_start),"NO RUN",strftime(run_start,"%Y-%m-%d %H:%M:%S")),
       run_ended=if(isnull(run_end),"-",strftime(run_end,"%Y-%m-%d %H:%M:%S")),
@@ -142,7 +144,7 @@
       pre_n=if(match(parity_detail,"PRE=[0-9]+"),tonumber(replace(parity_detail,"^.*PRE=([0-9]+).*","\\1")),-1),
       post_n=if(match(parity_detail,"POST=[0-9]+"),tonumber(replace(parity_detail,"^.*POST=([0-9]+).*","\\1")),-1),
       parity_delta=case(isnull(parity_detail),"NO DATA",true(),if(pre_n&lt;0 OR post_n&lt;0,"UNPARSED",tostring(post_n-pre_n)+" ("+pre_n+" -&gt; "+post_n+")")),
-      replication_verdict=case(isnull(run_detail),"NO DATA",isnull(repl_summary),"PENDING (no summary line)",true(),replace(repl_summary,"^checked=([0-9]+) pass=([0-9]+).*","pass=\\2 checked=\\1")),
+      replication_verdict=case(isnull(run_detail),"NO DATA",isnotnull(repl_skipped),"SKIPPED (session mode)",isnull(repl_summary),"PENDING (no summary line)",true(),replace(repl_summary,"^checked=([0-9]+) pass=([0-9]+).*","pass=\\2 checked=\\1")),
       repl_note=if(isnull(repl_summary),if(isnull(repl_pending),"-",repl_pending),"-")
 | eval idx_count=if(isnull(run_detail),"-",idx_count), movements=if(isnull(run_detail),"-",movements), warn_err=if(isnull(run_detail),"-",warn_err)
 | eval idx_count=if(isnull(idx_count),0,idx_count)
@@ -201,7 +203,7 @@
           </div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.4.0 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.5.0 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

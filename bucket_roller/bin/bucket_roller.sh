@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.4.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.5.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -41,11 +41,28 @@
 # their own FOREIGN GUID — appending the instance GUID to them was
 # double-GUID corruption); skips summarize as ONE additive GUID_SKIP audit
 # row per index (shared bucket_name_has_guid() detection).
-# See README "Running without root (customer mode)".
+# v1.5.0 adds SESSION MODE (--session): migration + verification with ZERO
+# credentials (customer hard constraint: no credential files, no password env
+# vars or CLI flags in the UI flow). Every search/REST step then runs as the
+# LOGGED-IN Splunk user's session — the app's brcapture/brverify custom search
+# commands pipe `| dbinspect` rows (server-side, as that user) into a run file
+# under $SPLUNK_HOME/var/lib/bucket-roller/runs/<run_id>.tsv (0600, splunk-
+# writable) and index them via collect; this script's --session run is the
+# RENAME half only: no REST, no credential resolution, no hot roll (ROLL_HOT_
+# SKIPPED_SESSION audit line — hot buckets reopen on restart and new buckets
+# get the peer GUID natively), the usual audited renames + stop/restart, and
+# the CM replication proof skipped by design (the CM Proof view carries the
+# user-session query for the CM). brverify compares PRE vs POST per bucket and
+# writes PARITY_DETAIL lines in v1.4.0's exact format (legacy HOT buckets get
+# a NOTE verdict — never FAIL). The v1.4.0 CLI/credential paths are UNCHANGED
+# (additive only — every flag, audit shape and exit code below behaves
+# byte-identically without --session).
+# See README "Running without root (customer mode)" + "Session mode (zero
+# credentials)".
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 
 # Color definitions
 RED='\033[0;31m'
@@ -105,6 +122,13 @@ AUDIT_LOG="${BUCKET_ROLLER_AUDIT_LOG:-$LOG_DIR/bucket_roller_audit.log}"
 PRE_TSV="$LOG_DIR/bucket_roller_eventcount_pre.tsv"
 POST_TSV="$LOG_DIR/bucket_roller_eventcount_post.tsv"
 REPLICATION_TSV="$LOG_DIR/bucket_roller_replication.tsv"
+
+# v1.5.0 session-mode run files: <run_id>.tsv per PRE capture, written by the
+# brcapture custom search command (as the splunk user) and read/marked by
+# bin/brverify + this script's --session rename half. Splunk-writable dir
+# OUTSIDE the app dir (runtime files under etc/apps are wiped on redeploy):
+# dir 0700, files 0600 (contract). Override: BUCKET_ROLLER_RUNS_DIR.
+RUNS_DIR="${BUCKET_ROLLER_RUNS_DIR:-$SPLUNK_HOME/var/lib/bucket-roller/runs}"
 
 # In-run replication wait (v1.3.2 clicktest fix): after SPLUNK_START a peer may
 # not have re-announced its renamed buckets to the CM yet — a single immediate
@@ -295,6 +319,8 @@ cred_source_line() {
 }
 
 VERIFY_MODE=0
+SESSION_MODE=0   # v1.5.0 --session: rename-only half of the zero-credential flow
+WRITE_INPUTS_ONLY=0   # v1.5.0 internal: regenerate local/inputs.conf then exit (brprobe)
 multi_mode=0
 YES_MODE=0
 
@@ -365,6 +391,18 @@ Options:
   --verify            replication-proof mode: re-runnable check that every
                       GUID bucket exists on >= 2 indexers (via cluster manager);
                       performs NO migration and asks no questions
+  --session           v1.5.0 SESSION MODE (zero credentials): the rename-only
+                      half of the UI flow — no REST calls, no credential
+                      resolution, no hot roll (ROLL_HOT_SKIPPED_SESSION audit
+                      line; hot buckets reopen on restart, new buckets get the
+                      peer GUID natively), usual audited renames + splunkd
+                      stop/restart, CM replication proof skipped by design.
+                      PRE capture happens BEFORE the run as the logged-in user's
+                      session (| brcapture ... -> run file under
+                      $SPLUNK_HOME/var/lib/bucket-roller/runs/), POST verify
+                      AFTER it (| brverify ...). Pair with --yes/--indexes like
+                      the UI launcher does. All v1.4.0 flags/behaviour are
+                      unchanged when --session is absent.
   --mgmt-user USER    Splunk management user for local dbinspect REST (Feature B)
                       (env: SPLUNK_MGMT_USER; host/port: SPLUNK_MGMT_HOST/SPLUNK_MGMT_PORT,
                       default localhost:8089)
@@ -406,6 +444,11 @@ Environment overrides (mainly for testing):
   BUCKET_ROLLER_REPLICATION_INTERVAL
                            seconds between in-run replication wait polls
                            (default 15)
+  BUCKET_ROLLER_RUNS_DIR   v1.5.0 session-mode run-file directory (default
+                           $SPLUNK_HOME/var/lib/bucket-roller/runs — dir 0700,
+                           run files 0600; written by the brcapture custom
+                           search command, read/marked by brverify and the
+                           --session rename half)
 
 Exit codes: 0 success (or PENDING), 1 error (incl. aborted at prompt,
 invalid --indexes name, or another run holding the lock),
@@ -446,6 +489,77 @@ validate_cli_indexes() {
     return 0
 }
 
+# write_inputs_override — v1.3.2 self-healing local override, v1.5.0 EXTRACTED
+# into a SHARED function so the ingestion probe (brprobe, via the internal
+# --write-inputs-only flag) and this script's normal run use ONE copy of the
+# generation logic (no divergent duplicate — contract). default/inputs.conf
+# monitors the packaged default path ($BR_DEFAULT_LOG_DIR). Whenever the
+# RESOLVED log dir ($LOG_DIR) differs — custom SPLUNK_HOME, or a
+# BUCKET_ROLLER_LOG_DIR override (hardened hosts, mounted volumes, the
+# /u01/splunk peer case) — regenerate the installed app's local/inputs.conf
+# with the same 5 stanzas pointed at the resolved dir, so ingestion follows
+# the tool with no manual edit. Idempotent: byte-identical on every start;
+# root mode keeps it root-owned 0644, unprivileged mode creates it
+# splunk-owned 0644 (v1.4.0 — noted in the log line about the override).
+# When the resolved dir IS the packaged default, nothing is written — and a
+# stale tool-generated local/inputs.conf from an earlier run with a different
+# dir is REMOVED (self-heal symmetry, verifier MINOR A).
+# Returns 1 ONLY on a conf-write failure (the normal-run caller exits 1; the
+# probe caller propagates the rc). Stale-removal failure is a named ERROR, not
+# fatal. Depends on globals set before call time: LOG_DIR, BR_DEFAULT_LOG_DIR,
+# VERSION, IS_ROOT, SPLUNK_USER, SPLUNK_GROUP, log().
+write_inputs_override() {
+    local BR_LOCAL_INPUTS="$SPLUNK_HOME/etc/apps/bucket_roller/local/inputs.conf"
+    if [[ "$LOG_DIR" != "$BR_DEFAULT_LOG_DIR" ]]; then
+        mkdir -p "$(dirname "$BR_LOCAL_INPUTS")" 2>/dev/null
+        {
+            echo "# GENERATED by bin/bucket_roller.sh v$VERSION — tool-managed, do not edit."
+            echo "# Regenerated on every run: the resolved log dir differs from the packaged"
+            echo "# default ($BR_DEFAULT_LOG_DIR). Mirrors default/inputs.conf with paths"
+            echo "# derived from the resolved log dir: $LOG_DIR"
+            echo ""
+            for br_pair in \
+                "bucket_roller.log|bucket_roller:log" \
+                "bucket_roller_audit.log|bucket_roller:audit" \
+                "bucket_roller_eventcount_pre.tsv|bucket_roller:eventcount" \
+                "bucket_roller_eventcount_post.tsv|bucket_roller:eventcount" \
+                "bucket_roller_replication.tsv|bucket_roller:replication"; do
+                echo "[monitor://$LOG_DIR/${br_pair%%|*}]"
+                echo "index = bucket_roller"
+                echo "sourcetype = ${br_pair##*|}"
+                echo ""
+            done
+        } > "$BR_LOCAL_INPUTS" 2>/dev/null || {
+            echo "ERROR: Cannot write $BR_LOCAL_INPUTS" >&2
+            return 1
+        }
+        # v1.4.0: root mode keeps root:root (today's posture); unprivileged mode
+        # cannot chown root — the override is created $SPLUNK_USER-owned 0644
+        # instead (same content, same 5 stanzas); the downgrade is noted in the
+        # same log line about the override.
+        if [[ $IS_ROOT -eq 1 ]]; then
+            chown root:root "$BR_LOCAL_INPUTS" 2>/dev/null
+        else
+            chown "$SPLUNK_USER:$SPLUNK_GROUP" "$BR_LOCAL_INPUTS" 2>/dev/null
+            log INFO "Generated tool-managed local override $BR_LOCAL_INPUTS (resolved log dir differs from the packaged default $BR_DEFAULT_LOG_DIR) — root-posture DOWNGRADE: unprivileged mode creates it ${SPLUNK_USER}:${SPLUNK_GROUP}-owned 0644 instead of root:root. Admin fix for the root posture: sudo chown root:root $BR_LOCAL_INPUTS"
+        fi
+        chmod 0644 "$BR_LOCAL_INPUTS" 2>/dev/null
+    else
+        # Reverted to the packaged default: a leftover tool-generated override
+        # would keep monitoring the abandoned dir. Remove it and note it in the
+        # MAIN log only (no new audit action type — audit schema/transforms
+        # unchanged).
+        if [[ -f "$BR_LOCAL_INPUTS" ]]; then
+            if rm -f "$BR_LOCAL_INPUTS"; then
+                log INFO "Removed stale $BR_LOCAL_INPUTS (tool-generated local override): the resolved log dir matches the packaged default ($BR_DEFAULT_LOG_DIR)."
+            else
+                echo "ERROR: Cannot remove stale $BR_LOCAL_INPUTS — monitor inputs may keep pointing at the abandoned log dir." >&2
+            fi
+        fi
+    fi
+    return 0
+}
+
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -459,6 +573,24 @@ parse_args() {
                 ;;
             --verify)
                 VERIFY_MODE=1
+                shift
+                ;;
+            # v1.5.0 session mode: the rename-only half of the zero-credential
+            # flow (the UI launcher spawns this with --session when the user
+            # picked "session mode"; CLI users pass it explicitly). No REST,
+            # no credential resolution, no hot roll, no CM proof — see usage().
+            --session)
+                SESSION_MODE=1
+                shift
+                ;;
+            # v1.5.0 INTERNAL (ingestion probe): regenerate (or remove) the
+            # tool-managed local/inputs.conf through the EXACT shared generation
+            # path a real run uses, then exit — no lock, no migration, no REST,
+            # no credential handling. The brprobe CSC calls this to prove/repair
+            # the audit-ingestion path before the first migration run. Not part
+            # of the public CLI surface (undocumented in usage() on purpose).
+            --write-inputs-only)
+                WRITE_INPUTS_ONLY=1
                 shift
                 ;;
             --yes)
@@ -548,15 +680,34 @@ parse_args() {
 
 parse_args "$@"
 
-# v1.4.0: ensure the var-lib credential source exists (dir 0700 + file 0600
-# template) — AFTER arg parsing so --version/--help stay side-effect-free.
-# Best effort; never fails the run (the /etc source keeps working regardless).
+# v1.5.0 INTERNAL ingestion-probe mode (brprobe): regenerate (or remove, when
+# the resolved dir IS the packaged default) the tool-managed local/inputs.conf
+# through the EXACT shared generation path a real run uses (write_inputs_
+# override — one copy, no divergent duplicate), then exit. NO lock, NO
+# migration, NO REST, NO credential handling — this is a diagnostic the probe
+# runs BEFORE the first migration to prove/repair the audit-ingestion path.
+# Minimal setup so the function's log()/chown() work; LOG_DIR/BR_DEFAULT_LOG_
+# DIR/VERSION/SPLUNK_USER/SPLUNK_GROUP are already resolved at the top.
+if [[ $WRITE_INPUTS_ONLY -eq 1 ]]; then
+    IS_ROOT=0; [[ $EUID -eq 0 ]] && IS_ROOT=1
+    RUN_USER="$(id -un 2>/dev/null || echo "uid=$EUID")"
+    mkdir -p "$LOG_DIR" 2>/dev/null
+    touch "$LOG_FILE" 2>/dev/null || true
+    write_inputs_override
+    exit $?
+fi
+
+# v1.4.0 (unprivileged): ensure the var-lib credential source exists (dir 0700 +
+# file 0600 template) — AFTER arg parsing so --version/--help stay side-effect-
+# free. Best effort; never fails the run (the /etc source keeps working
+# regardless). v1.5.0: SKIPPED in session mode — the zero-credential flow must
+# not create/touch credential sources at all (additive: full mode unchanged).
 # v1.4.0 M3 (root byte-identity): SKIPPED in root mode — creating/chmoding
 # $SPLUNK_HOME/var/lib/bucket-roller/credentials.conf is a filesystem side
 # effect the root posture must not carry (root keeps EXACTLY the v1.3.2
 # footprint; the var-lib source is the customer-mode convenience). The file
 # is still READ as a credential source in both modes (load_credential_file).
-if [[ $EUID -ne 0 ]]; then
+if [[ $EUID -ne 0 && $SESSION_MODE -eq 0 ]]; then
     ensure_var_cred_source
 fi
 
@@ -618,17 +769,23 @@ make_readable "$LOG_FILE"
 
 # v1.3.2/v1.4.0: credential posture + source report (main log only; source
 # NAMES, never secret values). A group/world-readable credential file is a
-# WARNING, not a refusal — the run keeps working.
-if [[ -n "$CRED_ETC_UNREADABLE" ]]; then
-    log WARNING "Credential file $CRED_FILE_PATH exists but is NOT readable by user $(id -un 2>/dev/null || echo "uid=$EUID") (owner $(stat -c '%U' "$CRED_FILE_PATH" 2>/dev/null || echo '?'), mode $(stat -c '%a' "$CRED_FILE_PATH" 2>/dev/null || echo '?')) — falling through to the var-lib source $CRED_VAR_FILE. Admin fix: sudo chown $SPLUNK_USER:$SPLUNK_GROUP $CRED_FILE_PATH && sudo chmod 0644 $CRED_FILE_PATH (or move the keys to $CRED_VAR_FILE, splunk-owned 0600)."
+# WARNING, not a refusal — the run keeps working. v1.5.0: SKIPPED in session
+# mode — the zero-credential flow resolves/uses NO credentials and says so
+# instead (additive: full mode byte-identical).
+if [[ $SESSION_MODE -eq 1 ]]; then
+    log INFO "Session mode (--session): no credentials used or required — every search/REST step runs as the logged-in Splunk user's session (brcapture PRE capture / brverify POST verify); this run is the rename half only."
+else
+    if [[ -n "$CRED_ETC_UNREADABLE" ]]; then
+        log WARNING "Credential file $CRED_FILE_PATH exists but is NOT readable by user $(id -un 2>/dev/null || echo "uid=$EUID") (owner $(stat -c '%U' "$CRED_FILE_PATH" 2>/dev/null || echo '?'), mode $(stat -c '%a' "$CRED_FILE_PATH" 2>/dev/null || echo '?')) — falling through to the var-lib source $CRED_VAR_FILE. Admin fix: sudo chown $SPLUNK_USER:$SPLUNK_GROUP $CRED_FILE_PATH && sudo chmod 0644 $CRED_FILE_PATH (or move the keys to $CRED_VAR_FILE, splunk-owned 0600)."
+    fi
+    if [[ -n "$CRED_FILE_MODE_WARN" ]]; then
+        log WARNING "Credential file $CRED_FILE_PATH is group/world-readable (mode $CRED_FILE_MODE_WARN) — required posture: root-owned 0600. Fix with: chmod 0600 $CRED_FILE_PATH (the run continues)."
+    fi
+    if [[ -n "$CRED_VAR_MODE_WARN" ]]; then
+        log WARNING "Credential file $CRED_VAR_FILE is group/world-readable (mode $CRED_VAR_MODE_WARN) — required posture: splunk-owned 0600. Fix with: chmod 0600 $CRED_VAR_FILE (the run continues)."
+    fi
+    log INFO "Credential sources: $(cred_source_line)"
 fi
-if [[ -n "$CRED_FILE_MODE_WARN" ]]; then
-    log WARNING "Credential file $CRED_FILE_PATH is group/world-readable (mode $CRED_FILE_MODE_WARN) — required posture: root-owned 0600. Fix with: chmod 0600 $CRED_FILE_PATH (the run continues)."
-fi
-if [[ -n "$CRED_VAR_MODE_WARN" ]]; then
-    log WARNING "Credential file $CRED_VAR_FILE is group/world-readable (mode $CRED_VAR_MODE_WARN) — required posture: splunk-owned 0600. Fix with: chmod 0600 $CRED_VAR_FILE (the run continues)."
-fi
-log INFO "Credential sources: $(cred_source_line)"
 
 # v1.4.0: ROOT-OPTIONAL (customer constraint: the operator cannot sudo on
 # customer indexers). EUID==0 -> EXACTLY the historical root posture (every
@@ -686,54 +843,12 @@ make_readable "$LOG_DIR"
 # When the resolved dir IS the packaged default, nothing is
 # written — and a stale tool-generated local/inputs.conf from an earlier run
 # with a different dir is REMOVED (self-heal symmetry, verifier MINOR A).
-BR_LOCAL_INPUTS="$SPLUNK_HOME/etc/apps/bucket_roller/local/inputs.conf"
-if [[ "$LOG_DIR" != "$BR_DEFAULT_LOG_DIR" ]]; then
-    mkdir -p "$(dirname "$BR_LOCAL_INPUTS")" 2>/dev/null
-    {
-        echo "# GENERATED by bin/bucket_roller.sh v$VERSION — tool-managed, do not edit."
-        echo "# Regenerated on every run: the resolved log dir differs from the packaged"
-        echo "# default ($BR_DEFAULT_LOG_DIR). Mirrors default/inputs.conf with paths"
-        echo "# derived from the resolved log dir: $LOG_DIR"
-        echo ""
-        for br_pair in \
-            "bucket_roller.log|bucket_roller:log" \
-            "bucket_roller_audit.log|bucket_roller:audit" \
-            "bucket_roller_eventcount_pre.tsv|bucket_roller:eventcount" \
-            "bucket_roller_eventcount_post.tsv|bucket_roller:eventcount" \
-            "bucket_roller_replication.tsv|bucket_roller:replication"; do
-            echo "[monitor://$LOG_DIR/${br_pair%%|*}]"
-            echo "index = bucket_roller"
-            echo "sourcetype = ${br_pair##*|}"
-            echo ""
-        done
-    } > "$BR_LOCAL_INPUTS" 2>/dev/null || {
-        echo "ERROR: Cannot write $BR_LOCAL_INPUTS" >&2
-        exit 1
-    }
-    # v1.4.0: root mode keeps root:root (today's posture); unprivileged mode
-    # cannot chown root — the override is created $SPLUNK_USER-owned 0644
-    # instead (same content, same 5 stanzas); the downgrade is noted in the
-    # same log line about the override.
-    if [[ $IS_ROOT -eq 1 ]]; then
-        chown root:root "$BR_LOCAL_INPUTS" 2>/dev/null
-    else
-        chown "$SPLUNK_USER:$SPLUNK_GROUP" "$BR_LOCAL_INPUTS" 2>/dev/null
-        log INFO "Generated tool-managed local override $BR_LOCAL_INPUTS (resolved log dir differs from the packaged default $BR_DEFAULT_LOG_DIR) — root-posture DOWNGRADE: unprivileged mode creates it ${SPLUNK_USER}:${SPLUNK_GROUP}-owned 0644 instead of root:root. Admin fix for the root posture: sudo chown root:root $BR_LOCAL_INPUTS"
-    fi
-    chmod 0644 "$BR_LOCAL_INPUTS" 2>/dev/null
-else
-    # Reverted to the packaged default: a leftover tool-generated override
-    # would keep monitoring the abandoned dir. Remove it and note it in the
-    # MAIN log only (no new audit action type — audit schema/transforms
-    # unchanged).
-    if [[ -f "$BR_LOCAL_INPUTS" ]]; then
-        if rm -f "$BR_LOCAL_INPUTS"; then
-            log INFO "Removed stale $BR_LOCAL_INPUTS (tool-generated local override): the resolved log dir matches the packaged default ($BR_DEFAULT_LOG_DIR)."
-        else
-            echo "ERROR: Cannot remove stale $BR_LOCAL_INPUTS — monitor inputs may keep pointing at the abandoned log dir." >&2
-        fi
-    fi
-fi
+# v1.5.0: the generation logic lives in the SHARED function write_inputs_
+# override() (defined above, near parse_args) — ONE copy, used by BOTH this
+# normal run AND the --write-inputs-only ingestion-probe path (brprobe), so
+# the probe can never drift from what a real run writes. A write failure is
+# fatal here exactly as before (exit 1); the probe path propagates the rc.
+write_inputs_override || exit 1
 
 # Audit log setup (Feature A). Fail hard like the main log if unwritable.
 mkdir -p "$(dirname "$AUDIT_LOG")" 2>/dev/null
@@ -791,6 +906,83 @@ run_splunk() {
 # Get Splunk server GUID from instance.cfg
 get_guid() {
     grep -E '^[[:space:]]*guid[[:space:]]*=' "$SPLUNK_HOME/etc/instance.cfg" | awk -F= '{print $2}' | tr -d '[:space:]'
+}
+
+# ----------------------------------------------------------------------------
+# v1.5.0 SESSION MODE helpers — session run-file discovery/marking.
+#
+# The run files live in $RUNS_DIR (default $SPLUNK_HOME/var/lib/bucket-roller/
+# runs; dir 0700, files 0600) and are written by the brcapture custom search
+# command as the logged-in user's session. Layout (lockstep with
+# bin/bucket_roller_capture.py + bin/bucket_roller_verify.py):
+#   line 1: # bucket_roller session run v<ver> run_id=<R> phase=PRE indexes=<csv> created=<iso>
+#   line 2: # index<TAB>bucketId<TAB>eventCount<TAB>creationTime<TAB>localId<TAB>bucketState<TAB>pre_legacy<TAB>dirName
+#   data:   8-column TSV rows (the v1.4.0 eventcount layout)
+#   markers appended as comment lines: "# phase=RENAMED <iso> ..." (this
+#   script's --session run), "# phase=VERIFIED <iso> ..." (brverify — the run
+#   is then COMPLETE and discovery skips it).
+# ----------------------------------------------------------------------------
+
+# session_runs_dir_ensure — best-effort mkdir 0700 + ownership fix for the
+# runs dir (root mode chowns to splunk like LOG_DIR; unprivileged wrong-owner
+# downgrades to CHOWN_WARN — never fatal: the rename itself does not depend on
+# the runs dir, only the RENAMED marker does).
+session_runs_dir_ensure() {
+    if [[ ! -d "$RUNS_DIR" ]]; then
+        mkdir -p "$RUNS_DIR" 2>/dev/null
+    fi
+    [[ -d "$RUNS_DIR" ]] || return 1
+    chmod 0700 "$RUNS_DIR" 2>/dev/null
+    if [[ $IS_ROOT -eq 1 ]]; then
+        chown "$SPLUNK_USER:$SPLUNK_GROUP" "$RUNS_DIR" 2>/dev/null
+    elif [[ "$(stat -c '%U:%G' "$RUNS_DIR" 2>/dev/null)" != "$SPLUNK_USER:$SPLUNK_GROUP" ]]; then
+        log WARNING "session mode: $RUNS_DIR is not owned by $SPLUNK_USER:$SPLUNK_GROUP (owner $(stat -c '%U:%G' "$RUNS_DIR" 2>/dev/null || echo '?')) — RENAMED markers may not be writable. Admin fix: sudo chown $SPLUNK_USER:$SPLUNK_GROUP $RUNS_DIR"
+    fi
+    return 0
+}
+
+# session_run_header_indexes FILE — print the header's indexes=<csv> (empty
+# when FILE is not a session run file).
+session_run_header_indexes() {
+    sed -n 's/^# bucket_roller session run [^ ]* run_id=[^ ]* phase=[^ ]* indexes=\([^ ]*\) created=.*/\1/p' "$1" 2>/dev/null | head -1
+}
+
+# session_run_is_incomplete FILE — rc 0 when FILE is a session run file
+# WITHOUT a VERIFIED marker (incomplete = discoverable).
+session_run_is_incomplete() {
+    local f="$1"
+    [[ -f "$f" ]] || return 1
+    head -1 "$f" 2>/dev/null | grep -q '^# bucket_roller session run ' || return 1
+    ! grep -q '^# phase=VERIFIED' "$f" 2>/dev/null
+}
+
+# session_mark_run FILE PHASE DETAIL — append a phase marker comment line
+# (best effort; rc non-zero when the file is not writable).
+session_mark_run() {
+    local f="$1" phase="$2" detail="${3:-}"
+    printf '# phase=%s %s by=bucket_roller.sh v%s pid=%d%s\n' \
+        "$phase" "$(date -Iseconds)" "$VERSION" "$$" "${detail:+ $detail}" \
+        >> "$f" 2>/dev/null
+}
+
+# session_discover_runs INDEX — print the paths of the INCOMPLETE session run
+# files carrying rows for INDEX (run-id lexicographic order — run_<UTCts>[_N]
+# names sort naturally; marking order is cosmetic). Used by the --session
+# rename half to mark the runs it follows; brverify (python) carries its own
+# copy of this discovery for the verify side.
+session_discover_runs() {
+    local idx="$1" f hdr
+    [[ -d "$RUNS_DIR" ]] || return 0
+    for f in "$RUNS_DIR"/*.tsv; do
+        [[ -f "$f" ]] || continue
+        session_run_is_incomplete "$f" || continue
+        hdr="$(session_run_header_indexes "$f")"
+        [[ -n "$hdr" ]] || continue
+        case ",$hdr," in
+            *",$idx,"*) printf '%s\n' "$f" ;;
+        esac
+    done
+    return 0
 }
 
 # bucket_name_has_guid NAME — rc 0 when NAME contains a valid GUID ANYWHERE.
@@ -2009,6 +2201,13 @@ run_verify_mode() {
 # mismatch, captured above) — so all three land at/after run_epoch and the
 # timeline views render them. Root mode: byte-identical to today (RUN only).
 if [[ $VERIFY_MODE -eq 1 ]]; then
+    # v1.5.0: --session is the rename half of the flow; verification there is
+    # brverify's job (user-session search). Refuse the combination honestly
+    # instead of running a credential-based verify inside a session run.
+    if [[ $SESSION_MODE -eq 1 ]]; then
+        echo "ERROR: --session and --verify do not combine — session-mode verification is | brverify indexes=<csv> (the POST half, run as the logged-in user's session after the restart)." >&2
+        exit 1
+    fi
     audit RUN - "version=$VERSION mode=verify pid=$$"
     if [[ $IS_ROOT -eq 0 ]]; then
         audit MODE - "unprivileged user=$RUN_USER"
@@ -2017,14 +2216,24 @@ if [[ $VERIFY_MODE -eq 1 ]]; then
     run_verify_mode
 fi
 
-audit RUN - "version=$VERSION mode=migrate pid=$$"
+# v1.5.0: session runs carry mode=session in the RUN line (the overview view's
+# version=/mode= parse is unchanged — same detail shape, new mode value).
+if [[ $SESSION_MODE -eq 1 ]]; then
+    audit RUN - "version=$VERSION mode=session pid=$$"
+else
+    audit RUN - "version=$VERSION mode=migrate pid=$$"
+fi
 if [[ $IS_ROOT -eq 0 ]]; then
     audit MODE - "unprivileged user=$RUN_USER"
     [[ -n "$BR_STARTUP_CHOWN_WARN" ]] && audit CHOWN_WARN - "$BR_STARTUP_CHOWN_WARN"
 fi
 
 print_header
-echo -e "${YELLOW}${BOLD}WARNING:${NC} This script will ${RED}roll hot buckets to warm${NC} for selected indexes and ${RED}shut down Splunk${NC}."
+if [[ $SESSION_MODE -eq 1 ]]; then
+    echo -e "${YELLOW}${BOLD}WARNING:${NC} Session mode: this run will ${RED}shut down Splunk${NC} while it renames the legacy bucket directories (no hot roll, no REST, no credentials — see the --session help). The detached run survives the restart by design."
+else
+    echo -e "${YELLOW}${BOLD}WARNING:${NC} This script will ${RED}roll hot buckets to warm${NC} for selected indexes and ${RED}shut down Splunk${NC}."
+fi
 # v1.3.1 TTY guard: the prompt + selection loop below read stdin; with non-TTY
 # stdin the loop EOF-spins (read rc=1 → continue, no break). Refuse honestly
 # instead — unless a non-interactive path was requested (--yes / --indexes, as
@@ -2121,18 +2330,55 @@ if [[ ${#selected_indexes[@]} -eq 0 ]]; then
     exit 0
 fi
 
-# Feature B (pre): snapshot eventcounts while Splunk is still up
-if [[ -n "$MGMT_USER" && -n "$MGMT_PASS" ]]; then
-    log INFO "Capturing eventcount PRE snapshot via dbinspect on ${MGMT_HOST}:${MGMT_PORT}..."
+# Feature B (pre): snapshot eventcounts while Splunk is still up.
+# v1.5.0 session mode: NO credential snapshot here — the PRE side already
+# lives in the brcapture run file (captured as the logged-in user's session,
+# BEFORE this run). The rename half discovers those runs per index, marks
+# them RENAMED and audits the link (SESSION_RUN); brverify compares later.
+if [[ $SESSION_MODE -eq 1 ]]; then
+    session_runs_dir_ensure || log WARNING "session mode: runs dir $RUNS_DIR not usable — RENAMED markers will be skipped (the rename itself is unaffected)"
+    for idx in "${selected_indexes[@]}"; do
+        found_runs="$(session_discover_runs "$idx")"
+        if [[ -z "$found_runs" ]]; then
+            log WARNING "session mode: no incomplete session run for index $idx in $RUNS_DIR — brverify will have nothing to compare for it (capture the PRE side first: | brcapture indexes=$idx, or the Start Migration view's session-mode flow)."
+            audit SESSION_RUN "$idx" "no-pre-run found in $RUNS_DIR — verify will compare nothing for this index"
+            continue
+        fi
+        while IFS= read -r rf; do
+            [[ -n "$rf" ]] || continue
+            rid="$(sed -n 's/^# bucket_roller session run [^ ]* run_id=\([^ ]*\) .*/\1/p' "$rf" | head -1)"
+            if session_mark_run "$rf" "RENAMED" "indexes-follow=$idx"; then
+                audit SESSION_RUN "$idx" "run_id=$rid path=$rf marked RENAMED (session rename follows this PRE capture)"
+            else
+                audit SESSION_RUN "$idx" "run_id=$rid path=$rf MARKER-FAILED (file not writable by $(id -un 2>/dev/null || echo "uid=$EUID")) — rename proceeds regardless"
+                log WARNING "session mode: could not append the RENAMED marker to $rf — the run file may not be writable; the rename proceeds regardless."
+            fi
+        done <<< "$found_runs"
+    done
 else
-    log INFO "No management credentials — eventcount PRE snapshot will be PENDING (set SPLUNK_MGMT_USER/SPLUNK_MGMT_PASS or --mgmt-user/--mgmt-pass)."
+    if [[ -n "$MGMT_USER" && -n "$MGMT_PASS" ]]; then
+        log INFO "Capturing eventcount PRE snapshot via dbinspect on ${MGMT_HOST}:${MGMT_PORT}..."
+    else
+        log INFO "No management credentials — eventcount PRE snapshot will be PENDING (set SPLUNK_MGMT_USER/SPLUNK_MGMT_PASS or --mgmt-user/--mgmt-pass)."
+    fi
+    take_eventcount_snapshot PRE "$PRE_TSV"
 fi
-take_eventcount_snapshot PRE "$PRE_TSV"
 
 echo -e "${CYAN}Rolling hot buckets for selected indexes...${NC}"
 echo -e "${CYAN}Shutting down Splunk...${NC}"
 for idx in "${selected_indexes[@]}"; do
-    roll_hot_buckets "$idx"
+    if [[ $SESSION_MODE -eq 1 ]]; then
+        # v1.5.0: session mode NEVER rolls hot (that REST call needs mgmt
+        # credentials — the zero-credential flow has none). The audited
+        # rationale (contract): hot buckets are left as-is — they reopen on
+        # restart; new buckets get the peer GUID natively from the cluster
+        # machinery; brverify gives legacy HOT buckets a NOTE verdict (their
+        # counts may legitimately grow until the splunkd stop — never FAIL).
+        audit ROLL_HOT_SKIPPED_SESSION "$idx" "session mode never rolls hot — hot buckets reopen on splunkd restart, new buckets get the peer GUID natively; brverify verdict for legacy HOT buckets = NOTE (pre/post/delta, never FAIL)"
+        echo -e "  ${YELLOW}session mode: hot buckets NOT rolled (ROLL_HOT_SKIPPED_SESSION audited)${NC}"
+    else
+        roll_hot_buckets "$idx"
+    fi
     microwave_cold "$idx"
     prevcount=$(count_legacy_buckets $idx)
     buckcount=$(($buckcount+$prevcount))
@@ -2227,44 +2473,60 @@ audit SPLUNK_START - "run_splunk start"
 PARITY_FAIL=0
 PARITY_PENDING=0
 
-# Feature B (post): snapshot again once Splunk is back up, then compare
-if [[ -n "$MGMT_USER" && -n "$MGMT_PASS" ]]; then
-    # Wait for splunkd to answer on the management port (any HTTP response = up).
-    # Worst case per try = curl (<=5s) + sleep 2; 60 tries -> bounded at ~420s.
-    ready=0
-    tries=0
-    post_tries=60; post_to=5; post_sleep=2
-    while :; do
-        code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time "$post_to" "https://${MGMT_HOST}:${MGMT_PORT}/services/server/info" 2>/dev/null)
-        if [[ -n "$code" && "$code" != "000" ]]; then
-            ready=1
-            break
-        fi
-        tries=$((tries + 1))
-        if [[ $tries -gt $post_tries ]]; then
-            echo -e "${YELLOW}Splunk not reachable on ${MGMT_HOST}:${MGMT_PORT} within ~$(( (post_to + post_sleep) * post_tries ))s — eventcount POST snapshot will be PENDING.${NC}"
-            break
-        fi
-        sleep "$post_sleep"
-    done
-    if [[ $ready -eq 1 ]]; then
-        log INFO "Splunk is up — capturing eventcount POST snapshot..."
-    fi
-    take_eventcount_snapshot POST "$POST_TSV"
-    # (snapshot returns 2 only on missing credentials, which is gated above —
-    #  comparison always runs here; partial-pending handling lives inside
-    #  compare_eventcount_snapshots, which sets PARITY_PENDING itself.)
-    compare_eventcount_snapshots
+# Feature B (post): snapshot again once Splunk is back up, then compare.
+# v1.5.0 session mode: NO credential snapshots here — the POST side is
+# captured as the logged-in user's session AFTER this run (| brverify pipes
+# the POST dbinspect rows in, reads the PRE rows from the run file, writes
+# the PARITY_DETAIL / PARITY / SESSION_VERIFY audit lines). This run's job
+# ends at "splunkd is back up".
+if [[ $SESSION_MODE -eq 1 ]]; then
+    echo -e "${CYAN}Session mode: splunkd is back up — verify the migration with${NC}"
+    echo -e "${CYAN}  | brverify indexes=$(IFS=,; echo "${selected_indexes[*]}")${NC}  (or the Start Migration view's Verify button — same command, same zero-credential channel)."
 else
-    take_eventcount_snapshot POST "$POST_TSV"
-    PARITY_PENDING=1
+    if [[ -n "$MGMT_USER" && -n "$MGMT_PASS" ]]; then
+        # Wait for splunkd to answer on the management port (any HTTP response = up).
+        # Worst case per try = curl (<=5s) + sleep 2; 60 tries -> bounded at ~420s.
+        ready=0
+        tries=0
+        post_tries=60; post_to=5; post_sleep=2
+        while :; do
+            code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time "$post_to" "https://${MGMT_HOST}:${MGMT_PORT}/services/server/info" 2>/dev/null)
+            if [[ -n "$code" && "$code" != "000" ]]; then
+                ready=1
+                break
+            fi
+            tries=$((tries + 1))
+            if [[ $tries -gt $post_tries ]]; then
+                echo -e "${YELLOW}Splunk not reachable on ${MGMT_HOST}:${MGMT_PORT} within ~$(( (post_to + post_sleep) * post_tries ))s — eventcount POST snapshot will be PENDING.${NC}"
+                break
+            fi
+            sleep "$post_sleep"
+        done
+        if [[ $ready -eq 1 ]]; then
+            log INFO "Splunk is up — capturing eventcount POST snapshot..."
+        fi
+        take_eventcount_snapshot POST "$POST_TSV"
+        # (snapshot returns 2 only on missing credentials, which is gated above —
+        #  comparison always runs here; partial-pending handling lives inside
+        #  compare_eventcount_snapshots, which sets PARITY_PENDING itself.)
+        compare_eventcount_snapshots
+    else
+        take_eventcount_snapshot POST "$POST_TSV"
+        PARITY_PENDING=1
+    fi
 fi
 
 # Feature C: replication proof (never fails the migration run). v1.3.2: the
 # IN-RUN check waits (bounded poll) for the cluster to announce the renamed
 # buckets instead of racing the post-restart re-announcement — see
-# run_replication_check_wait.
-if cm_configured; then
+# run_replication_check_wait. v1.5.0 session mode: SKIPPED BY DESIGN — the
+# proof needs the cluster-manager view (credentials or the CM session); the
+# audit line names the user-session path (the app's CM Proof view carries the
+# exact query to run on the CM in the operator's own session).
+if [[ $SESSION_MODE -eq 1 ]]; then
+    audit REPLICATION - "SKIPPED session-mode — replication proof needs the cluster-manager view; run the CM Proof query (app view 'CM Proof') on the CM in your own session"
+    echo -e "${YELLOW}Session mode: replication proof SKIPPED by design (no CM credentials in this flow) — see the app's CM Proof view for the user-session query to run on the cluster manager.${NC}"
+elif cm_configured; then
     RC_INDEXES=("${selected_indexes[@]}")
     RC_GUIDS=()
     local_i=0

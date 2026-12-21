@@ -1,0 +1,117 @@
+<form version="1.1" label="bucket_roller — CM Proof">
+  <label>bucket_roller — CM Proof</label>
+  <description>v1.5.0 session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (and the peer-side cluster-ack check this node serves), plus any census-style placement rows already present in index=bucket_roller. No credentials are involved anywhere — every query runs in the operator's own logged-in session.</description>
+
+  <!--
+    WHY THIS VIEW EXISTS (v1.5.0 contract item 4): session mode ships ZERO
+    credentials, so the in-run CM replication proof (v1.4.0 Feature C, which
+    needs CM_* credentials) is SKIPPED BY DESIGN in session-mode runs — the
+    rename run audits one REPLICATION line naming this view. The proof then
+    lives HERE: the operator runs the query below on the cluster MANAGER in
+    their OWN session (| rest /services/cluster/master/buckets is served on
+    the CM — a legitimate local session; prior art: the v3.2.x census line's
+    placement stanza, lab-proved HTTP 200 + per-bucket peers on the manager,
+    CM 172.20.20.91 recon 2026-12-16). The peer-side query mirrors the same
+    line's placement_ack variant: /services/cluster/peer/buckets IS served
+    on a cluster member (peer-local cluster view — cluster-ack semantics;
+    per-indexer replica counts are NOT measurable from members, and the
+    record says so instead of faking a number).
+  -->
+
+  <row>
+    <panel>
+      <html>
+        <style>
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/archivo-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/archivo-latin-500-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 600; src: url('/static/app/bucket_roller/fonts/archivo-latin-600-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 700; src: url('/static/app/bucket_roller/fonts/archivo-latin-700-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2'); }
+          .br { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; color: #1e0f1c; }
+          .br-band { background: #3a1030; color: #ffffff; border-radius: 16px; padding: 24px 32px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+          .br-wordmark { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 700; font-size: 26px; letter-spacing: -0.01em; color: #ffffff; }
+          .br-band-title { font-size: 14px; color: #cdb8c8; }
+          .br-h2 { font-weight: 600; font-size: 18px; color: #3a1030; margin: 24px 0 8px 0; }
+          .br-muted { color: #5f5360; font-size: 14px; }
+          .br-card { background: #ffffff; border: 1px solid #e3d8e0; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
+          .br-card p { margin: 6px 0; }
+          .br-mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace; font-size: 13px; }
+          .br-query { background: #faf8f7; border: 1px solid #e3d8e0; border-radius: 8px; padding: 12px 16px; margin: 8px 0 16px 0; overflow-x: auto; }
+          .br-foot { border-top: 1px solid #e3d8e0; margin-top: 24px; padding-top: 12px; color: #5f5360; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+          .br-foot .br-wordmark { font-size: 14px; color: #3a1030; }
+        </style>
+        <div class="br">
+          <div class="br-band">
+            <img src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" style="height:34px;display:block;" />
+            <span class="br-band-title">bucket_roller — customer proofs · cluster manager (CM) proof</span>
+          </div>
+          <div class="br-muted" style="margin-bottom:8px">Session mode ships ZERO credentials, so the in-run replication proof is skipped by design on migrated nodes (the run audits one REPLICATION line naming this view). The replication proof itself runs HERE — in YOUR logged-in session, on the cluster manager. No credential files, no password env vars, no password flags anywhere.</div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-h2">1 — The replication proof query (run on the CLUSTER MANAGER)</div>
+          <div class="br-muted">Sign in to the Splunk UI on the cluster MANAGER node (the node serving <span class="br-mono">/services/cluster/master/buckets</span> — in this lab: 172.20.20.91), open <strong>Search &amp; Analysis</strong>, paste the query below, set the time range to <strong>All time</strong>, and press <strong>Run</strong>. It reads the CM's own master bucket view in your session: one row per clustered bucket with the number of indexer replicas carrying it (<span class="br-mono">peers_total</span>) and the >=2 verdict (<span class="br-mono">ok</span>). Replace <span class="br-mono">br_fixtures</span> with your migrated index name (or delete the <span class="br-mono">| search</span> line to see every bucket).</div>
+          <div class="br-query br-mono">| rest /services/cluster/master/buckets count=-1<br/>| eval m_index=mvindex(split(title,"~"),0), m_guid=upper(mvindex(split(title,"~"),2)), m_gen=mvindex(split(title,"~"),1)<br/>| search m_index="br_fixtures"<br/>| eval peers_total=0 | foreach peers.*.server_name [ eval peers_total=peers_total+1 ]<br/>| eval ok=if(peers_total&gt;=2,"true","false")<br/>| table title, m_index, m_guid, m_gen, peers_total, ok<br/>| sort m_index, m_gen</div>
+          <div class="br-muted"><strong>Screenshot guidance:</strong> after Run completes, capture (1) the query text in the search bar and (2) the full results table — the table IS the proof record (bucket title, replica count, verdict). Screenshot both; store them with the migration evidence. <span class="br-mono">peers_total</span> counts peers carrying a server_name REGARDLESS of status (a replica copy exists there; streaming replicas count) — a peer without server_name is not countable (the census/SPL foreach idiom).</div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-h2">2 — Peer-side cluster-ack check (run on ANY cluster member, e.g. the migrated indexer itself)</div>
+          <div class="br-muted">A cluster MEMBER serves <span class="br-mono">/services/cluster/peer/buckets</span> — its own view in the cluster. This proves the member's buckets are ACKED by the cluster master (registration accepted) with their search_state/status — it does NOT prove replica counts (per-indexer replica counts are only measurable on the master; the master rejects member queries). Run it on the migrated indexer's UI in your own session, same steps as above:</div>
+          <div class="br-query br-mono">| rest /services/cluster/peer/buckets count=-1<br/>| eval m_index=mvindex(split(title,"~"),0), m_guid=upper(mvindex(split(title,"~"),2)), m_lid=mvindex(split(title,"~"),1)<br/>| search m_index="br_fixtures"<br/>| eval cluster_ack="true", search_state=coalesce(search_state,"unknown"), status=coalesce(status,"unknown")<br/>| table title, m_index, m_guid, m_lid, cluster_ack, search_state, status<br/>| sort m_index, m_lid</div>
+          <div class="br-muted">Honest semantics (v3.2.x placement_ack prior art): a row present = the peer's bucket is visible in the local cluster peer view (acked); no row = "not yet visible in the local cluster peer view" — not acked, nothing fabricated.</div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <title>Census-style placement rows already in index=bucket_roller (if any)</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:census_placement earliest=-30d@d
+| eval when=strftime(_time,"%Y-%m-%d %H:%M:%S")
+| table when rec_index bucket_new guid peers_total status ok note
+| sort - when</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">100</option>
+        <option name="wrap">true</option>
+        <format type="color">
+          <field>ok</field>
+          <colorPalette type="map">{"true":"#1d7348","false":"#d8232a"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-muted">The panel above renders any census-style placement rows present in index=bucket_roller (sourcetype bucket_roller:census_placement — the v3.2.x census line's row contract: bucket_new = the CM master-view title verbatim, rec_index survives the collect-collision rename, ok = "true"/"false" string branches). This app (v1.5.0) does not produce census rows itself — they appear when the census line runs on the CM; until then the panel honestly shows NO DATA and the queries above are the proof path. Lab note: PEER probe evidence (what 172.20.20.92 actually serves for these endpoints) is recorded in the repo's rehearsal-evidence/ and the v1.5.0 commit message.</div>
+          <div class="br-foot">
+            <span class="br-wordmark">calaguard</span>
+            <span>bucket_roller app v1.5.0 · information security from the Swiss Alps</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+</form>

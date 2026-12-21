@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-# brstart — custom search command (CSC) launcher for v1.4.0.
+# brstart — custom search command (CSC) launcher for v1.5.0.
 #
 # WHAT IT DOES: validates the requested indexes, refuses if another run is in
 # progress or the script is not runnable, then spawns
 #   setsid nohup /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh \
-#       --yes --indexes <csv>
+#       --yes --indexes <csv> [--session]
 # DETACHED (new session, stdin </dev/null, stdout+stderr appended to the
 # launcher log under Splunk's own var tree ($SPLUNK_HOME/var/log/
 # bucket_roller/bucket_roller_launcher.log by default) — OUTSIDE the app dir:
@@ -12,6 +12,17 @@
 # construction on hardened hosts) and prints ONE honest status line:
 #   launched:<details>  or  refused:<reason>
 # It never migrates anything itself and holds no mock data.
+#
+# v1.5.0 — SESSION MODE (zero credentials): `| brstart indexes=<csv>
+# mode=session` spawns the script with --session — the rename-only half of
+# the UI flow: NO REST, NO credential resolution, NO hot roll (the script
+# audits ROLL_HOT_SKIPPED_SESSION; hot buckets reopen on restart and new
+# buckets get the peer GUID natively), usual audited renames + splunkd
+# stop/restart. The PRE capture (| brcapture, as the logged-in user's
+# session) and the POST verify (| brverify) bracket this run; the script
+# discovers/marks the session run files itself — no run_id is ever tracked by
+# the operator. mode=full (the default, and the spelling v1.4.0 accepted)
+# keeps EXACTLY the v1.4.0 behaviour.
 #
 # v1.4.0 — ROOT-OPTIONAL: the spawn runs the script DIRECTLY as the current
 # user (splunk under splunkd) — no sudo, no sudoers entry required (customer
@@ -39,6 +50,8 @@
 #
 # SPL usage:  | brstart indexes=web,os
 #             | brstart index=web --index os   (both spellings)
+#             | brstart indexes=web mode=session   (v1.5.0 zero-credential
+#               rename-only half; mode=full is the default = v1.4.0 behaviour)
 #
 # Stdlib only (csv, io, os, pwd, re, subprocess, sys) — same dependency spirit as the
 # bash tool (bash/coreutils/curl/flock; no jq, no pip).
@@ -52,7 +65,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 # Runtime paths (v1.3.2/v1.4.0): all runtime files live under Splunk's own var
 # tree ($SPLUNK_HOME/var/log/bucket_roller by default) — splunk-user accessible
@@ -143,6 +156,28 @@ def parse_indexes(argv):
     return names
 
 
+def parse_mode(argv):
+    """v1.5.0: mode=<full|session> / --mode=<...> token (default full = the
+    v1.4.0 behaviour). Returns (mode, reason_if_invalid)."""
+    mode = "full"
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        val = None
+        for prefix in ("mode=", "--mode="):
+            if tok.startswith(prefix):
+                val = tok[len(prefix):].strip().lower()
+                break
+        if val is not None:
+            if val not in ("full", "session"):
+                return None, ("invalid mode '%s' — allowed: full (default, "
+                              "v1.4.0 behaviour) or session (v1.5.0 zero-"
+                              "credential rename-only half)" % val)
+            mode = val
+        i += 1
+    return mode, None
+
+
 def validate(name):
     """Mirror of the script's validate_cli_indexes rules. Returns None if OK,
     else the refusal reason."""
@@ -200,6 +235,11 @@ def main():
         if reason:
             refuse(reason)
 
+    # v1.5.0: session vs full mode (default full = v1.4.0 behaviour).
+    mode, mode_reason = parse_mode(argv)
+    if mode_reason:
+        refuse(mode_reason)
+
     # Refuse if another run is in progress (test the script's lock).
     busy, test_fail = lock_busy()
     if test_fail:
@@ -244,10 +284,19 @@ def main():
         _mode_note = ("running unprivileged as %s (customer mode — no sudo;"
                       " root-posture steps downgrade with CHOWN_WARN audit"
                       " lines)" % _run_user)
+    # v1.5.0: session mode spawns the script with --session (rename-only,
+    # zero credentials); full mode keeps the exact v1.4.0 argv.
+    _spawn_argv = ["setsid", "nohup", SCRIPT,
+                   "--yes", "--indexes", ",".join(names)]
+    if mode == "session":
+        _spawn_argv.append("--session")
+    _mode_label = ("session mode (zero credentials — rename-only half; PRE "
+                   "capture via | brcapture, verify via | brverify)"
+                   if mode == "session" else "full mode (v1.4.0 behaviour)")
     try:
-        os.write(log_fd, ("[%s] launcher v%s: %s — spawning %s directly\n"
+        os.write(log_fd, ("[%s] launcher v%s: %s — %s — spawning %s directly\n"
                           % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                             VERSION, _mode_note, SCRIPT)).encode())
+                             VERSION, _mode_note, _mode_label, SCRIPT)).encode())
     except OSError:
         pass  # the note is best-effort; never fails the launch
 
@@ -291,8 +340,7 @@ def main():
                   if not k.startswith("LD_")}
     try:
         proc = subprocess.Popen(
-            ["setsid", "nohup", SCRIPT,
-             "--yes", "--indexes", ",".join(names)],
+            _spawn_argv,
             env=_spawn_env,
             stdin=subprocess.DEVNULL,
             stdout=log_fd,
@@ -308,9 +356,9 @@ def main():
     os.close(log_fd)  # the child inherited the fd; the run keeps appending
 
     emit("launched",
-         "indexes=%s · tool %s · %s · detached run started;"
+         "indexes=%s · %s · tool %s · %s · detached run started;"
          " console output: %s · watch the status panel below (audit log)"
-         % (",".join(names), tool_version, _mode_note, LAUNCHER_LOG))
+         % (",".join(names), _mode_label, tool_version, _mode_note, LAUNCHER_LOG))
     sys.exit(0)
 
 

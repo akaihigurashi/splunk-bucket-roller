@@ -1,4 +1,5 @@
-<!-- bucket_roller app navigation (v1.4.0).
+<!-- bucket_roller app navigation (v1.5.0 — CM Proof added for the
+     session-mode replication proof).
      Splunk 9.4 renders app navigation from default/data/ui/nav/default.xml
      (see the search/launcher apps on any 9.x instance). The legacy INI
      default.conf is ignored by the 9.4 UI: the app entry in the app menu
@@ -10,4 +11,5 @@
   <view name="bucket_roller_movements">Movements</view>
   <view name="bucket_roller_parity">Parity</view>
   <view name="bucket_roller_replication">Replication</view>
+  <view name="bucket_roller_cm_proof">CM Proof</view>
 </nav>
