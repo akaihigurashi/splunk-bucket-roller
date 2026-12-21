@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.3.2 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.4.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -55,23 +55,33 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m' # No Color
 
-# Splunk locations (v1.4.0: SPLUNK_HOME is DERIVED from this script's own
-# location — the app's bin/ is always <SPLUNK_HOME>/etc/apps/bucket_roller/bin,
-# i.e. four levels up from the script dir; NO /opt/splunk hardcode: customer
-# homes are not /opt/splunk, and a sudo-launched environment strips SPLUNK_HOME
-# (env_reset) which used to drop the run onto the wrong default). Sanity check:
-# the derived home must contain etc/. An explicit SPLUNK_HOME env override is
-# honoured ONLY when the derivation fails the sanity check (and it must then
-# contain etc/ too); /opt/splunk stays the standard-install last resort.
-# SPLUNK_USER/SPLUNK_GROUP are overridable for testing (v1.4.0: the
+# Splunk locations (v1.4.0 m2: the v1.3.2 PRECEDENCE is restored — a sane
+# explicit SPLUNK_HOME env WINS (must contain etc/); the location DERIVATION
+# is the fallback, not the override: the app's bin/ is always
+# <SPLUNK_HOME>/etc/apps/bucket_roller/bin, i.e. four levels up from the
+# script dir; NO /opt/splunk hardcode: customer homes are not /opt/splunk,
+# and a sudo-launched environment strips SPLUNK_HOME (env_reset) which used
+# to drop the run onto the wrong default). Derivation sanity is STRICTER
+# than the env's: the derived home must be absolute, never "/", and contain
+# etc/apps/bucket_roller — a bare etc/ test let a shallow script path clamp
+# the derivation onto "/" (which has /etc) and pass. An insane env value
+# falls through to derivation, then /opt/splunk, then the honest last
+# resort. SPLUNK_USER/SPLUNK_GROUP are overridable for testing (v1.4.0: the
 # unprivileged run_splunk path keys off them); defaults unchanged.
 BR_SELF="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
 BR_SCRIPT_DIR="$(dirname "$BR_SELF")"
+# br_home_sane HOME — derivation sanity: absolute, never "/", with
+# etc/apps/bucket_roller (rejects the "/" clamp; see comment above).
+br_home_sane() {
+    local h="${1:-}"
+    [[ "$h" == /* && "$h" != "/" && -d "$h/etc/apps/bucket_roller" ]]
+}
 BR_DERIVED_HOME="$(cd "$BR_SCRIPT_DIR/../../../.." 2>/dev/null && pwd)"
-if [[ -n "$BR_DERIVED_HOME" && -d "$BR_DERIVED_HOME/etc" ]]; then
+if [[ -n "${SPLUNK_HOME:-}" && -d "$SPLUNK_HOME/etc" ]]; then
+    : # sane explicit env wins — v1.3.2 precedence (derivation must not
+    #     override a valid SPLUNK_HOME)
+elif br_home_sane "$BR_DERIVED_HOME"; then
     SPLUNK_HOME="$BR_DERIVED_HOME"
-elif [[ -n "${SPLUNK_HOME:-}" && -d "$SPLUNK_HOME/etc" ]]; then
-    : # explicit env override, sanity-checked — keep it
 elif [[ -d /opt/splunk/etc ]]; then
     SPLUNK_HOME="/opt/splunk"
 else
@@ -368,12 +378,14 @@ Options:
   -V, --version       print version and exit
 
 Environment overrides (mainly for testing):
-  SPLUNK_HOME              Splunk home — v1.4.0: DERIVED from this script's
-                           location (bin/ = <home>/etc/apps/bucket_roller/bin,
-                           four levels up; sanity: <home>/etc must exist). The
-                           env override is honoured only when the derivation
-                           fails the sanity check; /opt/splunk is the
-                           standard-install last resort.
+  SPLUNK_HOME              Splunk home — v1.4.0 (m2): a sane explicit env
+                           value WINS (must contain etc/ — v1.3.2 precedence;
+                           the derivation never overrides a valid env).
+                           Otherwise DERIVED from this script's location
+                           (bin/ = <home>/etc/apps/bucket_roller/bin, four
+                           levels up; derivation sanity: absolute, not "/",
+                           must contain etc/apps/bucket_roller); /opt/splunk
+                           is the standard-install last resort.
   BUCKET_ROLLER_LOG_DIR    directory for all log/report files
                            (default $SPLUNK_HOME/var/log/bucket_roller)
   BUCKET_ROLLER_LOG        main log file path

@@ -58,24 +58,28 @@ VERSION = "1.4.0"
 # tree ($SPLUNK_HOME/var/log/bucket_roller by default) — splunk-user accessible
 # by construction on hardened hosts. Mirrors bin/bucket_roller.sh: the
 # BUCKET_ROLLER_LOG_DIR / BUCKET_ROLLER_LOCK env overrides keep working exactly
-# as before. SPLUNK_HOME is DERIVED from this file's own location (bin/ is
-# always <SPLUNK_HOME>/etc/apps/bucket_roller/bin — four levels up): customer
-# homes are not /opt/splunk and a sudo-launched environment strips SPLUNK_HOME.
-# Sanity: the derived home must contain etc/. The explicit SPLUNK_HOME env
-# override is honoured ONLY when the derivation fails the sanity check.
+# as before. SPLUNK_HOME resolution mirrors the script's v1.4.0 m2 precedence:
+# a sane explicit env value WINS (must contain etc/ — v1.3.2 precedence);
+# otherwise DERIVE from this file's own location (bin/ is always
+# <SPLUNK_HOME>/etc/apps/bucket_roller/bin — four levels up), with the stricter
+# derivation sanity (absolute, not "/", must contain etc/apps/bucket_roller);
+# /opt/splunk stays the standard-install last resort.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(_HERE, "bucket_roller.sh")
 
 
 def _resolve_splunk_home():
-    """Derive SPLUNK_HOME from this file's location; env override only when the
-    derived path fails the sanity check (derived/etc must exist)."""
-    derived = os.path.abspath(os.path.join(_HERE, "..", "..", "..", ".."))
-    if os.path.isdir(os.path.join(derived, "etc")):
-        return derived
+    """Resolve SPLUNK_HOME with the v1.3.2 precedence (v1.4.0 m2): a sane
+    explicit env value wins (must contain etc/); otherwise derive from this
+    file's location — derivation sanity requires etc/apps/bucket_roller and
+    rejects a '/' clamp; /opt/splunk is the standard-install last resort."""
     env_home = os.environ.get("SPLUNK_HOME")
     if env_home and os.path.isdir(os.path.join(env_home, "etc")):
         return env_home
+    derived = os.path.abspath(os.path.join(_HERE, "..", "..", "..", ".."))
+    if derived != "/" and os.path.isdir(
+            os.path.join(derived, "etc", "apps", "bucket_roller")):
+        return derived
     return "/opt/splunk"  # standard-install last resort (documented default)
 
 
