@@ -343,7 +343,9 @@ a run: every view's run boundary is an EXACT `action=="RUN"` match (grep-verifie
 across all five views) and `INGEST_PROBE` contains no `RUN` substring — it
 surfaces only via the dedicated self-test search. The UI then confirms, in the
 LOGGED-IN USER'S SESSION, that the marker reached `index=bucket_roller`
-(bounded ~30 s auto-rechecks for monitor latency): PASS shows
+(bounded ~60 s auto-rechecks for monitor latency — the window was 30 s until the
+p1 lab (gate G3/G4, 2026-12-21) showed search visibility on a lightly-loaded
+index lags the write by 35–100+ s, which made the short window false-alarm): PASS shows
 `_time`/`host`/`sourcetype`/`marker`; FAIL names the failing preflight check and
 its fix. SPL fallback: `| brprobe`, then
 `index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE`.
