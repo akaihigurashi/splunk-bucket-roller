@@ -1201,7 +1201,34 @@ rest_csv() {
 # Row format (tab-delimited), v1.4.0 ADDITIVE extension of the v1.3.x layout:
 #   index<TAB>bucketId<TAB>eventCount            (first three columns UNCHANGED)
 #   ... <TAB>creationTime<TAB>localId<TAB>bucketState   (new in v1.4.0)
-# TOTAL row keeps its full-sum semantics; PENDING rows pad the new columns.
+#   ... <TAB>pre_legacy                          (new in v1.4.0 — 7th column)
+#     PRE rows: 1 = the bucket dir name carried NO valid GUID anywhere at PRE
+#     time (legacy — exactly what the run renames), 0 = it already carried one
+#     (clustered: foreign or instance GUID). POST rows: BLANK (trailing tab,
+#     empty field) — the flag is a PRE-time property only. Column contract
+#     pinned with the parity view: transforms.conf br-extract-eventcount-row
+#     tolerates blank/absent trailing groups; TOTAL/PENDING row shapes are
+#     UNCHANGED (byte-identical to v1.4.0 tip).
+#
+# pre_legacy detection source — DECIDED WITH EVIDENCE (fixture t2 tests BOTH
+# shapes): the dbinspect `path` field (the bucket dir path splunkd itself
+# reports), basename-checked against the shared GUID regex. Chosen over a
+# filesystem listing of $SPLUNK_DB/<idx>/db at snapshot time because:
+#   (1) per-row consistency — the flag rides the SAME dbinspect row as the
+#       counts; a separate filesystem walk could race splunkd's own bucket
+#       operations between query and listing;
+#   (2) no fragile name<->row matching — a listing would have to join dir
+#       names to rows via localId/startEpoch, and dir-name epoch ordering
+#       varies by prefix (p1 orders end-then-start — see the localId note
+#       below); the path field IS the dir name;
+#   (3) proven on p1 9.4.16 — the replication feature already queries `path`
+#       in production shape (rc_query_rows: table bucketId path splunk_server;
+#       clicktest evidence commit 61763e3, 113 PASS verdicts).
+# dbinspect covers db/ AND colddb/ locations — the flag is about the NAME,
+# not the location. Degenerate corner: a row whose path field is empty/
+# absent cannot be judged -> flagged 1 (legacy): the conservative direction
+# (a false legacy inclusion can only over-scope parity; a false exclusion
+# would hide real bucket loss).
 #
 # v1.4.0 (Item C) — per-bucket identity for SCOPED parity. Empirical evidence
 # (live p1, Splunk 9.4.16, dbinspect via REST):
@@ -1224,7 +1251,7 @@ take_eventcount_snapshot() {
 
     {
         printf '# bucket_roller %s eventcount snapshot v%s %s\n' "$label" "$VERSION" "$(date -Iseconds)"
-        printf '# index\tbucketId\teventCount\tcreationTime\tlocalId\tbucketState\n'
+        printf '# index\tbucketId\teventCount\tcreationTime\tlocalId\tbucketState\tpre_legacy\n'
     } > "$outfile"
     # All later writes are appends (mode preserved), so one chmod covers the file.
     make_readable "$outfile"
@@ -1241,8 +1268,8 @@ take_eventcount_snapshot() {
     grand=0; scoped_grand=0; scoped_n=0
     for idx in "${selected_indexes[@]}"; do
         # One dbinspect per index; localId extracted from bucketId's 2nd segment
-        # (see function header). CSV columns: bucketId,startEpoch,local,eventCount,state
-        spl="| dbinspect index=${idx} | eval local=replace(bucketId,\"^[^~]+~([0-9]+)~.*\",\"\\\\1\") | table bucketId,startEpoch,local,eventCount,state"
+        # (see function header). CSV columns: bucketId,startEpoch,local,eventCount,state,path
+        spl="| dbinspect index=${idx} | eval local=replace(bucketId,\"^[^~]+~([0-9]+)~.*\",\"\\\\1\") | table bucketId,startEpoch,local,eventCount,state,path"
         out=$(rest_csv "$spl" "$MGMT_HOST" "$MGMT_PORT" "$MGMT_USER" "$MGMT_PASS")
         rc=$?
         if [[ $rc -ne 0 || -z "$out" ]]; then
@@ -1254,15 +1281,31 @@ take_eventcount_snapshot() {
         fi
         # The awk below emits per-bucket rows plus a trailing TOTAL_IDX marker;
         # split them: rows into the file, sums into the totals. Scoped sums skip
-        # hot/active buckets (their counts are still in flux until roll-hot).
-        idx_sum=$(printf '%s\n' "$out" | awk -F, -v idx_var="$idx" 'NR>1 {
-            gsub(/"/, "", $1); gsub(/"/, "", $2); gsub(/"/, "", $3); gsub(/"/, "", $4); gsub(/"/, "", $5)
-            if ($4 ~ /^[0-9]+$/) {
-                printf "%s\t%s\t%s\t%s\t%s\t%s\n", idx_var, $1, $4, $2, $3, $5
-                s += $4
-                if ($5 != "hot" && $5 != "active") { sc += $4; sn++ }
+        # hot/active buckets (their counts are still in flux until roll-hot —
+        # unchanged v1.4.0 SNAPSHOT-audit semantics; the PARITY comparison adds
+        # the legacy-only scope on top of this, see compare_eventcount_snapshots).
+        # 7th column pre_legacy: 1/0 on PRE rows from the dbinspect path field
+        # (basename carries NO valid GUID anywhere -> legacy), BLANK on POST
+        # rows. The GUID pattern is written WITHOUT {n,m} intervals (single-char
+        # class concatenation) so every awk dialect parses it (mawk <1.3.4 has
+        # no interval support; the shipped tool must not depend on one).
+        idx_sum=$(printf '%s\n' "$out" | awk -F, -v idx_var="$idx" -v lab="$label" '
+            function guid_in(s,   h) {
+                h = "[0-9A-Fa-f]"
+                return (s ~ h h h h h h h h "-" h h h h "-" h h h h "-" h h h h "-" h h h h h h h h h h h h)
             }
-        } END { printf "TOTAL_IDX\t%d\t%d\t%d\n", s+0, sc+0, sn+0 }')
+            NR>1 {
+                gsub(/"/, "", $1); gsub(/"/, "", $2); gsub(/"/, "", $3); gsub(/"/, "", $4); gsub(/"/, "", $5); gsub(/"/, "", $6)
+                if ($4 ~ /^[0-9]+$/) {
+                    np = split($6, pp, "/")
+                    dn = (np > 0) ? pp[np] : ""
+                    pl = (dn == "" || !guid_in(dn)) ? 1 : 0
+                    plf = (lab == "PRE") ? pl : ""
+                    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", idx_var, $1, $4, $2, $3, $5, plf
+                    s += $4
+                    if ($5 != "hot" && $5 != "active") { sc += $4; sn++ }
+                }
+            } END { printf "TOTAL_IDX\t%d\t%d\t%d\n", s+0, sc+0, sn+0 }')
         printf '%s\n' "$idx_sum" | grep -v '^TOTAL_IDX' >> "$outfile"
         grand=$((grand + $(printf '%s\n' "$idx_sum" | sed -n 's/^TOTAL_IDX\t\([0-9]*\)\t.*/\1/p')))
         scoped_grand=$((scoped_grand + $(printf '%s\n' "$idx_sum" | sed -n 's/^TOTAL_IDX\t[0-9]*\t\([0-9]*\)\t.*/\1/p')))
@@ -1279,19 +1322,28 @@ take_eventcount_snapshot() {
 # Console summary + audit entries.
 #
 # v1.4.0 (Item C) — SCOPED parity, sound on live indexes: the comparison is
-# restricted to buckets that existed (closed) at PRE time, matched POST by
+# restricted to LEGACY buckets at PRE time, matched POST by
 # (creationTime, localId):
-#   - scope EXCLUDES hot/active-at-PRE buckets: they keep ingesting until
-#     roll-hot, so a PRE-vs-POST count difference there is expected growth,
-#     not loss (lab evidence: hot_v1_* dirs carry live eventCounts).
-#   - NEW POST buckets (no PRE counterpart) are excluded — incoming events land
-#     in fresh buckets between the two snapshots; that is what makes parity
-#     sound while the index is live.
+#   - scope = PRE rows with pre_legacy=1 AND not hot/active. The legacy-only
+#     half is the user's core requirement: the run renames EXACTLY the bucket
+#     dirs that carried no GUID at PRE — new-cluster warm/cold buckets at PRE
+#     (pre_legacy=0) are NOT migrated, so they are OUT of scope; including
+#     them would false-FAIL as "missing" whenever one rolls between the two
+#     snapshots. The hot/active half is unchanged: those keep ingesting until
+#     roll-hot, so a PRE-vs-POST difference there is expected growth, not loss.
+#   - POST matching stays on (creationTime, localId) and iteration is
+#     PRE-keys-only: NEW POST buckets (no PRE counterpart) never enter the
+#     comparison — incoming events land in fresh buckets between the two
+#     snapshots; that is what makes parity sound while the index is live.
 #   - a scoped PRE bucket MISSING at POST is a hard FAIL with detail (the
 #     migration must never drop a bucket); count mismatches are FAIL too
 #     (strict equality on the scoped totals).
 #   - bucketId is deliberately NOT the match key: GUID_RENAME rewrites it
 #     (guId segment); (creationTime, localId) survives every rename/move.
+#   - console: the per-index totals line is KEPT, plus ONE additive line per
+#     index — legacy=N matched=N mismatched=N missing=N (per-bucket pairwise
+#     view; missing-detail cap unchanged at 5 + "...+N more"). Audit row
+#     shapes (PARITY per-index, PARITY TOTAL, SNAPSHOT) stay byte-identical.
 #
 # Pending-awareness (unchanged): a failed dbinspect query silently drops that
 # index's events from one side's snapshot, so whenever ANY index is PENDING the
@@ -1302,17 +1354,18 @@ compare_eventcount_snapshots() {
     local mismatch=0
     local any_pending=0 pending_n=0 comp_n=0 comp_pre=0 comp_post=0
     local g_pre=0 g_post=0
-    local per_index idx p q missn missdetail buckets
+    local per_index idx p q missn missdetail buckets legn matn mismn
 
-    echo -e "${CYAN}Comparing eventcount snapshots (pre vs post — scoped to migrated buckets)...${NC}"
+    echo -e "${CYAN}Comparing eventcount snapshots (pre vs post — scoped to LEGACY buckets at PRE)...${NC}"
 
     # Per-index view from both snapshot files. For every index: the scoped PRE
     # total, the POST total of buckets MATCHED by (creationTime, localId), the
-    # count of scoped PRE buckets missing at POST, the scoped bucket count, and
-    # the missing-bucket identity detail LAST (empty detail must not collapse
+    # count of scoped PRE buckets missing at POST, the pairwise counts
+    # (legacy / matched / mismatched), the scoped bucket count, and the
+    # missing-bucket identity detail LAST (empty detail must not collapse
     # fields under IFS=tab read). PENDING rows (query failed / no data) mark
     # the index non-comparable. Output columns:
-    #   idx<TAB>pre<TAB>post<TAB>missing_n<TAB>scoped_buckets<TAB>missing_detail
+    #   idx<TAB>pre<TAB>post<TAB>missing_n<TAB>legacy_n<TAB>matched_n<TAB>mismatched_n<TAB>scoped_buckets<TAB>missing_detail
     per_index=$(awk -F'\t' '
         FNR == 1 { fi++ }
         $1 != "index" && $1 != "PENDING" && $1 !~ /^#/ && $1 != "TOTAL" {
@@ -1321,15 +1374,24 @@ compare_eventcount_snapshots() {
             if (NF >= 6) {
                 if ($4 !~ /^[0-9]+$/ || $5 !~ /^[0-9]+$/) next
                 ct = $4; lc = $5; st = $6
+                # 7th column pre_legacy (v1.4.0): 1 = legacy at PRE (in scope),
+                # 0 = already GUIDed (clustered — out of scope). A row without
+                # the column (pre-v1.4.0 snapshot) defaults to 1 — the v1.4.0
+                # tip semantics, and what the parity view does for null
+                # ec_pre_legacy.
+                pl = (NF >= 7) ? $7 : "1"
             } else if ($4 == "" && $5 == "") {
-                ct = "-"; lc = "-"; st = ""   # pre-v1.4.0 3-column row: per-index identity
+                ct = "-"; lc = "-"; st = ""; pl = "1"   # pre-v1.4.0 3-column row: per-index identity
             } else {
                 next
             }
             key = $1 "|" ct "|" lc
             idxs[$1] = 1
             if (fi == 1) {
-                if (st != "hot" && st != "active") {
+                # LEGACY-only scope: pre_legacy=1 AND not hot/active. New-
+                # cluster buckets (pre_legacy=0) are never renamed by the run
+                # and must not false-FAIL when they roll between snapshots.
+                if (pl == "1" && st != "hot" && st != "active") {
                     pre_s[key] += $3; pre_sc[$1] += $3; pre_n[$1]++
                 }
             } else {
@@ -1343,27 +1405,30 @@ compare_eventcount_snapshots() {
             for (a = 1; a <= n; a++) for (b = a + 1; b <= n; b++) if (list[a] > list[b]) { t = list[a]; list[a] = list[b]; list[b] = t }
             for (a = 1; a <= n; a++) {
                 i = list[a]
-                if (i in pend) { printf "%s\tPENDING\t-\t-\t-\t-\n", i; continue }
+                if (i in pend) { printf "%s\tPENDING\t-\t-\t-\t-\t-\t-\t-\n", i; continue }
                 sc_pre = (i in pre_sc) ? pre_sc[i] : 0
-                sc_post = 0; missn = 0; miss = ""
+                sc_post = 0; missn = 0; miss = ""; matn = 0; mismn = 0
                 for (k in pre_s) {
                     split(k, ka, "|")
                     if (ka[1] != i) continue
-                    if (k in post_s) sc_post += post_s[k]
-                    else {
+                    if (k in post_s) {
+                        sc_post += post_s[k]
+                        # pairwise verdict per legacy bucket (console line)
+                        if (post_s[k] == pre_s[k]) matn++; else mismn++
+                    } else {
                         missn++
                         if (missn <= 5) miss = miss (miss == "" ? "" : ", ") ka[2] "/" ka[3]
                     }
                 }
                 if (missn > 5) miss = miss ", ...+" (missn - 5) " more"
-                printf "%s\t%d\t%d\t%d\t%d\t%s\n", i, sc_pre, sc_post, missn, (i in pre_n) ? pre_n[i] : 0, miss
+                printf "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", i, sc_pre, sc_post, missn, (i in pre_n) ? pre_n[i] : 0, matn, mismn, (i in pre_n) ? pre_n[i] : 0, miss
             }
         }
     ' "$pre_file" "$post_file")
 
     echo "=============================================="
     printf "%-24s %14s %15s  %s\n" "INDEX" "PRE (scoped)" "POST (matched)" "RESULT"
-    while IFS=$'\t' read -r idx p q missn buckets missdetail; do
+    while IFS=$'\t' read -r idx p q missn legn matn mismn buckets missdetail; do
         [[ -z "$idx" ]] && continue
         if [[ "$p" == "PENDING" ]]; then
             any_pending=1
@@ -1387,6 +1452,9 @@ compare_eventcount_snapshots() {
             audit PARITY "$idx" "PRE=$p POST=$q FAIL delta=$((q - p))"
             mismatch=1
         fi
+        # ONE additive console line per index: the per-bucket pairwise view.
+        # Console-only — no new audit action (shapes stay byte-identical).
+        printf "  legacy=%d matched=%d mismatched=%d missing=%d\n" "$legn" "$matn" "$mismn" "$missn"
     done <<< "$per_index"
 
     if [[ $any_pending -eq 1 ]]; then
