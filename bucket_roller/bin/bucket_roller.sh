@@ -539,7 +539,14 @@ parse_args "$@"
 # v1.4.0: ensure the var-lib credential source exists (dir 0700 + file 0600
 # template) — AFTER arg parsing so --version/--help stay side-effect-free.
 # Best effort; never fails the run (the /etc source keeps working regardless).
-ensure_var_cred_source
+# v1.4.0 M3 (root byte-identity): SKIPPED in root mode — creating/chmoding
+# $SPLUNK_HOME/var/lib/bucket-roller/credentials.conf is a filesystem side
+# effect the root posture must not carry (root keeps EXACTLY the v1.3.2
+# footprint; the var-lib source is the customer-mode convenience). The file
+# is still READ as a credential source in both modes (load_credential_file).
+if [[ $EUID -ne 0 ]]; then
+    ensure_var_cred_source
+fi
 
 # v1.3.2: record credential sources once, after flags are applied (resolution
 # itself already happened at the env/file fallbacks above — single point).
@@ -643,10 +650,13 @@ mkdir -p "$LOG_DIR" 2>/dev/null
 # owner mismatch; it is audited right AFTER the RUN line (both modes) so the
 # timeline views (boundary = latest RUN, epoch >= run_epoch) always render it.
 BR_STARTUP_CHOWN_WARN=""
-if [[ "$(stat -c '%U:%G' "$LOG_DIR" 2>/dev/null)" == "$SPLUNK_USER:$SPLUNK_GROUP" ]]; then
-    log DEBUG "LOG_DIR $LOG_DIR already owned by $SPLUNK_USER:$SPLUNK_GROUP — chown skipped"
-elif [[ $IS_ROOT -eq 1 ]]; then
+if [[ $IS_ROOT -eq 1 ]]; then
+    # v1.4.0 M3 (root byte-identity): v1.3.2 posture — the chown runs
+    # UNCONDITIONALLY on every start (no already-correct pre-check; the
+    # ownership guarantee is by construction, not by inspection).
     chown "$SPLUNK_USER:$SPLUNK_GROUP" "$LOG_DIR" 2>/dev/null
+elif [[ "$(stat -c '%U:%G' "$LOG_DIR" 2>/dev/null)" == "$SPLUNK_USER:$SPLUNK_GROUP" ]]; then
+    log DEBUG "LOG_DIR $LOG_DIR already owned by $SPLUNK_USER:$SPLUNK_GROUP — chown skipped"
 else
     log WARNING "unprivileged: $LOG_DIR is not owned by $SPLUNK_USER:$SPLUNK_GROUP (owner $(stat -c '%U:%G' "$LOG_DIR" 2>/dev/null || echo '?')) — root-posture step downgraded. Admin fix: sudo chown $SPLUNK_USER:$SPLUNK_GROUP $LOG_DIR"
     BR_STARTUP_CHOWN_WARN="unprivileged: $LOG_DIR owner $(stat -c '%U:%G' "$LOG_DIR" 2>/dev/null || echo '?') != $SPLUNK_USER:$SPLUNK_GROUP — admin fix: sudo chown $SPLUNK_USER:$SPLUNK_GROUP $LOG_DIR"
@@ -2018,22 +2028,26 @@ for idx in "${selected_indexes[@]}"; do
     detect_thaweddb_legacy "$idx" "$guid"
     echo -e "${CYAN}Appending GUID to buckets in index: ${BOLD}$idx${NC}"
     append_guid_to_buckets "$idx" "$guid"
-    # v1.4.0: ownership PRE-CHECK + privilege-aware fix. Root: today's
-    # chown -R + CHOWN/CHOWN_ERROR audit, byte-identical. Unprivileged: skip
-    # when already splunk-owned (debug log); wrong owner -> CHOWN_WARN +
-    # WARNING naming the exact admin fix command, then CONTINUE — a WARN
-    # never aborts the run (Splunk keeps running with current ownership;
-    # the rename/parity/replication proofs are unaffected).
-    if [[ "$(stat -c '%U:%G' "$SPLUNK_DB/$idx" 2>/dev/null)" == "$SPLUNK_USER:$SPLUNK_GROUP" ]]; then
-        log DEBUG "index dir $SPLUNK_DB/$idx already owned by $SPLUNK_USER:$SPLUNK_GROUP — chown -R skipped"
-    elif [[ $IS_ROOT -eq 1 ]]; then
-        if chown -R $SPLUNK_USER:$SPLUNK_GROUP "$SPLUNK_DB/$idx"; then
+    # v1.4.0 M3 (root byte-identity): ROOT restores the v1.3.2 posture
+    # EXACTLY — the ownership step runs UNCONDITIONALLY (recursive
+    # normalization guaranteed on every run) and a CHOWN audit line is
+    # emitted per index per run EVEN WHEN the owner is already correct
+    # (no already-correct pre-check skip; CHOWN_ERROR on failure).
+    # Unprivileged keeps the v1.4.0 conditional behavior: skip when already
+    # splunk-owned (debug log); wrong owner -> CHOWN_WARN + WARNING naming
+    # the exact admin fix command, then CONTINUE — a WARN never aborts the
+    # run (Splunk keeps running with current ownership; the rename/parity/
+    # replication proofs are unaffected).
+    if [[ $IS_ROOT -eq 1 ]]; then
+        if chown -R "$SPLUNK_USER:$SPLUNK_GROUP" "$SPLUNK_DB/$idx"; then
             audit CHOWN "$idx" "-R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx"
         else
             rc=$?
             log ERROR "chown FAILED: -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx (rc=$rc)"
             audit CHOWN_ERROR "$idx" "chown -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx FAILED rc=$rc"
         fi
+    elif [[ "$(stat -c '%U:%G' "$SPLUNK_DB/$idx" 2>/dev/null)" == "$SPLUNK_USER:$SPLUNK_GROUP" ]]; then
+        log DEBUG "index dir $SPLUNK_DB/$idx already owned by $SPLUNK_USER:$SPLUNK_GROUP — chown -R skipped"
     else
         cur_owner="$(stat -c '%U:%G' "$SPLUNK_DB/$idx" 2>/dev/null || echo '?')"
         log WARNING "unprivileged: $SPLUNK_DB/$idx is not owned by $SPLUNK_USER:$SPLUNK_GROUP (owner $cur_owner) — root-posture step downgraded; the run CONTINUES. Admin fix: sudo chown -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx"
