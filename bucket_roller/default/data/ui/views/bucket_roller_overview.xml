@@ -145,6 +145,7 @@
       replication_verdict=case(isnull(run_detail),"NO DATA",isnull(repl_summary),"PENDING (no summary line)",true(),replace(repl_summary,"^checked=([0-9]+) pass=([0-9]+).*","pass=\\2 checked=\\1")),
       repl_note=if(isnull(repl_summary),if(isnull(repl_pending),"-",repl_pending),"-")
 | eval idx_count=if(isnull(run_detail),"-",idx_count), movements=if(isnull(run_detail),"-",movements), warn_err=if(isnull(run_detail),"-",warn_err)
+| eval idx_count=if(isnull(idx_count),0,idx_count)
 | table run_started run_ended duration mode privilege tool_version idx_count movements parity_delta replication_verdict repl_note warn_err
 | rename run_started as "run start", run_ended as "run end", duration as duration, mode as mode, privilege as "privilege mode", tool_version as "tool version", idx_count as "indexes", movements as "buckets moved", parity_delta as "parity delta (post-pre)", replication_verdict as replication, repl_note as "replication note", warn_err as "WARN+ERROR lines"
 | appendpipe [ stats count | where count=0 | eval "run start"="NO RUN", "run end"="-", duration="-", mode="-", "privilege mode"="-", "tool version"="-", indexes="0", "buckets moved"="0", "parity delta (post-pre)"="NO DATA", replication="NO DATA", "replication note"="-", "WARN+ERROR lines"="0" ]</query>
