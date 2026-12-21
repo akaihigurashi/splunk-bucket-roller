@@ -333,7 +333,7 @@ row (`check,status,detail`, with the exact fix command on FAIL):
 | `log_dir` | the resolved `LOG_DIR` (`BUCKET_ROLLER_LOG_DIR` override or `$SPLUNK_HOME/var/log/bucket_roller`) exists and is writable by the splunk user — created if needed |
 | `inputs_conf` | when the resolved dir ≠ the packaged default, regenerates `local/inputs.conf` through the tool's **shared** generation path (`bucket_roller.sh --write-inputs-only` → `write_inputs_override` — one copy of the logic, no divergent duplicate); mirrors the self-heal removal when resolved dir == default |
 | `index_defined` | index `bucket_roller` is defined on THIS node (`splunk btool indexes list bucket_roller` — btool reads conf files, no auth); missing → the CM-bundle-propagation hint |
-| `monitor_stanza` | the effective monitor config (`splunk btool inputs list`) points at the resolved dir; a stale `/opt/splunk` path while the resolved dir differs is named, with the lab-verified reload truth (restart splunkd if the self-test does not confirm within ~30 s) |
+| `monitor_stanza` | the effective monitor config (`splunk btool inputs list`) points at the resolved dir; a stale `/opt/splunk` path while the resolved dir differs is named, with the lab-**VERIFIED** reload truth (p1, Splunk 9.4.16, gate G4: a running splunkd does **NOT** pick up regenerated monitor stanzas — the new path went un-ingested for 8+ min; **restart splunkd** to force the reload; after the restart, search visibility can lag the ~30 s confirmation window on a lightly-loaded index — wait ~30–60 s and re-run) |
 
 It then writes ONE `INGEST_PROBE` audit line through the EXACT `audit()` writer
 path real runs use (same `bucket_roller_audit.log`, same

@@ -65,8 +65,11 @@ logged-in Splunk user's session (`| dbinspect` executes server-side AS THAT USER
   duplicate — and mirrors the self-heal removal when resolved dir == default);
   `index_defined` (`splunk btool indexes list bucket_roller` — no auth; missing →
   CM-bundle hint); `monitor_stanza` (`splunk btool inputs list` effective config
-  points at the resolved dir, naming a stale /opt/splunk path with the lab-verified
-  reload truth). Then writes ONE `INGEST_PROBE` audit line through the EXACT
+  points at the resolved dir, naming a stale /opt/splunk path with the reload truth —
+  lab-VERIFIED on p1 Splunk 9.4.16 (gate G4): a running splunkd does NOT pick up
+  regenerated monitor stanzas (8+ min un-ingested); restart splunkd to force the
+  reload, and after the restart visibility can lag the ~30 s window on idle
+  indexes — wait and re-run). Then writes ONE `INGEST_PROBE` audit line through the EXACT
   `audit()` writer path (same file/format/sourcetype) with a unique marker (epoch +
   random + node GUID) — grep-verified that no view can read it as a RUN line (every
   run boundary is an exact `action=="RUN"` match). The UI confirms the marker

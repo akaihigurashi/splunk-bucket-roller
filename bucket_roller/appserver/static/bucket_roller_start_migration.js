@@ -557,7 +557,7 @@
     return bad;
   }
 
-  function confirmIngestion(root, marker, tries) {
+  function confirmIngestion(root, marker, tries, hadFails) {
     /* Verify in the logged-in user's session: the probe line must appear as
      * index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE.
      * Bounded auto-rechecks (~3s x `tries`) for monitor latency. The marker is
@@ -595,18 +595,30 @@
               return;
             }
             if (tries > 0) {
-              window.setTimeout(function () { confirmIngestion(root, marker, tries - 1); }, 3000);
+              window.setTimeout(function () { confirmIngestion(root, marker, tries - 1, hadFails); }, 3000);
               return;
             }
-            /* Timeout: written but not visible in ~30s. Name the likely cause
-             * (splunkd has not picked up the monitor config for the resolved
-             * dir) + the fix (restart), honestly — never a fabricated PASS. */
-            setProbeStatus(root, "fail", "(x)",
-              "Ingestion NOT confirmed within ~30s — the probe line was written to the audit log " +
-              "but has not appeared in index=bucket_roller yet. Most likely splunkd has not picked " +
-              "up the monitor config for the resolved log dir: restart splunkd to force the reload, " +
-              "then re-run Test ingestion. If a preflight row above is FAIL, fix that first — its " +
-              "detail names the exact command.");
+            /* Timeout: written but not visible in ~30s. Two honest branches
+             * (p1 lab truth, Splunk 9.4.16, gate G4): preflight FAILED -> the
+             * monitor config is the suspect (restart forces the reload); all
+             * checks OK -> the config IS right and search VISIBILITY simply
+             * lags ingestion on a lightly-loaded index (observed up to a few
+             * minutes) -> wait and re-run. Never a fabricated PASS. */
+            if (hadFails) {
+              setProbeStatus(root, "fail", "(x)",
+                "Ingestion NOT confirmed within ~30s — the probe line was written to the audit log " +
+                "but has not appeared in index=bucket_roller yet, and a preflight row above is FAIL. " +
+                "Fix the failing check first (its detail names the exact command); if the config is " +
+                "now correct, note that a running splunkd does NOT pick up regenerated monitor " +
+                "stanzas — restart splunkd to force the reload, then re-run Test ingestion.");
+            } else {
+              setProbeStatus(root, "fail", "(x)",
+                "Ingestion NOT confirmed within ~30s — the probe line was written and EVERY preflight " +
+                "check is OK, so the monitor config is right. On a lightly-loaded index, search " +
+                "visibility can lag ingestion by up to a few minutes (lab-observed): wait ~30-60 s and " +
+                "re-run Test ingestion. If it still fails, check index=bucket_roller " +
+                "sourcetype=bucket_roller:audit action=INGEST_PROBE manually.");
+            }
             probeBusy = false; reenableProbe(root);
           });
       }, function (err2) {
@@ -668,7 +680,7 @@
                 "Preflight OK — probe line written; confirming it reached index=bucket_roller in " +
                 "your session (~30s)…");
             }
-            confirmIngestion(root, marker, 10);  /* ~30s bounded */
+            confirmIngestion(root, marker, 10, fails.length > 0);  /* ~30s bounded */
           });
       }, function (err2) {
         setProbeStatus(root, "fail", "(x)", "brprobe job problem: " + err2);

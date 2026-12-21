@@ -70,15 +70,23 @@ VERSION = "1.5.0"
 
 # Verified truth about whether splunkd picks up a regenerated local/inputs.conf
 # WITHOUT a manual restart — established on the p1 lab (Splunk 9.4.16, gate
-# G4). The probe states the VERIFIED fact, never a guess (contract). Until
-# G4 is run on the live node this carries the honest interim wording; the lab
-# gate updates it to the observed behaviour.
+# G4, 2026-12-21): it does NOT. Observed: after the probe regenerated
+# local/inputs.conf for a non-default log dir, the running splunkd left the
+# new path un-ingested for 8+ minutes (TailingProcessor only re-parses the
+# conf at startup). After a restart, ingestion works — but on a
+# lightly-loaded index the probe line can take LONGER than the ~30 s
+# confirmation window to become search-visible (observed up to a few
+# minutes). The probe states the VERIFIED fact, never a guess (contract).
 RELOAD_TRUTH = (
-    "splunkd's input manager picks up monitor-stanza changes from inputs.conf "
-    "on file change within seconds in the common case, but this is NOT "
-    "guaranteed across versions/configs — if the ingestion self-test below "
-    "does not see the probe line within ~30s, restart splunkd to force the "
-    "reload."
+    "Verified on the p1 lab (Splunk 9.4.16, gate G4, 2026-12-21): a running "
+    "splunkd does NOT pick up regenerated monitor stanzas — the new path "
+    "went un-ingested for 8+ minutes while splunkd kept running (the input "
+    "manager re-parses inputs.conf only at startup). RESTART splunkd to force "
+    "the reload. After the restart, ingestion works — but on a lightly-loaded "
+    "index the probe line can take longer than ~30 s to become search-visible "
+    "(observed up to a few minutes): if the self-test times out with all "
+    "checks OK, wait ~30-60 s and re-run Test ingestion before suspecting "
+    "anything else."
 )
 
 # The packaged default the shipped default/inputs.conf monitors. Mirrors
