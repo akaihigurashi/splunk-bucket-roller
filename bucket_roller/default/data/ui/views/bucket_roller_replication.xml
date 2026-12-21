@@ -58,7 +58,7 @@
 | search sourcetype=bucket_roller:replication
 | eval hdr_time=if(isnotnull(proof_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
-| eval keep=case(isnotnull(run_epoch) AND _time &gt;= run_epoch - 120, 1, isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)
+| eval keep=case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)
 | where keep=1
 | stats count as rows, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(rp_pending_reason) as pending_reason
 | eval state=case(rows=0,"NO DATA",isnotnull(checked),if(failed&gt;0,"FAIL","PASS"),isnotnull(pending_reason),"PENDING",true(),"UNKNOWN")
@@ -89,7 +89,7 @@
 | search sourcetype=bucket_roller:replication
 | eval hdr_time=if(isnotnull(proof_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
-| eval keep=case(isnotnull(run_epoch) AND _time &gt;= run_epoch - 120, 1, isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)
+| eval keep=case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)
 | where keep=1
 | eventstats latest(rp_pending_reason) as pend_reason
 | search rp_verdict=*

@@ -59,7 +59,7 @@
 | eval side=if(match(source,"_pre\.tsv$"),"PRE","POST")
 | eval hdr_time=if(isnotnull(snapshot_ts),_time,null())
 | eventstats max(eval(if(side=="PRE",hdr_time,null()))) as pre_hdr, max(eval(if(side=="POST",hdr_time,null()))) as post_hdr
-| eval keep=case(isnotnull(run_epoch) AND _time &gt;= run_epoch - 120, 1, side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0)
+| eval keep=case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0)
 | where keep=1
 | eval n=tonumber(ec_eventCount)
 | eval pre=if(side=="PRE" AND isnotnull(n),n,null())
