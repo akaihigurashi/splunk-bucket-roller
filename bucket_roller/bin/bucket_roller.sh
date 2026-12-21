@@ -14,7 +14,10 @@
 # app's monitor inputs and the CSC lock probe run as the splunk user, which
 # cannot always read system log dirs on hardened hosts. A non-default resolved
 # log dir additionally regenerates the installed app's local/inputs.conf so
-# ingestion follows it.
+# ingestion follows it. v1.3.2 also adds an optional root-only credential file
+# (/etc/bucket-roller.conf, override BUCKET_ROLLER_CONF): the UI launcher's
+# `sudo -n` strips the environment, so UI-launched runs read SPLUNK_MGMT_*/CM_*
+# credentials from the file instead (precedence: flags > env > file).
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
@@ -66,15 +69,119 @@ make_readable() {
     return 0
 }
 
-# Credentials / endpoints (never hardcoded; env defaults, flags override)
+# Credentials / endpoints (never hardcoded). Precedence, ONE resolution point:
+# explicit CLI flags > environment > optional root-only credential file.
+# v1.3.2: the Start Migration CSC spawns this script via `sudo -n`, which
+# STRIPS the environment — a UI-launched run therefore has no SPLUNK_MGMT_*/
+# CM_* credentials unless it reads them from a file. The credential file is
+# read by THIS script (which runs as root), so sudo's stripping is irrelevant.
+# File: KEY=VALUE lines, # comments allowed; keys exactly SPLUNK_MGMT_USER,
+# SPLUNK_MGMT_PASS, CM_HOST, CM_PORT, CM_USER, CM_PASS. Parsed with grep/sed
+# only (house style — no jq). Secret VALUES are never logged: the main log
+# names only which SOURCE (flags/env/file) supplied each credential group.
+CRED_FILE_PATH="${BUCKET_ROLLER_CONF:-/etc/bucket-roller.conf}"
+CRED_FILE_MODE_WARN=""   # set (to the file's mode) when it is group/world-readable
+
+# cred_file_value KEY — print the file's value for KEY (last match wins), or
+# nothing. grep/sed only; never fails the run.
+cred_file_value() {
+    local key="$1" line
+    [[ -f "$CRED_FILE_PATH" ]] || return 0
+    line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$CRED_FILE_PATH" 2>/dev/null | tail -n 1)"
+    [[ -n "$line" ]] || return 0
+    printf '%s\n' "$line" | sed -e "s/^[[:space:]]*${key}[[:space:]]*=//" -e 's/\r$//' -e 's/[[:space:]]*$//'
+}
+
+# load_credential_file — read CRED_FILE_PATH into CRED_FILE_<KEY> vars for the
+# six known keys; unknown keys are ignored. Also records a mode warning flag
+# (root-owned 0600 is the required posture; a looser mode logs a WARNING but
+# keeps working). Called once, before the env fallbacks below.
+load_credential_file() {
+    local key m
+    [[ -f "$CRED_FILE_PATH" ]] || return 0
+    m="$(stat -c '%a' "$CRED_FILE_PATH" 2>/dev/null)"
+    if [[ "$m" =~ ^[0-9]{3,4}$ ]] && (( 8#$m & 0077 )); then
+        CRED_FILE_MODE_WARN="$m"
+    fi
+    for key in SPLUNK_MGMT_USER SPLUNK_MGMT_PASS CM_HOST CM_PORT CM_USER CM_PASS; do
+        local v
+        v="$(cred_file_value "$key")"
+        [[ -n "$v" ]] || continue
+        printf -v "CRED_FILE_$key" '%s' "$v"
+    done
+}
+load_credential_file
+
+# Raw-env snapshot BEFORE the folding below (CM_* keys share their name with
+# the resolved vars, so after folding the raw env value is unrecoverable).
+# Used ONLY by cred_detect_sources for source bookkeeping.
+BR_RAW_ENV_SPLUNK_MGMT_USER="${SPLUNK_MGMT_USER-}"
+BR_RAW_ENV_SPLUNK_MGMT_PASS="${SPLUNK_MGMT_PASS-}"
+BR_RAW_ENV_CM_HOST="${CM_HOST-}"
+BR_RAW_ENV_CM_PORT="${CM_PORT-}"
+BR_RAW_ENV_CM_USER="${CM_USER-}"
+BR_RAW_ENV_CM_PASS="${CM_PASS-}"
+
 MGMT_HOST="${SPLUNK_MGMT_HOST:-localhost}"
 MGMT_PORT="${SPLUNK_MGMT_PORT:-8089}"
-MGMT_USER="${SPLUNK_MGMT_USER:-}"
-MGMT_PASS="${SPLUNK_MGMT_PASS:-}"
-CM_HOST="${CM_HOST:-}"
-CM_PORT="${CM_PORT:-8089}"
-CM_USER="${CM_USER:-}"
-CM_PASS="${CM_PASS:-}"
+MGMT_USER="${SPLUNK_MGMT_USER:-${CRED_FILE_SPLUNK_MGMT_USER-}}"
+MGMT_PASS="${SPLUNK_MGMT_PASS:-${CRED_FILE_SPLUNK_MGMT_PASS-}}"
+CM_HOST="${CM_HOST:-${CRED_FILE_CM_HOST-}}"
+CM_PORT="${CM_PORT:-${CRED_FILE_CM_PORT:-8089}}"
+CM_USER="${CM_USER:-${CRED_FILE_CM_USER-}}"
+CM_PASS="${CM_PASS:-${CRED_FILE_CM_PASS-}}"
+
+# cred_detect_sources — bookkeeping ONLY (resolution above is the single
+# point): record which source (flag/env/file/none) supplied each of the six
+# credential keys, for the main-log line. Flags have already been applied by
+# parse_args, so a key whose final value differs from the env/file base came
+# from a flag. Degenerate corner: a flag passing the exact same value as env/
+# file is indistinguishable from that source — harmless (same credentials).
+declare -A CRED_SRC=()
+cred_detect_sources() {
+    local k v fin envv filev base src
+    for k in SPLUNK_MGMT_USER SPLUNK_MGMT_PASS CM_HOST CM_PORT CM_USER CM_PASS; do
+        v="${k/SPLUNK_MGMT_/MGMT_}"
+        fin="${!v}"
+        # Raw env values: SPLUNK_MGMT_* survive the folding (vars are MGMT_*),
+        # CM_* do NOT (same name) — hence the pre-fold snapshot. Direct reads
+        # only (no indirection) so shellcheck sees the uses.
+        case "$k" in
+            SPLUNK_MGMT_USER) envv="$BR_RAW_ENV_SPLUNK_MGMT_USER" ;;
+            SPLUNK_MGMT_PASS) envv="$BR_RAW_ENV_SPLUNK_MGMT_PASS" ;;
+            CM_HOST)          envv="$BR_RAW_ENV_CM_HOST" ;;
+            CM_PORT)          envv="$BR_RAW_ENV_CM_PORT" ;;
+            CM_USER)          envv="$BR_RAW_ENV_CM_USER" ;;
+            CM_PASS)          envv="$BR_RAW_ENV_CM_PASS" ;;
+        esac
+        filev="CRED_FILE_$k"
+        filev="${!filev-}"
+        if [[ "$k" == CM_PORT && -z "$envv" && -z "$filev" ]]; then
+            base="8089"   # packaged default, not a supplied source
+        else
+            base="${envv:-$filev}"
+        fi
+        if [[ "$fin" != "$base" ]]; then
+            src="flag"
+        elif [[ -n "$envv" ]]; then
+            src="env"
+        elif [[ -n "$filev" ]]; then
+            src="file"
+        else
+            src="none"
+        fi
+        CRED_SRC["$k"]="$src"
+    done
+}
+
+# cred_source_line — the human-readable source report (names only, never
+# values): one fragment per credential key, grouped mgmt / cluster-manager.
+cred_source_line() {
+    printf 'mgmt: SPLUNK_MGMT_USER=%s SPLUNK_MGMT_PASS=%s | cm: CM_HOST=%s CM_PORT=%s CM_USER=%s CM_PASS=%s (precedence flags>env>file)' \
+        "${CRED_SRC[SPLUNK_MGMT_USER]}" "${CRED_SRC[SPLUNK_MGMT_PASS]}" \
+        "${CRED_SRC[CM_HOST]}" "${CRED_SRC[CM_PORT]}" \
+        "${CRED_SRC[CM_USER]}" "${CRED_SRC[CM_PASS]}"
+}
 
 VERIFY_MODE=0
 multi_mode=0
@@ -155,6 +262,10 @@ Environment overrides (mainly for testing):
   BUCKET_ROLLER_LOG        main log file path
   BUCKET_ROLLER_AUDIT_LOG  audit log file path
   BUCKET_ROLLER_LOCK       whole-run lock file path (default <log dir>/bucket_roller.lock)
+  BUCKET_ROLLER_CONF       credential file path (default /etc/bucket-roller.conf;
+                           root-owned 0600 KEY=VALUE file — keys SPLUNK_MGMT_USER,
+                           SPLUNK_MGMT_PASS, CM_HOST, CM_PORT, CM_USER, CM_PASS;
+                           precedence flags > env > file)
 
 Exit codes: 0 success (or PENDING), 1 error (incl. aborted at prompt,
 invalid --indexes name, or another run holding the lock),
@@ -297,6 +408,10 @@ parse_args() {
 
 parse_args "$@"
 
+# v1.3.2: record credential sources once, after flags are applied (resolution
+# itself already happened at the env/file fallbacks above — single point).
+cred_detect_sources
+
 # v1.3.0: reject bad --indexes/--index names immediately — before any log
 # file is created or anything else is touched (bad input mutates nothing).
 if [[ ${#CLI_INDEXES[@]} -gt 0 ]]; then
@@ -339,6 +454,14 @@ touch "$LOG_FILE" 2>/dev/null || {
     exit 1
 }
 make_readable "$LOG_FILE"
+
+# v1.3.2: credential posture + source report (main log only; source NAMES,
+# never secret values). A group/world-readable credential file is a WARNING,
+# not a refusal — the run keeps working.
+if [[ -n "$CRED_FILE_MODE_WARN" ]]; then
+    log WARNING "Credential file $CRED_FILE_PATH is group/world-readable (mode $CRED_FILE_MODE_WARN) — required posture: root-owned 0600. Fix with: chmod 0600 $CRED_FILE_PATH (the run continues)."
+fi
+log INFO "Credential sources: $(cred_source_line)"
 
 # Check for root privileges
 if [[ $EUID -ne 0 ]]; then

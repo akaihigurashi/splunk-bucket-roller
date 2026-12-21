@@ -307,7 +307,44 @@ Flags accept `--flag value` and `--flag=value` forms. Passwords starting with `-
 | `BUCKET_ROLLER_LOG` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller.log` |
 | `BUCKET_ROLLER_AUDIT_LOG` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller_audit.log` |
 | `BUCKET_ROLLER_LOCK` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller.lock` (whole-run flock; v1.3.0) |
+| `BUCKET_ROLLER_CONF` | `/etc/bucket-roller.conf` — root-only credential file (v1.3.2; see "Credential file" below) |
 | `SPLUNK_MGMT_HOST` / `SPLUNK_MGMT_PORT` | `localhost` / `8089` (Feature B endpoint) |
+
+### Credential file — root-only credentials for UI-launched runs (v1.3.2)
+
+The Start Migration CTA spawns the script via `sudo -n`, and sudo strips the
+environment by design — a UI-launched run therefore never sees `SPLUNK_MGMT_*` /
+`CM_*` environment variables, and eventcount parity + replication proof would
+stay PENDING for every UI launch (CLI runs with env credentials worked fine).
+Instead of loosening sudo policy with an `env_keep`, the script reads an
+optional root-only credential file:
+
+```
+# create it once, as root (exact command):
+install -m 600 -o root /dev/null /etc/bucket-roller.conf
+# then edit it (as root) and add the keys you need:
+SPLUNK_MGMT_USER=svc_bucket_roller
+SPLUNK_MGMT_PASS=...
+CM_HOST=cm01.example.com
+CM_PORT=8089
+CM_USER=svc_bucket_roller
+CM_PASS=...
+```
+
+- Format: `KEY=VALUE` lines, `#` comments allowed; keys exactly
+  `SPLUNK_MGMT_USER`, `SPLUNK_MGMT_PASS`, `CM_HOST`, `CM_PORT`, `CM_USER`,
+  `CM_PASS`. Path override (mainly for testing): `BUCKET_ROLLER_CONF`.
+- Precedence — one resolution point: **explicit CLI flags > environment > file**.
+  The parity and replication-proof paths consume the resolved credentials
+  exactly as the flag/env paths always did.
+- **The file lives OUTSIDE the app dir on purpose.** App contents ride CM
+  bundles to every cluster peer — credentials must NEVER do that.
+  `/etc/bucket-roller.conf` is per-instance and never bundled.
+- Required posture: root-owned, mode `0600`. A group/world-readable file logs a
+  WARNING in the main log (naming the path and the required mode) but keeps the
+  run working — fix with `chmod 0600 /etc/bucket-roller.conf`.
+- The main log names only which SOURCE (flags/env/file) supplied each credential
+  group — secret values are never logged.
 
 ## The three proofs
 
@@ -327,13 +364,13 @@ Per-index event counts are captured via dbinspect over the local management REST
 
 Requirements/quirks handled:
 - dbinspect must be scoped (`index=<idx>`) and searched all-time; the REST call passes `earliest_time=0` (REST searches default to all time anyway).
-- No credentials → both snapshots are written as `PENDING` with an explanatory comment; the migration is never blocked or failed by this.
+- No credentials → both snapshots are written as `PENDING` with an explanatory comment; the migration is never blocked or failed by this. Credentials count from flags, environment, or (for UI-launched runs) the root-only credential file — see "Credential file" under Usage.
 
 ### C — Replication proof (`bucket_roller_replication.tsv`)
 
 For each migrated index, every GUID bucket (name ends `_<guid>`) is checked against the cluster manager via dbinspect: `dc(splunk_server)` per bucket must be ≥ 2. Rows: `index, guid, bucketId, hosts, host_list, verdict` plus a `# summary` line.
 
-- During a migration run this check only happens if a cluster manager is configured (`CM_HOST`/`CM_USER`/`CM_PASS` or `--cm-*` flags). It can never fail the migration run (exit code stays 0 unless parity fails).
+- During a migration run this check only happens if a cluster manager is configured (`CM_HOST`/`CM_USER`/`CM_PASS`, `--cm-*` flags, or the root-only credential file). It can never fail the migration run (exit code stays 0 unless parity fails).
 - No CM configured/reachable → `PENDING` report written; the original monitor-command output remains as fallback.
 - `--verify` re-runs just this check (no migration): it discovers all locally GUID-renamed buckets, exits 0 if all pass, 1 if any fail or if no CM is available/configured. If the CM is reachable but has zero GUID buckets to check, it reports "nothing to check" and exits 0.
 

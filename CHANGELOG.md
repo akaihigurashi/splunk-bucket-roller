@@ -56,6 +56,25 @@ writes now lives in one directory under Splunk's own var tree:
   a real root≠splunk separation. The mode bits are what guarantee splunk-user
   access regardless of owner; live verification on a real multi-uid host is
   part of the clicktest.
+- **Root-only credential file — UI-launched runs can now record parity +
+  replication proofs.** The Start Migration CTA spawns the script via `sudo -n`,
+  which strips the environment: every UI-launched run lacked `SPLUNK_MGMT_*` /
+  `CM_*` credentials, so eventcount parity recorded PENDING-no-credentials and
+  the replication proof stayed PENDING — for every UI launch (CLI runs with env
+  credentials worked fine). The script now reads an optional root-only
+  credential file (`/etc/bucket-roller.conf`, override `BUCKET_ROLLER_CONF`;
+  keys `SPLUNK_MGMT_USER`, `SPLUNK_MGMT_PASS`, `CM_HOST`, `CM_PORT`, `CM_USER`,
+  `CM_PASS`; `KEY=VALUE` lines, `#` comments, grep/sed parsing — no jq), so
+  **UI-launched runs can record eventcount parity + replication proofs via a
+  root-only credential file — no sudoers `env_keep` needed.** Precedence:
+  explicit flags > environment > file (one resolution point; the parity and
+  replication paths consume the resolved credentials exactly as before).
+  Posture: root-owned `0600` required — a group/world-readable file logs a
+  WARNING naming the path + required mode but keeps working. The file lives
+  OUTSIDE the app dir on purpose: app contents ride CM bundles to every cluster
+  peer, credentials must NEVER do that. The main log names only which SOURCE
+  (flags/env/file) supplied each credential group — secret values are never
+  logged.
 
 ### Unchanged
 - **Environment overrides keep working exactly as before**: `BUCKET_ROLLER_LOG_DIR`,
