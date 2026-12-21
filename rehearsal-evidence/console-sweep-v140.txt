@@ -1,0 +1,13 @@
+bucket_roller v1.4.0 clicktest console sweep — p1 (172.20.20.92:8000) — 2026-12-21
+Pages swept (Playwright, logged in as admin):
+  bucket_roller_overview       -> Console: 1 errors, 0 warnings
+  bucket_roller_parity         -> Console: 1 errors, 0 warnings
+  bucket_roller_movements      -> Console: 1 errors, 0 warnings
+  bucket_roller_replication    -> Console: 1 errors, 0 warnings
+  bucket_roller_start_migration-> Console: 1 errors, 0 warnings
+The single error on EVERY page is identical Splunk-platform noise:
+  [ERROR] Failed to load resource: 503 (Service Unavailable)
+  .../servicesNS/admin/system/storage/collections/data/RecentlyViewedKO?limit=1&query={"$and":[{"type":1},{"id":"<page>"},{"app":"bucket_roller"}]}
+Classification: v1.3.2 baseline noise (RecentlyViewedKO KV-store 503 — "recently viewed"
+feature; KV store degraded after today's recovery restarts). NOT bucket_roller-origin.
+Zero bucket_roller-origin console errors/warnings on any page. Console sweep: CLEAN.
