@@ -223,8 +223,10 @@ def main():
             close_fds=True)
     except OSError as exc:
         os.close(log_fd)
-        emit("refused", "spawn failed: %s" % exc)
-        sys.exit(1)
+        # v1.3.1 (review MINOR): a refusal IS the report — emit the honest CSV
+        # row and exit 0 like every other refusal path, so splunkd keeps the
+        # results and the UI shows the reason instead of "did not finish".
+        refuse("spawn failed: %s" % exc)
     os.close(log_fd)  # the child inherited the fd; the run keeps appending
 
     emit("launched",

@@ -97,6 +97,33 @@ elsewhere (report file formats, audit schema, exit codes and flags all unchanged
   misleading timeout. `FAILED` is now treated as terminal too, with an honest
   error pointing at `/opt/splunk/var/log/splunk/search_messages.log`, where
   dispatch errors land.
+- **MAJOR — the whole-run lock can no longer be held hostage by a restarted
+  Splunk.** The script holds its lock on a file descriptor (fd 9) that bash
+  cannot mark close-on-exec; every child spawned through `su - splunk` (the
+  Splunk stop/start paths) therefore inherited it. A daemonized splunkd could
+  keep that descriptor — and with it the lock — after the migration script
+  exited, so EVERY later run (CLI and the UI launcher) was refused with
+  "another run is in progress" until splunkd itself restarted. Every
+  `run_splunk` child now closes fd 9 before executing the Splunk command; the
+  script keeps its own lock. Sandbox-proven with the real script + a fake
+  SPLUNK_HOME: a daemonized child no longer holds the lock after the script
+  exits, and a second run acquires it immediately after the first completes.
+- **Empty `--indexes` / `--index` values are refused.** `--index ""` or
+  `--indexes=` used to collect zero index names and fall through into the
+  interactive selection flow; they now exit 1 with an honest error before
+  anything is touched (same validation style as invalid index names). Empty
+  entries inside a list (e.g. `a,,b`) get an explicit empty-name error.
+- **Start Migration candidate list no longer rides on an implicit time
+  window.** The view's dbinspect POST now sends `earliest_time=0` and
+  `latest_time=now` explicitly — the all-time window the dbinspect quirk
+  requires (rows vanish otherwise) and that the script's own REST calls
+  already pin — so the candidate list cannot come back silently empty
+  because of a default time window.
+- **The UI launcher reports spawn failures as honest refusals.** If the
+  detached spawn itself failed, the custom search command exited non-zero and
+  splunkd could drop its CSV, leaving the view showing "did not finish"
+  instead of a reason. It now emits the same `refused: spawn failed: …`
+  status row and exits 0, like every other refusal path.
 
 ### Provenance note (lab)
 The pre-fix replication TSV on the lab node (checked=3 pass=2 fail=1, written

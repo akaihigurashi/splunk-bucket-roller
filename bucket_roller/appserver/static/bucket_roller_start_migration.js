@@ -185,6 +185,13 @@
     var body = new URLSearchParams();
     body.append("search", spl);
     body.append("output_mode", "json"); // Splunk 9.4 defaults to text/xml; request JSON explicitly (lab-proven p1)
+    /* v1.3.1 (review MINOR): dbinspect quirk (repo-documented, live-verified on
+       Splunk 9.2/9.4 lab boxes): queries must be index-scoped and ALL-TIME or
+       rows vanish — pin the window explicitly (earliest_time=0&latest_time=now,
+       matching rest_csv() in bin/bucket_roller.sh). Harmless for the | brstart
+       dispatch (maxinputs=0 command search consumes no events). */
+    body.append("earliest_time", "0");
+    body.append("latest_time", "now");
     var h = csrfHeaders();
     h["Content-Type"] = "application/x-www-form-urlencoded";
     h["Accept"] = "application/json";

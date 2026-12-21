@@ -146,6 +146,12 @@ validate_cli_indexes() {
     #   - never a member of the always-exclude set
     local idx ex
     for idx in "${CLI_INDEXES[@]}"; do
+        # v1.3.1 (review MINOR): explicit empty-name rejection (e.g. 'a,,b');
+        # the character-class check below would also catch it, with a clearer message.
+        if [[ -z "$idx" ]]; then
+            echo "ERROR: empty index name in the --indexes/--index list — every comma-separated name must be non-empty." >&2
+            return 1
+        fi
         if [[ ! "$idx" =~ ^[A-Za-z0-9_.-]+$ ]]; then
             echo "ERROR: invalid index name '$idx' — allowed characters: letters, digits, underscore, dot, hyphen (and no leading underscore)." >&2
             return 1
@@ -188,12 +194,17 @@ parse_args() {
             # (before any log/file side effect — bad input mutates nothing).
             --indexes|--index)
                 [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 1; }
+                # v1.3.1 (review MINOR): an empty value used to collect zero names
+                # and fall through to the interactive flow — refuse instead.
+                [[ -n "$2" ]] || { echo "ERROR: $1 requires a non-empty, comma-separated list of index names" >&2; exit 1; }
                 local _p
                 IFS=',' read -r -a _idx_parts <<< "$2"
                 for _p in "${_idx_parts[@]}"; do CLI_INDEXES+=("$_p"); done
                 shift 2
                 ;;
             --indexes=*|--index=*)
+                # v1.3.1 (review MINOR): same empty-value refusal for the =-form.
+                [[ -n "${1#*=}" ]] || { echo "ERROR: ${1%%=*} requires a non-empty, comma-separated list of index names" >&2; exit 1; }
                 local _p
                 IFS=',' read -r -a _idx_parts <<< "${1#*=}"
                 for _p in "${_idx_parts[@]}"; do CLI_INDEXES+=("$_p"); done
@@ -316,9 +327,16 @@ SPLUNK_BIN="$SPLUNK_HOME/bin/splunk"
 SPLUNK_USER="splunk"
 SPLUNK_GROUP="splunk"
 
-# Run a Splunk command as the splunk user
+# Run a Splunk command as the splunk user.
+# v1.3.1 (review MAJOR): close the lock fd (9) inside EVERY child before the
+# command runs. bash cannot mark `exec 9>"$LOCK_FILE"` (line ~303) CLOEXEC, so
+# a daemonized grandchild — splunkd via `splunk start` through su — would
+# inherit fd 9 and keep the flock held after this script exits, refusing every
+# later run (CLI + UI launcher) until splunkd restarts. `exec 9>&-` is a no-op
+# when fd 9 is already closed (bash + dash verified rc=0), so prepending it is
+# safe on every path (stop, start, _internal calls); the parent keeps its lock.
 run_splunk() {
-    su - "$SPLUNK_USER" -c "$SPLUNK_BIN $*"
+    su - "$SPLUNK_USER" -c "exec 9>&-; $SPLUNK_BIN $*"
 }
 
 # Get Splunk server GUID from instance.cfg
