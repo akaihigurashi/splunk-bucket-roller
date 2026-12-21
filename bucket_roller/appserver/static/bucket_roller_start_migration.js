@@ -106,6 +106,22 @@
   }
 
   var sessionBusy = false;   /* v1.5.0: a session action is in flight */
+  /* v1.5.0: the index(es) step 1 captured + renamed. Step 2 verifies THESE —
+   * the legacy list above only offers indexes carrying GUID-LESS bucket dirs,
+   * and the session rename CONSUMES exactly those (GUID appended), so after
+   * step 1 the index legitimately disappears from the list and could never be
+   * re-picked for step 2. Mirrored in sessionStorage so a page reload /
+   * reconnect during the restart window does not lose the transaction. */
+  var sessionSelection = [];
+  try { sessionSelection = JSON.parse(window.sessionStorage.getItem("br_session_selection") || "[]"); } catch (e) { sessionSelection = []; }
+  function rememberSession(names) {
+    sessionSelection = names.slice();
+    try { window.sessionStorage.setItem("br_session_selection", JSON.stringify(sessionSelection)); } catch (e) { /* private mode etc. */ }
+  }
+  function forgetSession() {
+    sessionSelection = [];
+    try { window.sessionStorage.removeItem("br_session_selection"); } catch (e) { /* ignore */ }
+  }
 
   function updateSummary(root) {
     var el = root.querySelector("#br-start-summary");
@@ -116,11 +132,14 @@
     var cta = root.querySelector("#br-start-cta");
     if (cta) cta.disabled = (n === 0);
     /* v1.5.0: the session-mode buttons act on the SAME selection; they stay
-       disabled while a session action is in flight (sessionBusy). */
+       disabled while a session action is in flight (sessionBusy). Step 2 also
+       stays enabled once step 1 has run (sessionSelection) — after the rename
+       the index no longer appears in the legacy list, so the CURRENT
+       selection may legitimately be empty (p1 lab truth, gate G2). */
     var s1 = root.querySelector("#br-session-start");
     var s2 = root.querySelector("#br-session-verify");
     if (s1) s1.disabled = sessionBusy || (n === 0);
-    if (s2) s2.disabled = sessionBusy || (n === 0);
+    if (s2) s2.disabled = sessionBusy || (n === 0 && sessionSelection.length === 0);
     var fb = root.querySelector("#br-start-fallback");
     if (fb) {
       var q = "| brstart indexes=" + (n ? selectedNames(root).join(",") : "");
@@ -395,6 +414,7 @@
       setSessionStatus(root, "warn", "(!)", "Select at least one index first (the list above).");
       return;
     }
+    rememberSession(names);   /* step 2 verifies THESE after the rename consumes their legacy dirs */
     sessionBusy = true; updateSummary(root);
     var runId = sessionRunId();
     setSessionStatus(root, "info", "(i)",
@@ -438,13 +458,21 @@
 
   function sessionVerify(root) {
     var names = selectedNames(root);
+    var viaSession = false;
+    if (!names.length && sessionSelection.length) {
+      /* The rename consumed the legacy dirs, so step 1's index no longer
+       * appears in the list — verify step 1's transaction instead. */
+      names = sessionSelection.slice();
+      viaSession = true;
+    }
     if (!names.length) {
       setSessionStatus(root, "warn", "(!)", "Select the index(es) to verify first (the list above).");
       return;
     }
     sessionBusy = true; updateSummary(root);
     setSessionStatus(root, "info", "(i)",
-      "Step 2/2 — verifying as your session (POST dbinspect vs the latest incomplete PRE run)…");
+      "Step 2/2 — verifying as your session (POST dbinspect vs the latest incomplete PRE run" +
+      (viaSession ? " for step 1's index(es) " + names.join(", ") + " — the rename consumed their legacy dirs, so they no longer appear in the list" : "") + ")…");
     var spl = dbinspectPipeline(names, "brverify indexes=" + names.join(","));
     postJob(spl, function (j, err) {
       if (err) {
@@ -483,6 +511,7 @@
               " · NOTE=" + tally.NOTE + " (legacy hot buckets, never FAIL) · MISMATCH=" + tally.MISMATCH +
               " · MISSING=" + tally.MISSING +
               ". PARITY_DETAIL statements are in the audit log — see Movements/Parity.");
+            forgetSession();   /* transaction complete — step 2 is done */
             sessionBusy = false; updateSummary(root);
           });
       }, function (err2) {

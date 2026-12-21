@@ -89,7 +89,11 @@ logged-in Splunk user's session (`| dbinspect` executes server-side AS THAT USER
   selection: step 1 dispatches the brcapture PRE-capture pipeline (+ collect) and
   then `| brstart … mode=session` (detached rename; survives the splunkd restart
   by design); step 2 dispatches the brverify POST-verify pipeline and reports the
-  MATCH/NOTE/MISMATCH/MISSING tally. Honest empty/pending states throughout
+  MATCH/NOTE/MISMATCH/MISSING tally. Step 2 verifies STEP 1'S INDEXES (remembered
+  in sessionStorage across the restart window): the legacy list only offers
+  indexes carrying GUID-less bucket dirs, and the rename consumes exactly
+  those — so after step 1 the index legitimately leaves the list (p1 lab truth,
+  gate G2). Honest empty/pending states throughout
   (index-confirmation poll when `collect` consumes the rows; transport-failure
   wording that names the restart window instead of fabricating a status). SPL
   fallback for every step (no-JS path).

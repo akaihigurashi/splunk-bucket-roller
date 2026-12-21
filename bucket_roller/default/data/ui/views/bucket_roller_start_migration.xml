@@ -138,7 +138,7 @@
             <button type="button" class="br-cta2" id="br-session-start" disabled="disabled">1 · Capture PRE + start session rename</button>
             <button type="button" class="br-cta2" id="br-session-verify" disabled="disabled">2 · Verify after the restart</button>
           </div>
-          <div class="br-status br-info" id="br-session-status"><span class="br-icon">(i)</span><span>Pick the indexes above, then run step 1. After the restart completes (timeline shows SPLUNK_START), run step 2.</span></div>
+          <div class="br-status br-info" id="br-session-status"><span class="br-icon">(i)</span><span>Pick the indexes above, then run step 1. After the restart completes (timeline shows SPLUNK_START), run step 2 — it verifies <strong>step 1's indexes</strong> even though the rename consumed their legacy bucket dirs and they no longer appear in the list above.</span></div>
           <div class="br-muted br-fallback" style="margin-top:8px">SPL fallback (no JavaScript): capture —
             <span class="br-mono">| dbinspect index=&lt;idx&gt; | eval local=replace(bucketId,"^[^~]+~([0-9]+)~.*","\\1") | eval rec_index=mvindex(split(bucketId,"~"),0) | table rec_index,bucketId,startEpoch,local,eventCount,state,path | brcapture indexes=&lt;idx&gt;</span>;
             rename — <span class="br-mono">| brstart indexes=&lt;idx&gt; mode=session</span>;

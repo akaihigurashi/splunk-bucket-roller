@@ -457,6 +457,12 @@ lines: `# phase=RENAMED …` (the `--session` run) and `# phase=VERIFIED …`
 (brverify — the run is then COMPLETE; discovery skips it). Override the directory
 with `BUCKET_ROLLER_RUNS_DIR`.
 
+**UI two-step transaction.** Step 1 remembers its index selection (sessionStorage,
+surviving the restart-window reconnect/reload); step 2 verifies THOSE indexes even
+when the current checkbox list is empty — the legacy list only offers indexes
+carrying GUID-less bucket dirs and the rename consumes exactly those, so after
+step 1 the index legitimately leaves the list (p1 lab truth, gate G2).
+
 **CM replication proof.** Session mode ships zero credentials, so the in-run CM
 proof (Feature C, which needs CM_* credentials) is **skipped by design** — the run
 audits one `REPLICATION` line naming the path. The proof itself lives in the app's
