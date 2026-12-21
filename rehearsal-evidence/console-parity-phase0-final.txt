@@ -1,0 +1,38 @@
+bucket_roller v1.3.2 FINAL clicktest — Phase 0 console captures
+Date: 2026-12-21 ~04:25-04:35 UTC | Browser: headless Chromium (MCP), admin session via CDP login
+View: Parity (http://172.20.20.92:8000/en-US/app/bucket_roller/bucket_roller_parity)
+
+Console messages (level=info): Total 2 — Errors: 2, Warnings: 0
+[ERROR] 404 http://172.20.20.92:8000/en-US/splunkd/__raw/servicesNS/admin/bucket_roller/static/appLogo.png
+[ERROR] 503 http://172.20.20.92:8000/en-US/splunkd/__raw/servicesNS/admin/system/storage/collections/data/RecentlyViewedKO?limit=1&query=...bucket_roller_parity...
+
+Verdict vs stated baseline ("RecentlyViewedKO 503 platform noise ONLY; appLogo.png 404 must be GONE"):
+- RecentlyViewedKO 503: present (accepted platform noise).
+- appLogo.png 404: PERSISTS -> literal criterion FAIL, captured as instructed.
+  Root-cause evidence (network capture, same page):
+    [GET] servicesNS/admin/bucket_roller/static/appIcon.png  => [200] OK   (the shipped icon loads fine)
+    [GET] servicesNS/admin/bucket_roller/static/appLogo.png  => [404]      (separate framework probe; file not shipped)
+  Note: the SAME appLogo.png 404 was present and ACCEPTED as baseline in the prior round
+  (rehearsal-evidence/console-parity-v132.txt: "Baseline: ACCEPTED (appLogo.png 404 + RecentlyViewedKO KV-store 503)").
+  The app ships static/appIcon.png (200 OK); Splunk 9.4 additionally probes an optional appLogo.png which the app does not ship.
+- calaguard header SVG: [GET] /static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg => [303] -> /en-US/static/... => [200] OK.
+
+Parity page content observed (screenshot 72-parity-phase0.png):
+- Table NON-empty: br_fixtures pre_show=24 post_show=45 delta=21 verdict=FAIL; GRAND TOTAL 24/45/21 FAIL.
+- Muted sentence visible: "A --verify-only run produces no eventcount snapshots, so this view shows NO DATA until the next migration run." (plus the rest of the methodology note).
+- Footer: "bucket_roller app v1.3.2 · information security from the Swiss Alps".
+
+DEVIATION FROM EXPECTED STATE (documented, not faked):
+Expected honest state was NO DATA (boundary = verify run at 02:26:30 UTC, which writes no eventcount rows).
+Actual: contaminated table. Root cause proven via CLI query of the index (evidence gathering):
+- Latest RUN boundary in index = 1797819990 (2026-12-21 02:26:30, mode=verify, source .../bucket_roller-alt/bucket_roller_audit.log).
+- No eventcount rows exist with _time >= run_epoch-120, so the view's keep=case() falls THROUGH to the
+  pre_hdr/post_hdr -300s fallback branches (case() evaluates them per-row even when run_epoch is set):
+  POST window (>= latest POST header ~02:15:35 - 300s = ~02:10:35) re-admits ALL of run-90020X's POST rows.
+  post_total = 24 (run 90030X) + 21 (run 90020X leak) = 45 -> matches UI exactly.
+- Index truth within boundary window: only run-90030X rows (PRE 24, POST 24) exist at _time >= 02:12:00.
+=> Product bug: the RUN-boundary branch of keep= is not exclusive; the documented fallback ("with no run
+   recorded") applies unconditionally. Replication view XML has the identical case() pattern (line 61/92)
+   but is not contaminated HERE only because the verify run's own header is the newest (latest_hdr),
+   so the fallback window cannot reach older rows. Parity breaks whenever the newest eventcount header
+   is newer than the boundary-relevant rows by <300 s — e.g. any verify run following a migration run.

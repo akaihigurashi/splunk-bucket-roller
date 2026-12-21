@@ -1,0 +1,25 @@
+bucket_roller v1.3.2 retest — PARITY view console (2026-12-21 ~03:47-03:52 UTC, p1 UI)
+Scenario: after ONE --verify-only run (audit RUN mode=verify @ 03:44:43, pid 321920), no new eventcount rows.
+
+Search job (servicesNS/admin/bucket_roller/search/v2/jobs, id admin__admin_YnVja2V0X3JvbGxlcg__search1_1797824867.28):
+  dispatchState=DONE resultCount=1
+  results: [{"Index":"GRAND TOTAL","pre_show":"Null","post_show":"Null","delta_show":"Null","verdict":"NO DATA"}]
+
+Rendered table (final state):
+  head: Index | pre_show | post_show | delta_show | verdict
+  row : GRAND TOTAL | Null | Null | Null | NO DATA
+  (single row; no stale 24/45-style FAIL numbers; boundary consumed every row)
+
+Console errors:
+[ERROR] Failed to load resource: the server responded with a status of 503 (Service Unavailable) @ http://172.20.20.92:8000/en-US/splunkd/__raw/servicesNS/admin/system/storage/collections/data/RecentlyViewedKO?limit=1&query=...bucket_roller_parity...:1
+  -> ACCEPTED baseline (RecentlyViewedKO KV-store 503, platform noise).
+
+One-off observation (first load after login only, did NOT recur on reload/revisit):
+[ERROR] Failed to load resource: the server responded with a status of 503 () @ https://quickdraw.splunk.com/js/pro/9.4.16/login/trial/basic?...product=enterprise...
+  -> Splunk PLATFORM telemetry beacon (quickdraw.splunk.com = Splunk-owned; request carries platform license GUIDs),
+     blocked by lab egress allowlist. Not app code, not related to either fix under test, one-shot per session.
+
+appLogo.png probe on this page: GET /en-US/splunkd/__raw/servicesNS/admin/bucket_roller/static/appLogo.png => 200 OK (alias resolves; zero 404s)
+calaguard SVG: GET /en-US/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg => 200 OK (after 303 redirect from /static/)
+
+Verdict: PASS — honest NO-DATA presentation; muted verify-only sentence visible; fix (1) confirmed in UI.

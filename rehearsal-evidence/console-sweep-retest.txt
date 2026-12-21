@@ -1,0 +1,39 @@
+bucket_roller v1.3.2 retest — CONSOLE CLEANLINESS SWEEP (2026-12-21 ~03:52-04:00 UTC, p1 UI 172.20.20.92:8000)
+
+Surfaces swept (console errors captured per surface; appLogo.png + calaguard SVG network status per surface):
+
+1. Parity (bucket_roller_parity)        — errors: RecentlyViewedKO 503 ONLY (accepted baseline)
+   appLogo.png 200 | calaguard SVG 200 (after 303) | footer v1.3.2
+2. Replication (bucket_roller_replication) — errors: RecentlyViewedKO 503 ONLY
+   appLogo.png 200 | calaguard SVG 200 | footer v1.3.2 | band img ok=true
+3. Overview (bucket_roller_overview)    — errors: RecentlyViewedKO 503 ONLY
+   appLogo.png 200 | calaguard SVG 200 | footer v1.3.2
+4. Start Migration (bucket_roller_start_migration) — errors: RecentlyViewedKO 503 ONLY
+   appLogo.png 200 | calaguard SVG 200 | footer v1.3.2
+5. Movements (bucket_roller_movements)  — errors: RecentlyViewedKO 503 ONLY
+   appLogo.png 200 | calaguard SVG 200 | footer v1.3.2
+6. App menu (nav "Apps" dropdown, screenshot 89) — errors: RecentlyViewedKO 503 ONLY (page console)
+   tile icons: bucket_roller appIconAlt.png ok=true; appLogo.png 200 on page; ZERO 404s page-wide
+7. App list (launcher Home /en-US/app/launcher/home, screenshot 90) — bucket_roller tile appIcon.png ok=true (live + bkp copy)
+   ZERO appLogo.png 404s. Console noise on this PLATFORM page: dmc-conf settings 404,
+   HomePage/HomePageAdminConfig KV-store 503 x2, + 3 "Unexpected token '<' ... XML not valid JSON"
+   (platform home JS parsing those error bodies). Same class as accepted KV-store baseline noise,
+   on a Splunk platform surface outside the app. NOT app code.
+
+VERDICT vs baseline:
+- appLogo.png 404s: ZERO across every surface (fix 2 confirmed — alias resolves everywhere the platform probes).
+- calaguard SVG logo: 200 in all 5 header bands. Footers: v1.3.2 in all 5 views. Tile icon renders (app menu + app list).
+- App-view consoles: only the accepted RecentlyViewedKO KV-store 503. PASS vs baseline.
+
+Deviations observed OUTSIDE app surfaces (captured, platform-originated, not related to either fix):
+a) First load after login (parity, one-shot, did NOT recur on reload/revisit):
+   [ERROR] 503 @ https://quickdraw.splunk.com/js/pro/9.4.16/login/trial/basic?...product=enterprise...
+   -> Splunk PLATFORM telemetry beacon (Splunk-owned domain, carries platform license GUIDs);
+      lab egress allowlist blocks it. One-shot per session; absent on every subsequent load.
+b) Path-exploration detour (not an app surface): /en-US/manager/apps redirects to /en-US/manager/search
+   ("Unable to locate the configuration for this URL" — platform manager misconfig on this instance) where
+   common.min.js logs 2x "Permissions policy violation: unload is not allowed". Platform Settings JS, not app code.
+   /en-US/apps/launcher/home is 404 on this instance (correct path is /en-US/app/launcher/home).
+
+Screenshots: 84-parity-retest, 85-replication-retest, 86-overview-retest, 87-start-migration-retest,
+88-movements-retest, 89-app-menu-retest, 90-app-list-retest (all in rehearsal-evidence/).

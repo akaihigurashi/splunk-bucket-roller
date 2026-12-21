@@ -1,0 +1,17 @@
+bucket_roller v1.3.2 retest — REPLICATION view console (2026-12-21 ~03:53 UTC, p1 UI)
+Scenario: latest audit RUN = the verify-only run (mode=verify @ 03:44:43). View must be NON-EMPTY with THIS run's rows.
+
+Rendered tables:
+  T0 SUMMARY: state=PASS | checked=119 | passed=119 | failed=0 | detail="119 GUID buckets checked via the cluster manager."
+     -> consistent with audit SUMMARY line: 1797824771|...|REPLICATION|SUMMARY|checked=119 pass=119 fail=0 waited=0s interval=15s attempts=1
+  T1 per-bucket: 50 rows shown (view count cap), cols index/guid/bucketId/hosts/host_list/verdict
+     sample R0: _telemetry | 0F42465D-... | _telemetry~0~0F42465D-... | 2 | splunk-p2 splunk-p1 | PASS
+     rows scoped to the verify run (post-03:44:43 boundary); hosts present; verdicts PASS.
+
+Console errors:
+[ERROR] Failed to load resource: the server responded with a status of 503 (Service Unavailable) @ .../storage/collections/data/RecentlyViewedKO?limit=1&query=...bucket_roller_replication...:1
+  -> ACCEPTED baseline (RecentlyViewedKO KV-store 503, platform noise). Nothing else.
+
+appLogo.png probe: 200 OK (see sweep log). calaguard SVG: 200 OK.
+
+Verdict: PASS — non-empty, this verify run's rows, summary consistent; fix confirmed in UI.

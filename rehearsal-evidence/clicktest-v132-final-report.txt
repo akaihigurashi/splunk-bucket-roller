@@ -1,0 +1,96 @@
+bucket_roller v1.3.2 FINAL — verification clicktest report (subagent, 2026-12-21)
+Repo tip 313a727 deployed on p1; test node = p1 UI http://172.20.20.92:8000 (Playwright headless Chromium).
+Screenshots 72-83; console captures console-*-phase0-final.txt. Repo tracked files untouched.
+
+== PHASE 0 — views open with historical data ==
+REPLICATION: PASS. Screenshot 73-replication-phase0.png. Summary NON-EMPTY single row
+PASS checked=113 passed=113 failed=0 ("113 GUID buckets checked via the cluster manager.") = the
+02:26:30 UTC --verify run's rows ONLY (main-dir run-90030X summary checked=24/fail=24 absent);
+per-bucket rows hosts=2 (splunk-p2 splunk-p1) PASS; DOM scan 0 true-duplicate bucketIds.
+PARITY: renders fine, muted sentence visible ("A --verify-only run produces no eventcount
+snapshots, so this view shows NO DATA until the next migration run."), footer v1.3.2 — but the
+expected NO-DATA state did NOT occur: table showed br_fixtures 24/45 delta 21 FAIL.
+  -> PRODUCT BUG (documented, not faked): keep=case() in bucket_roller_parity.xml (and the same
+  pattern at replication.xml lines 61/92) falls THROUGH to the pre_hdr/post_hdr -300 s fallback
+  branches even when run_epoch IS set. Proof chain (CLI index queries, evidence gathering):
+  * latest RUN boundary in index = 1797819990 (02:26:30, mode=verify, source bucket_roller-alt);
+    zero eventcount rows with _time >= run_epoch-120 exist.
+  * Reproduced view query via CLI: keep=1 retained PRE 27 / POST 49 rows (boundary branch kept 0).
+  * POST fallback window (>= newest POST header ~02:15:35 - 300 s = ~02:10:35) re-admitted ALL of
+    run-90020X's 21 POST bucket rows (ingested 02:10:36+) -> 24+21 = 45 = UI value exactly.
+  * Index truth inside boundary window: only run-90030X rows (PRE 24, POST 24).
+  Fix shape: make the boundary branch exclusive, e.g.
+  | eval keep=if(isnotnull(run_epoch), if(_time >= run_epoch - 120, 1, 0), <fallback case>)
+  Replication view escapes contamination HERE only because the newest proof header belongs to the
+  boundary run itself; any state where an older run's header is newest within 300 s leaks the same way.
+Console: see console-parity-phase0-final.txt / console-replication-phase0-final.txt.
+
+== PHASE 1 — branding smoke ==
+PASS (one documented deviation). App menu tile: Calaguard C-ring icon renders (77-app-menu-tile.png;
+static/appIcon.png served 200 per network capture). All 5 views: header band calaguard SVG loads
+(/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg -> 303 -> /en-US/static/... -> 200);
+footer "bucket_roller app v1.3.2 · information security from the Swiss Alps" on all 5.
+One-red-CTA: exactly 1 red button on Start Migration ("Start migration for selected indexes").
+Screenshots 74-overview / 75-start-migration / 76-movements / 77-app-menu-tile (+72/73 for parity/replication).
+DEVIATION: appLogo.png 404 PERSISTS on page loads -> literal criterion FAIL, captured per instructions.
+Root cause: app ships appIcon.png (200 OK); Splunk 9.4 separately probes optional appLogo.png (404).
+Same 404 was ACCEPTED as baseline in the prior round (console-*-v132.txt). Not a regression of the icon work.
+Note: on the post-run Start Migration reload the console showed 0 errors and NO appLogo/appIcon request
+at all (cache/first-visit behavior) — recorded for honesty; the 404 reproduces on fresh app navigations.
+
+== PHASE 2 — fresh migration run (ID_BASE=9004) ==
+Seed: splunkd stop -> ID_BASE=9004 bash /tmp/br-fixtures-seed.sh (guards passed; burned list refused
+nothing) -> dirs db_1797155800_..._900401 / ..._900402 / ..._900403 verified -> splunkd start.
+UI: Start Migration candidates showed "br_fixtures 3 legacy buckets" (78-candidates-9004.png);
+selected + clicked the red CTA. Journey stopped splunkd 03:34:18, started 03:34:38; browser session
+dropped twice across restarts (re-login via CDP helper, secret never in transcript/logs); UI recovered
+without intervention. Run completed 03:34:41; timeline screenshot 79-run-complete-timeline.png.
+Audit window (epoch >= 1797824030): 40 lines = RUN + ROLL_HOT + SNAPSHOT x2 + GUID_RENAME x3 + CHOWN +
+SPLUNK_STOP + SPLUNK_START + PARITY x2 + REPLICATION_CHECK x27 + REPLICATION SUMMARY x1.
+
+== PHASE 3 — fix re-verification ==
+PASS except the two documented deviations above.
+- EXACTLY ONE |REPLICATION| line for the run: grep count in run window = 1.
+- SUMMARY detail complete: "checked=27 pass=27 fail=0 waited=1s interval=15s attempts=1".
+- PARITY per-index + TOTAL real numbers: PRE=27 POST=27 PASS (both lines).
+- GUID_RENAME x3 / CHOWN / SPLUNK_STOP / SPLUNK_START present (6 lines).
+- Replication verdicts PASS hosts>=2: pass=27 fail=0; main log wait path captured:
+  "[03:34:41] Replication wait: poll 1 — 27/27 migrated bucket(s) on >= 2 hosts (elapsed 1s of 300s)"
+  "[03:34:41] Replication proof PASS after the bounded wait: 27/27 buckets on >= 2 hosts (elapsed 1s, polls 1)."
+- ROLL_HOT: success line names REST path "REST POST /services/data/indexes/br_fixtures/roll-hot-buckets";
+  ROLL_HOT_ERROR count in run window = 0. (Historical: 2 ROLL_HOT_ERROR lines remain in the audit file
+  from earlier same-day runs at 02:02/02:09 — pre-existing, not from this run.)
+- p2 read-only cross-check: /opt/splunk/var/lib/splunk/br_fixtures/db/rb_1797155800_..._900401_<guid>,
+  rb_..._900402_<guid>, rb_..._900403_<guid> exist on splunk-p2.
+- END-OF-RUN CLEAN (fixer C): launcher log is append-across-runs; new-run section = lines 515-610.
+  Dirty-pattern grep (t_plx_tl | singlepath variable | findIdxPathvariable | rocket emoji) in 515-610 = 0.
+  Old dirty hits (lines 15/16, 95, 99, 114/115, 217, 221, 236/237, 510, 514) predate this run.
+  Completion line: "All done — bucket_roller v1.3.2." (line 610). End-of-run guidance shows
+  "index=bucket_roller sourcetype=bucket_roller:replication | stats count by rp_guid rp_verdict".
+- VIEWS after run: Parity 80-parity-post-run.png = br_fixtures 27/27 delta 0 PASS, GRAND TOTAL 27/27/0
+  PASS — fresh run's values ONLY (historical 18/21/24/45 absent) = empirical run-boundary proof.
+  Replication 81-replication-post-run.png = summary PASS 27/27/0; per-bucket DOM scan 27 rows,
+  0 duplicates, includes 900401-900403.
+
+== PHASE 4 — index landing ==
+PASS. 82-search-sourcetypes.png: index=bucket_roller stats by sourcetype = audit 612, replication 539,
+eventcount 224, log 27 (all four present). 83-search-eventcount-prepost.png + CLI check: new-run
+eventcount PRE rows TOTAL=27 / br_fixtures 1-per-bucket (ingest 03:33:56) and POST rows count=27 sum=27
+(ingest 03:34:40) — REAL values, no PENDING. Main log line present, names sources only:
+"[03:33:50] Credential sources: mgmt: SPLUNK_MGMT_USER=file SPLUNK_MGMT_PASS=file | cm: CM_HOST=file
+CM_PORT=file CM_USER=file CM_PASS=file (precedence flags>env>file)".
+
+== FOOTPRINT ==
+p1: 3 legacy fixture dirs seeded then migrated (db_*_90040{1,2,3}_<guid>); audit/main/launcher logs
+appended; index events (audit/eventcount/replication/log) from the run; my curl login-probe temp files
+(/tmp/br-login-*, /tmp/br-cookies*, /tmp/br-ctx.json) DELETED after use. No config changes; CM untouched;
+p2 read-only. Local: /tmp/opencode/br-cdp-login.cjs (helper, contains no secret — reads pw from
+brpw-extract.py at runtime); screenshots copied from .playwright-mcp into rehearsal-evidence/ (untracked).
+Browser: logged in as admin for the test (found logged out); logout attempted at session end.
+
+== OWNER-TRIAL NOTES ==
+1. Parity/Replication keep=case() fallback bug (Phase 0) — fix before customer demo of multi-run history;
+   single-run installs are unaffected today only by timing luck.
+2. appLogo.png 404: decide whether to ship an appLogo.png or silence the probe; prior round accepted it.
+3. Splunk web sessions die on every splunkd restart (mid-run UI outage is by design; restart-awareness
+   = reload after splunkd returns).

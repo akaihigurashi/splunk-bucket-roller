@@ -1,0 +1,29 @@
+bucket_roller v1.3.2 FINAL clicktest — Phase 0 console captures
+Date: 2026-12-21 ~04:30 UTC | Browser: headless Chromium (MCP), admin session via CDP login
+View: Replication (http://172.20.20.92:8000/en-US/app/bucket_roller/bucket_roller_replication)
+
+Console messages (level=info): Total 2 — Errors: 2, Warnings: 0
+[ERROR] 404 http://172.20.20.92:8000/en-US/splunkd/__raw/servicesNS/admin/bucket_roller/static/appLogo.png
+[ERROR] 503 http://172.20.20.92:8000/en-US/splunkd/__raw/servicesNS/admin/system/storage/collections/data/RecentlyViewedKO?limit=1&query=...bucket_roller_replication...
+
+Verdict vs stated baseline: identical to Parity page —
+- RecentlyViewedKO 503: present (accepted platform noise).
+- appLogo.png 404: PERSISTS (see console-parity-phase0-final.txt for root-cause evidence:
+  shipped appIcon.png serves 200; appLogo.png is a separate optional-file probe; same 404 was
+  ACCEPTED as baseline in prior round console-replication-v132.txt).
+- calaguard header SVG loads 200 (network capture on Parity page; same static path).
+
+Replication page content observed (screenshot 73-replication-phase0.png):
+- Summary — latest run: NON-EMPTY, single row: state=PASS checked=113 passed=113 failed=0,
+  detail "113 GUID buckets checked via the cluster manager."
+  => This is the VERIFY run's summary (02:26:30-02:26:54 UTC, source bucket_roller-alt runtime dir).
+  NOT doubled: the main runtime dir's run-90030X summary (checked=24 pass=0 fail=24) is ABSENT.
+- Per-bucket verdicts — latest run: rows shown with hosts=2, host_list "splunk-p2 splunk-p1", verdict PASS
+  (_telemetry + br_fixtures GUID buckets incl. 900001-900303). DOM scan: 0 true-duplicate bucketIds
+  (same bucket name under two different GUIDs is expected and not a doubling).
+- Footer v1.3.2 visible; muted methodology note present.
+
+VERDICT: PASS — matches expected honest state (latest run = verify run's rows only, non-empty, not doubled).
+The boolean-eval discriminator (db56296) holds here: keep=1 matched the verify run's rows.
+Caveat for the record: the view XML uses the same case() keep pattern as Parity; it is not contaminated
+in this state only because the newest proof header belongs to the boundary run itself (see parity file).
