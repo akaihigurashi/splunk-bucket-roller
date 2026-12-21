@@ -80,7 +80,7 @@
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
 | where isnotnull(run_epoch) AND epoch&gt;=run_epoch AND action="REPLICATION"
-| rex field=detail "^checked=(?&lt;rp_checked&gt;\d+)\s+pass=(?&lt;rp_pass&gt;\d+)\s+fail=(?&lt;rp_fail&gt;\d+)$"
+| rex field=detail "^checked=(?&lt;rp_checked&gt;\d+)\s+pass=(?&lt;rp_pass&gt;\d+)\s+fail=(?&lt;rp_fail&gt;\d+)"
 | stats count as n, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(run_epoch) as re
 | eval replication=case(isnull(re),"NO DATA",isnull(checked),"PENDING (no summary line)",failed&gt;0,"FAIL "+failed+" of "+checked,passed=checked,"PASS "+passed+"/"+checked,true(),passed+"/"+checked+" pass")
 | appendpipe [ stats count | where count=0 | eval replication="NO DATA" ]
