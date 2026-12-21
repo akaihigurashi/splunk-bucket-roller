@@ -75,6 +75,17 @@ writes now lives in one directory under Splunk's own var tree:
   peer, credentials must NEVER do that. The main log names only which SOURCE
   (flags/env/file) supplied each credential group — secret values are never
   logged.
+- **Calaguard branding — app icon, license/NOTICE, header logo.** The Splunk
+  app list and app menu now show the official `calaguard-app-icon` tile
+  (`bucket_roller/static/appIcon*.png`, 36×36 / 72×72 — aubergine tile, white
+  ring, red mountains, verbatim from the brand kit, never recoloured). The
+  header band of every view now carries the official on-dark horizontal
+  Calaguard logo (white ring + wordmark, red mountains) in place of the text
+  wordmark; footers stay text. New at the repository root: `LICENSE`
+  (Apache-2.0, "Copyright 2026 Calaguard" — identical to the public GitHub
+  repo's license) and `NOTICE` (brand assets © Calaguard, all rights reserved;
+  bundled fonts SIL OFL 1.1). No behaviour changes to the tool, CSC, SPLs or
+  report formats.
 
 ### Unchanged
 - **Environment overrides keep working exactly as before**: `BUCKET_ROLLER_LOG_DIR`,

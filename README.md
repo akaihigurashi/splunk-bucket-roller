@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.3.1** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback).
+**Version 1.3.2** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback).
 
 ## Purpose
 
@@ -27,6 +27,7 @@ bucket_roller/
 ├── appserver/
 │   └── static/
 │       ├── bucket_roller_start_migration.js  # Start Migration view logic (v1.3.0)
+│       ├── img/    # calaguard-logo-horizontal-on-dark.svg — official logo in the view header bands
 │       └── fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
 │   ├── app.conf          # [launcher] version = 1.3.2 (keep in sync with the script)
@@ -42,9 +43,16 @@ bucket_roller/
 ├── bin/
 │   ├── bucket_roller.sh       # the tool itself (executable; run as root)
 │   └── bucket_roller_start.py # CSC launcher for the UI (v1.3.0; runs as splunk, sudo -n spawn)
-└── metadata/
-    └── default.meta      # object ACLs (house rule: every app ships one)
+├── metadata/
+│   └── default.meta      # object ACLs (house rule: every app ships one)
+└── static/
+    ├── appIcon.png / appIcon_2x.png        # Splunk app-list icons, 36x36 / 72x72
+    └── appIconAlt.png / appIconAlt_2x.png  # app-menu/nav-bar variant (same tile)
 ```
+
+The repository root ships `LICENSE` (Apache-2.0, "Copyright 2026 Calaguard" —
+identical to the public GitHub repo's license) and `NOTICE` (brand assets
+© Calaguard, all rights reserved; fonts SIL OFL 1.1).
 
 ### Install
 
@@ -196,6 +204,11 @@ Design rules baked in:
   system-stack fallback. Every view carries the lowercase `calaguard` wordmark footer
   with the app version; the Overview additionally shows the tool version that produced
   the latest run (from audit data — they can differ, and that is visible on purpose).
+  The header bands carry the official on-dark horizontal logo
+  (`appserver/static/img/calaguard-logo-horizontal-on-dark.svg`, Brand Book: white
+  ring + wordmark, red mountains — never recoloured); the Splunk app-list/menu icons
+  are the `calaguard-app-icon` tile (`static/appIcon*.png`, aubergine tile, no
+  recolouring).
 - **Version visibility** — app version in every footer (`[launcher] version`, house-rule
   sync with `VERSION=` in the script); running-version question answerable from the UI.
 
@@ -277,7 +290,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh            # normal migration run (pro
 sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mode (unchanged)
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.3.1
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.3.2
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 

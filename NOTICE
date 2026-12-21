@@ -1,0 +1,21 @@
+bucket_roller — Splunk hot-to-warm bucket roll + GUID-append utility
+Copyright (c) 2026 Calaguard. All rights reserved.
+
+CODE LICENSE
+The software in this repository (shell, Python, Simple XML views, JavaScript,
+configuration) is licensed under the Apache License, Version 2.0 (SPDX
+identifier: Apache-2.0) — see the LICENSE file at the repository root. That
+LICENSE file is byte-identical to the one published in the public GitHub
+repository (github.com/akaihigurashi/splunk-bucket-roller); its appendix
+carries "Copyright 2026 Calaguard".
+
+BRAND ASSETS
+The Calaguard name, wordmark, logo and mark files (including the app icons in
+bucket_roller/static/ and the logo in bucket_roller/appserver/static/img/),
+and all associated visual identity, are copyright © Calaguard and are NOT
+covered by the code license above. All rights reserved. Brand assets may not
+be reused, modified or recoloured without permission.
+
+FONTS
+Archivo and JetBrains Mono (bucket_roller/appserver/static/fonts/) are licensed
+under the SIL Open Font License 1.1 — see bucket_roller/appserver/static/fonts/LICENSE.txt.

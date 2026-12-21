@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# brstart — custom search command (CSC) launcher for v1.3.0.
+# brstart — custom search command (CSC) launcher for v1.3.2.
 #
 # WHAT IT DOES: validates the requested indexes, refuses if another run is in
 # progress or the sudo prerequisite is missing, then spawns
