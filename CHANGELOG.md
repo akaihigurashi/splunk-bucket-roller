@@ -91,6 +91,39 @@ writes now lives in one directory under Splunk's own var tree:
   `bucket_roller/appserver/static/fonts/`) in that folder's `LICENSE.txt`,
   alongside the existing reference links. No behaviour changes to the tool,
   CSC, SPLs or report formats.
+- **Replication verdict now waits (bounded) for the cluster announcement.**
+  After Splunk restarts, a peer may not yet have re-announced its renamed
+  buckets to the cluster manager — the in-run replication proof used to check
+  immediately and could report a false FAIL (every bucket "hosts=1" seconds
+  after start; the same buckets show hosts=2 once replication settles). The
+  in-run proof now polls the cluster manager until every migrated bucket is
+  present on ≥ 2 indexers, or a bounded timeout expires
+  (`BUCKET_ROLLER_REPLICATION_TIMEOUT`, default 300 s; poll interval
+  `BUCKET_ROLLER_REPLICATION_INTERVAL`, default 15 s — both env-overridable,
+  see the README environment table). Each poll attempt is recorded in the
+  main log ONLY; the audit rows are still written exactly once at the end and
+  the `REPLICATION SUMMARY` detail additionally names the waited seconds and
+  poll count. The verdict stays honest: PASS when ≥ 2 indexers is reached,
+  else FAIL naming the hosts seen per bucket plus the elapsed wait. The audit
+  schema, action types and transforms are unchanged; `--verify` remains a
+  single-shot check (it is re-runnable by design).
+- **Migration no longer depends on an interactive Splunk CLI session.** The
+  roll-hot-buckets step used to run through `splunk _internal call` as the
+  splunk user — that CLI form needs an interactive splunk session, which a
+  fresh host does not have and every splunkd restart invalidates, so on those
+  hosts the step logged `ROLL_HOT_ERROR` (the run itself continued; renames
+  and parity were unaffected). It now calls the management REST endpoint
+  (`POST /services/data/indexes/<index>/roll-hot-buckets`) with the same
+  already-resolved credentials (flags > env > credential file) — session-
+  independent, so it works on a fresh host, after any restart, and for UI-
+  launched runs under `sudo -n`. Credential hygiene is tightened at the same
+  time: authenticated REST calls no longer put the password into the process
+  argv (`curl -u`); the basic-auth credential is base64-encoded and fed to
+  curl via `--config` from stdin — never argv, echo or logs, no temp file.
+  If management credentials are unavailable the step reports an honest named
+  error (`ROLL_HOT_ERROR` … no-credentials) and the run continues — never a
+  silent success. Audit action types and schema are unchanged; `splunk stop`
+  / `splunk start` remain CLI calls (process control — they need no session).
 
 ### Unchanged
 - **Environment overrides keep working exactly as before**: `BUCKET_ROLLER_LOG_DIR`,

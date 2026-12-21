@@ -7,7 +7,7 @@
 On a standalone Splunk indexer, `bucket_roller.sh`:
 
 1. interactively lists indexes that still have non-clustered (GUID-less) buckets,
-2. rolls hot buckets to warm via REST (`/data/indexes/<idx>/roll-hot-buckets`),
+2. rolls hot buckets to warm via the management REST API (`POST /services/data/indexes/<idx>/roll-hot-buckets`; v1.3.2 — session-independent: uses the resolved `SPLUNK_MGMT_*` credentials instead of an interactive splunk CLI session, which a fresh host lacks and every splunkd restart invalidates),
 3. microwaves cold buckets (`colddb/db_*` → `db/`),
 4. stops Splunk, appends the server GUID to every `db_*`/`rb_*`/`tb_*` bucket directory name, fixes ownership,
 5. starts Splunk and prints a replication-monitor command.
@@ -302,7 +302,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interac
 | `--yes` | — | non-interactive: auto-confirm the "Type yes" prompt (v1.3.0) |
 | `--indexes a,b,c` / `--index a` | — | non-interactive: process exactly these indexes — comma-separated and/or repeatable (v1.3.0). Every name is validated (`^[A-Za-z0-9_.-]+$`, no leading underscore, never an always-exclude index); invalid → exit 1 before anything is touched. Skips the interactive selection loop |
 | `--verify` | — | replication-proof mode (no migration, no prompts) |
-| `--mgmt-user USER` / `--mgmt-pass PASS` | `SPLUNK_MGMT_USER` / `SPLUNK_MGMT_PASS` | credentials for local dbinspect REST (Feature B). Never hardcoded; without them Feature B writes PENDING snapshots and the migration proceeds |
+| `--mgmt-user USER` / `--mgmt-pass PASS` | `SPLUNK_MGMT_USER` / `SPLUNK_MGMT_PASS` | credentials for the local management REST (Feature B dbinspect; v1.3.2+: also the roll-hot-buckets call). Never hardcoded; without them Feature B writes PENDING snapshots and roll-hot reports an honest named error — the migration proceeds |
 | `--cm-host HOST` | `CM_HOST` | cluster-manager / search-head host for Feature C |
 | `--cm-port PORT` | `CM_PORT` (default 8089) | its management port |
 | `--cm-user USER` / `--cm-pass PASS` | `CM_USER` / `CM_PASS` | cluster-manager credentials |
@@ -321,7 +321,9 @@ Flags accept `--flag value` and `--flag=value` forms. Passwords starting with `-
 | `BUCKET_ROLLER_AUDIT_LOG` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller_audit.log` |
 | `BUCKET_ROLLER_LOCK` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller.lock` (whole-run flock; v1.3.0) |
 | `BUCKET_ROLLER_CONF` | `/etc/bucket-roller.conf` — root-only credential file (v1.3.2; see "Credential file" below) |
-| `SPLUNK_MGMT_HOST` / `SPLUNK_MGMT_PORT` | `localhost` / `8089` (Feature B endpoint) |
+| `BUCKET_ROLLER_REPLICATION_TIMEOUT` | `300` — max seconds the in-run replication proof waits for every migrated bucket to be announced on ≥ 2 hosts after Splunk starts (v1.3.2) |
+| `BUCKET_ROLLER_REPLICATION_INTERVAL` | `15` — seconds between in-run replication wait polls (v1.3.2) |
+| `SPLUNK_MGMT_HOST` / `SPLUNK_MGMT_PORT` | `localhost` / `8089` (Feature B endpoint; v1.3.2+: also the roll-hot-buckets REST target) |
 
 ### Credential file — root-only credentials for UI-launched runs (v1.3.2)
 
@@ -348,8 +350,10 @@ CM_PASS=...
   `SPLUNK_MGMT_USER`, `SPLUNK_MGMT_PASS`, `CM_HOST`, `CM_PORT`, `CM_USER`,
   `CM_PASS`. Path override (mainly for testing): `BUCKET_ROLLER_CONF`.
 - Precedence — one resolution point: **explicit CLI flags > environment > file**.
-  The parity and replication-proof paths consume the resolved credentials
-  exactly as the flag/env paths always did.
+  The parity, roll-hot-buckets (v1.3.2+) and replication-proof paths consume the
+  resolved credentials exactly as the flag/env paths always did. Secret values
+  are never placed in argv, echo or logs: authenticated REST calls feed the
+  basic-auth credential to curl base64-encoded via `--config` from stdin.
 - **The file lives OUTSIDE the app dir on purpose.** App contents ride CM
   bundles to every cluster peer — credentials must NEVER do that.
   `/etc/bucket-roller.conf` is per-instance and never bundled.
@@ -384,6 +388,7 @@ Requirements/quirks handled:
 For each migrated index, every GUID bucket (name ends `_<guid>`) is checked against the cluster manager via dbinspect: `dc(splunk_server)` per bucket must be ≥ 2. Rows: `index, guid, bucketId, hosts, host_list, verdict` plus a `# summary` line.
 
 - During a migration run this check only happens if a cluster manager is configured (`CM_HOST`/`CM_USER`/`CM_PASS`, `--cm-*` flags, or the root-only credential file). It can never fail the migration run (exit code stays 0 unless parity fails).
+- **The in-run check waits (bounded) for the cluster announcement (v1.3.2).** After Splunk restarts, a peer may not have re-announced its renamed buckets to the CM yet — a single immediate check races that announcement and reports a false FAIL (hosts=1). The in-run proof now polls every `BUCKET_ROLLER_REPLICATION_INTERVAL` seconds (default 15) until every migrated bucket shows ≥ 2 hosts, or `BUCKET_ROLLER_REPLICATION_TIMEOUT` seconds (default 300) elapse. Each poll attempt is recorded in the main log ONLY; the audit rows are written exactly once at the end (the `REPLICATION SUMMARY` detail then names the waited seconds / interval / poll count). The verdict stays honest: PASS when ≥ 2 hosts is reached, else FAIL naming the hosts seen per bucket plus the elapsed wait. (`--verify` remains a single-shot check — it is re-runnable by design.)
 - No CM configured/reachable → `PENDING` report written; the original monitor-command output remains as fallback.
 - `--verify` re-runs just this check (no migration): it discovers all locally GUID-renamed buckets, exits 0 if all pass, 1 if any fail or if no CM is available/configured. If the CM is reachable but has zero GUID buckets to check, it reports "nothing to check" and exits 0.
 

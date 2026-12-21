@@ -18,6 +18,12 @@
 # (/etc/bucket-roller.conf, override BUCKET_ROLLER_CONF): the UI launcher's
 # `sudo -n` strips the environment, so UI-launched runs read SPLUNK_MGMT_*/CM_*
 # credentials from the file instead (precedence: flags > env > file).
+# v1.3.2 clicktest fixes (p1 2026-12-21): (1) the in-run replication proof now
+# WAITS (bounded poll, BUCKET_ROLLER_REPLICATION_TIMEOUT/_INTERVAL) for every
+# migrated bucket to be announced on >= 2 hosts instead of racing the peer's
+# post-restart re-announcement; (2) roll-hot-buckets no longer depends on an
+# interactive splunk CLI session — it goes over the management REST API with
+# the already-resolved credentials (secret never in argv/echo/logs).
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
@@ -51,6 +57,16 @@ AUDIT_LOG="${BUCKET_ROLLER_AUDIT_LOG:-$LOG_DIR/bucket_roller_audit.log}"
 PRE_TSV="$LOG_DIR/bucket_roller_eventcount_pre.tsv"
 POST_TSV="$LOG_DIR/bucket_roller_eventcount_post.tsv"
 REPLICATION_TSV="$LOG_DIR/bucket_roller_replication.tsv"
+
+# In-run replication wait (v1.3.2 clicktest fix): after SPLUNK_START a peer may
+# not have re-announced its renamed buckets to the CM yet — a single immediate
+# check races that announcement and reports a false FAIL (p1 clicktest: hosts=1
+# ~19 s after start; steady-state verify later shows hosts=2). The in-run proof
+# now polls until every migrated bucket shows >= 2 hosts or the timeout expires.
+# Each poll attempt logs to the MAIN log ONLY — audit schema/transforms
+# unchanged, exactly one final set of REPLICATION audit rows as before.
+REPL_WAIT_TIMEOUT="${BUCKET_ROLLER_REPLICATION_TIMEOUT:-300}"
+REPL_WAIT_INTERVAL="${BUCKET_ROLLER_REPLICATION_INTERVAL:-15}"
 
 # Make runtime files readable for the Splunk user (which runs the app's monitor
 # inputs over these files) — the script itself runs as root and umask varies.
@@ -266,6 +282,13 @@ Environment overrides (mainly for testing):
                            root-owned 0600 KEY=VALUE file — keys SPLUNK_MGMT_USER,
                            SPLUNK_MGMT_PASS, CM_HOST, CM_PORT, CM_USER, CM_PASS;
                            precedence flags > env > file)
+  BUCKET_ROLLER_REPLICATION_TIMEOUT
+                           max seconds the in-run replication proof waits for
+                           every migrated bucket to be announced on >= 2 hosts
+                           after Splunk starts (default 300)
+  BUCKET_ROLLER_REPLICATION_INTERVAL
+                           seconds between in-run replication wait polls
+                           (default 15)
 
 Exit codes: 0 success (or PENDING), 1 error (incl. aborted at prompt,
 invalid --indexes name, or another run holding the lock),
@@ -642,7 +665,65 @@ list_nonclustered_indexes_cold() {
     done
 }
 
-# Roll hot buckets to warm
+# rest_curl USER PASS URL [curl args...] — authenticated REST call with the
+# secret kept out of argv/echo/logs (v1.3.2 hard constraint). The basic-auth
+# credential is base64-encoded into an Authorization header fed to curl via
+# --config - (STDIN): no temp file, no `curl -u user:pass` argv exposure. The
+# base64 alphabet is config-file-safe for any credential content (spaces,
+# quotes, backslashes included). Preemptive basic auth: splunkd answers an
+# unauthenticated request with 401 + WWW-Authenticate: Basic (live-probed on
+# p1 9.4.16) and accepts the header on first contact. curl's own exit code is
+# the function's return code; curl's stdout passes through.
+rest_curl() {
+    local user="$1" pass="$2" url="$3" b64
+    shift 3
+    command -v curl >/dev/null 2>&1 || { echo "rest: curl not available" >&2; return 1; }
+    b64=$(printf '%s' "${user}:${pass}" | base64 | tr -d '\n')
+    printf 'header = "Authorization: Basic %s"\n' "$b64" |
+        curl -sk --config - "$@" "$url"
+}
+
+# rest_roll_hot INDEX — POST the local management REST endpoint that rolls an
+# index's hot buckets to warm. v1.3.2 FIX (p1 clicktest 2026-12-21, fresh-host
+# critical): this used to run `splunk _internal call /data/indexes/<i>/
+# roll-hot-buckets` as the splunk user — that CLI form needs an interactive
+# splunk session, which a fresh host does not have and EVERY splunkd restart
+# invalidates (clicktest runs 1-2 logged ROLL_HOT_ERROR for exactly this
+# reason; the run continued, renames/parity still passed). The REST form is
+# session-independent and uses the ALREADY-RESOLVED management credentials
+# (flags > env > credential file — the script's single resolution point).
+# Endpoint evidence (live probe, p1 Splunk 9.4.16): the top-level
+# /data/indexes/<i>/roll-hot-buckets path is NOT served (405/404); the endpoint
+# is POST /services/data/indexes/<i>/roll-hot-buckets (401 + Basic challenge
+# when unauthenticated). Returns: 0 = HTTP 200; 3 = no management credentials
+# (caller names them honestly); other non-zero = transport failure (curl rc)
+# or HTTP != 200 (diagnostic on stderr, never the secret).
+rest_roll_hot() {
+    local index="$1" code crc b64
+    if [[ -z "$MGMT_USER" || -z "$MGMT_PASS" ]]; then
+        echo "rest: no management credentials (set SPLUNK_MGMT_USER/SPLUNK_MGMT_PASS or --mgmt-user/--mgmt-pass, or the credential file)" >&2
+        return 3
+    fi
+    command -v curl >/dev/null 2>&1 || { echo "rest: curl not available" >&2; return 1; }
+    b64=$(printf '%s' "${MGMT_USER}:${MGMT_PASS}" | base64 | tr -d '\n')
+    code=$(printf 'header = "Authorization: Basic %s"\n' "$b64" |
+        curl -sk --config - --max-time 30 -X POST -o /dev/null -w '%{http_code}' \
+            "https://${MGMT_HOST}:${MGMT_PORT}/services/data/indexes/${index}/roll-hot-buckets" 2>/dev/null)
+    crc=$?
+    if [[ $crc -ne 0 ]]; then
+        echo "rest: roll-hot-buckets transport failure (curl rc=$crc)" >&2
+        return "$crc"
+    fi
+    if [[ "$code" != "200" ]]; then
+        echo "rest: roll-hot-buckets returned HTTP $code (endpoint/auth problem?)" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Roll hot buckets to warm (v1.3.2: REST, not the session-bound splunk CLI —
+# see rest_roll_hot). Audit action types unchanged (ROLL_HOT / ROLL_HOT_ERROR);
+# the detail now names the endpoint actually called.
 roll_hot_buckets() {
     local index="$1"
     local rc
@@ -651,12 +732,17 @@ roll_hot_buckets() {
     echo "singlepath variable: $singlePath"
     findIdxPath+=$singlePath
     echo "findIdxPathvariable: $findIdxPath"
-    if run_splunk "_internal call /data/indexes/$index/roll-hot-buckets -method POST"; then
-        audit ROLL_HOT "$index" "REST POST /data/indexes/$index/roll-hot-buckets"
+    if rest_roll_hot "$index"; then
+        audit ROLL_HOT "$index" "REST POST /services/data/indexes/$index/roll-hot-buckets"
     else
         rc=$?
-        log ERROR "roll-hot-buckets REST call FAILED for index $index (rc=$rc)"
-        audit ROLL_HOT_ERROR "$index" "REST POST /data/indexes/$index/roll-hot-buckets FAILED rc=$rc"
+        if [[ $rc -eq 3 ]]; then
+            log ERROR "roll-hot-buckets SKIPPED for index $index: no management credentials (set SPLUNK_MGMT_USER/SPLUNK_MGMT_PASS or --mgmt-user/--mgmt-pass, or put them in the credential file) — hot buckets were NOT rolled"
+            audit ROLL_HOT_ERROR "$index" "REST POST /services/data/indexes/$index/roll-hot-buckets FAILED no-credentials (hot buckets not rolled)"
+        else
+            log ERROR "roll-hot-buckets REST call FAILED for index $index (rc=$rc)"
+            audit ROLL_HOT_ERROR "$index" "REST POST /services/data/indexes/$index/roll-hot-buckets FAILED rc=$rc"
+        fi
     fi
     echo "Rolling Bucket $1..."
     sleep 4
@@ -795,8 +881,10 @@ rest_csv() {
 
     command -v curl >/dev/null 2>&1 || { echo "rest: curl not available" >&2; return 1; }
 
-    resp=$(curl -sk --max-time 30 -u "${user}:${pass}" \
-        "${base}/services/search/jobs" \
+    # v1.3.2: credentials go through rest_curl (base64 Authorization header via
+    # curl --config - from stdin) — the secret never appears in argv/echo/logs.
+    resp=$(rest_curl "$user" "$pass" "${base}/services/search/jobs" \
+        --max-time 30 \
         --data-urlencode "search=${spl}" \
         --data-urlencode "earliest_time=0" \
         --data-urlencode "output_mode=json" 2>/dev/null) || return 1
@@ -829,8 +917,8 @@ rest_csv() {
     local ready_tries=30 ready_to=5 job_json is_done is_failed t0 elapsed
     t0=$(date +%s)
     while :; do
-        job_json=$(curl -sk --max-time "$ready_to" -u "${user}:${pass}" \
-            "${base}/services/search/jobs/${sid}?output_mode=json" 2>/dev/null)
+        job_json=$(rest_curl "$user" "$pass" "${base}/services/search/jobs/${sid}?output_mode=json" \
+            --max-time "$ready_to" 2>/dev/null)
         is_done=$(json_field isDone "$job_json")
         is_failed=$(json_field isFailed "$job_json")
         if [[ "$is_failed" == "1" || "$is_failed" == "true" ]]; then
@@ -849,8 +937,8 @@ rest_csv() {
         sleep 1
     done
 
-    curl -sk --max-time 30 -u "${user}:${pass}" \
-        "${base}/services/search/jobs/${sid}/results?output_mode=csv&count=50000" 2>/dev/null
+    rest_curl "$user" "$pass" "${base}/services/search/jobs/${sid}/results?output_mode=csv&count=50000" \
+        --max-time 30 2>/dev/null
 }
 
 # take_eventcount_snapshot LABEL OUTFILE
@@ -1031,11 +1119,124 @@ write_pending_replication() {
     audit REPLICATION - "PENDING $1"
 }
 
-# run_replication_check — uses RC_INDEXES/RC_GUIDS parallel arrays.
-# Writes REPLICATION_TSV, audit entries, console summary. Sets RC_ALL_PASS.
+# rc_query_rows IDX GUID — ONE dbinspect query against the CM for one
+# (index, GUID) pair, row extraction ONLY (no TSV/audit writes — callers
+# decide when and what gets reported; used by both the single-shot verify
+# check and the in-run bounded wait). Sets globals:
+#   RC_Q_STATUS = ok | norows | error
+#   RC_Q_ROWS   = one line per GUID-suffixed bucket:
+#                 bucketId<TAB>hosts<TAB>host_list<TAB>verdict
+rc_query_rows() {
+    local idx="$1" guid="$2" spl out rc
+    RC_Q_STATUS="ok"
+    RC_Q_ROWS=""
+    spl="| dbinspect index=${idx} | table bucketId path splunk_server"
+    out=$(rest_csv "$spl" "$CM_HOST" "$CM_PORT" "$CM_USER" "$CM_PASS")
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+        RC_Q_STATUS="error"
+        return 1
+    fi
+    if [[ -z "$out" ]]; then
+        # Query SUCCEEDED with 0 rows: Splunk 9.4.x returns an empty CSV body
+        # (HTTP 200, 0 bytes) for e.g. internal indexes dbinspect cannot
+        # enumerate ("No matching fields exist"). That is "nothing to check",
+        # not a failure — pre-1.3.1 this conflated with rc!=0 and wrote a
+        # bogus ERROR row (lab: _internaldb/audit/defaultdb pairs).
+        RC_Q_STATUS="norows"
+        return 0
+    fi
+    RC_Q_ROWS=$(printf '%s\n' "$out" | awk -F, -v guid="$guid" '
+        NR == 1 { next }
+        {
+            gsub(/"/, "", $1); gsub(/"/, "", $2); gsub(/"/, "", $3)
+            bid = $1; path = $2; srv = $3
+            # bucket dir name = basename of path; match on bucketId or dir name
+            np = split(path, pp, "/")
+            dirname = pp[np]
+            if (dirname == "" ) dirname = bid
+            if (dirname !~ ("_" guid "$") && bid !~ ("_" guid "$")) next
+            if (!(bid in seen)) { seen[bid] = 1; order[++k] = bid }
+            if (!(bid SUBSEP srv in srvseen)) { srvseen[bid, srv] = 1; cnt[bid]++; hosts[bid] = (hosts[bid] == "" ? srv : hosts[bid] " " srv) }
+        }
+        END {
+            for (j = 1; j <= k; j++) {
+                b = order[j]
+                v = (cnt[b] >= 2) ? "PASS" : "FAIL"
+                printf "%s\t%d\t%s\t%s\n", b, cnt[b], hosts[b], v
+            }
+        }')
+    return 0
+}
+
+# write_replication_report WAITED_S ATTEMPTS — writes the replication TSV rows
+# + audit entries EXACTLY ONCE per check from the RC_ROWS_* parallel arrays
+# (filled by rc_query_rows; the wait loop keeps the LAST poll's data). Audit
+# schema and action types UNCHANGED: per-bucket REPLICATION_CHECK rows, then
+# exactly one REPLICATION SUMMARY line. WAITED_S > 0 marks a waited in-run
+# check: the SUMMARY detail then names the bounded wait next to the counts.
+write_replication_report() {
+    local waited="${1:-0}" attempts="${2:-1}"
+    local i n=${#RC_ROWS_IDX[@]}
+    local idx guid bid cnt hlist verdict
+    RC_REPORT_TOTAL=0
+    RC_REPORT_PASS=0
+    RC_REPORT_FAIL=0
+
+    {
+        printf '# bucket_roller replication proof v%s %s\n' "$VERSION" "$(date -Iseconds)"
+        printf '# index\tguid\tbucketId\thosts\thost_list\tverdict\n'
+    } > "$REPLICATION_TSV"
+    make_readable "$REPLICATION_TSV"
+
+    for ((i = 0; i < n; i++)); do
+        idx="${RC_ROWS_IDX[$i]}"
+        guid="${RC_ROWS_GUID[$i]}"
+        case "${RC_ROWS_STATUS[$i]}" in
+            error)
+                printf '%s\t%s\t-\t-\t-\tERROR\n' "$idx" "$guid" >> "$REPLICATION_TSV"
+                audit REPLICATION_CHECK "$idx" "guid=$guid ERROR dbinspect-failed"
+                RC_REPORT_FAIL=$((RC_REPORT_FAIL + 1))
+                continue
+                ;;
+            norows)
+                audit REPLICATION_CHECK "$idx" "guid=$guid no-rows-on-cm"
+                continue
+                ;;
+        esac
+        if [[ -z "${RC_ROWS_DATA[$i]}" ]]; then
+            audit REPLICATION_CHECK "$idx" "guid=$guid no-buckets-on-cm"
+            continue
+        fi
+        while IFS=$'\t' read -r bid cnt hlist verdict; do
+            [[ -z "$bid" ]] && continue
+            RC_REPORT_TOTAL=$((RC_REPORT_TOTAL + 1))
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$idx" "$guid" "$bid" "$cnt" "$hlist" "$verdict" >> "$REPLICATION_TSV"
+            audit REPLICATION_CHECK "$idx" "guid=$guid bucket=$bid hosts=$cnt list=[$hlist] $verdict"
+            if [[ "$verdict" == "PASS" ]]; then
+                RC_REPORT_PASS=$((RC_REPORT_PASS + 1))
+            else
+                RC_REPORT_FAIL=$((RC_REPORT_FAIL + 1))
+            fi
+        done <<< "${RC_ROWS_DATA[$i]}"
+    done
+
+    {
+        printf '# summary\tchecked=%d\tpass=%d\tfail=%d\n' "$RC_REPORT_TOTAL" "$RC_REPORT_PASS" "$RC_REPORT_FAIL"
+    } >> "$REPLICATION_TSV"
+    if [[ "$waited" -gt 0 ]]; then
+        audit REPLICATION SUMMARY "checked=$RC_REPORT_TOTAL pass=$RC_REPORT_PASS fail=$RC_REPORT_FAIL waited=${waited}s interval=${REPL_WAIT_INTERVAL}s attempts=$attempts"
+    else
+        audit REPLICATION SUMMARY "checked=$RC_REPORT_TOTAL pass=$RC_REPORT_PASS fail=$RC_REPORT_FAIL"
+    fi
+}
+
+# run_replication_check — single-shot proof (--verify mode): uses
+# RC_INDEXES/RC_GUIDS parallel arrays, writes REPLICATION_TSV + audit entries
+# (via write_replication_report), console summary. Sets RC_ALL_PASS.
 run_replication_check() {
     local i n=${#RC_INDEXES[@]}
-    local idx guid base spl out rc rows
+    local idx guid base rc bid cnt hlist verdict
     local pass=0 fail=0 total=0
 
     base="https://${CM_HOST}:${CM_PORT}"
@@ -1048,84 +1249,49 @@ run_replication_check() {
         return 1
     fi
 
-    {
-        printf '# bucket_roller replication proof v%s %s\n' "$VERSION" "$(date -Iseconds)"
-        printf '# index\tguid\tbucketId\thosts\thost_list\tverdict\n'
-    } > "$REPLICATION_TSV"
-    make_readable "$REPLICATION_TSV"
-
     echo -e "${CYAN}Replication proof: checking GUID buckets against cluster manager ${CM_HOST}:${CM_PORT}...${NC}"
 
+    RC_ROWS_IDX=()
+    RC_ROWS_GUID=()
+    RC_ROWS_STATUS=()
+    RC_ROWS_DATA=()
     for ((i = 0; i < n; i++)); do
         idx="${RC_INDEXES[$i]}"
         guid="${RC_GUIDS[$i]}"
-        spl="| dbinspect index=${idx} | table bucketId path splunk_server"
-        out=$(rest_csv "$spl" "$CM_HOST" "$CM_PORT" "$CM_USER" "$CM_PASS")
-        rc=$?
-        if [[ $rc -ne 0 ]]; then
-            echo -e "${RED}Replication proof: dbinspect failed for index ${BOLD}${idx}${NC}${RED} on CM${NC}"
-            printf '%s\t%s\t-\t-\t-\tERROR\n' "$idx" "$guid" >> "$REPLICATION_TSV"
-            audit REPLICATION_CHECK "$idx" "guid=$guid ERROR dbinspect-failed"
-            fail=$((fail + 1))
-            continue
-        fi
-        if [[ -z "$out" ]]; then
-            # Query SUCCEEDED with 0 rows: Splunk 9.4.x returns an empty CSV body
-            # (HTTP 200, 0 bytes) for e.g. internal indexes dbinspect cannot
-            # enumerate ("No matching fields exist"). That is "nothing to check",
-            # not a failure — pre-1.3.1 this conflated with rc!=0 and wrote a
-            # bogus ERROR row (lab: _internaldb/audit/defaultdb pairs).
-            echo -e "${YELLOW}Replication proof: dbinspect returned no rows for index ${BOLD}${idx}${NC}${YELLOW} on CM — nothing to check${NC}"
-            audit REPLICATION_CHECK "$idx" "guid=$guid no-rows-on-cm"
-            continue
-        fi
-
-        rows=$(printf '%s\n' "$out" | awk -F, -v guid="$guid" '
-            NR == 1 { next }
-            {
-                gsub(/"/, "", $1); gsub(/"/, "", $2); gsub(/"/, "", $3)
-                bid = $1; path = $2; srv = $3
-                # bucket dir name = basename of path; match on bucketId or dir name
-                np = split(path, pp, "/")
-                dirname = pp[np]
-                if (dirname == "" ) dirname = bid
-                if (dirname !~ ("_" guid "$") && bid !~ ("_" guid "$")) next
-                if (!(bid in seen)) { seen[bid] = 1; order[++k] = bid }
-                if (!(bid SUBSEP srv in srvseen)) { srvseen[bid, srv] = 1; cnt[bid]++; hosts[bid] = (hosts[bid] == "" ? srv : hosts[bid] " " srv) }
-            }
-            END {
-                for (j = 1; j <= k; j++) {
-                    b = order[j]
-                    v = (cnt[b] >= 2) ? "PASS" : "FAIL"
-                    printf "%s\t%d\t%s\t%s\n", b, cnt[b], hosts[b], v
-                }
-            }')
-
-        if [[ -z "$rows" ]]; then
-            echo -e "${YELLOW}Replication proof: no GUID-suffixed buckets found for index ${BOLD}${idx}${NC}${YELLOW} on CM — nothing to check${NC}"
-            audit REPLICATION_CHECK "$idx" "guid=$guid no-buckets-on-cm"
-            continue
-        fi
-
-        while IFS=$'\t' read -r bid cnt hlist verdict; do
-            [[ -z "$bid" ]] && continue
-            total=$((total + 1))
-            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$idx" "$guid" "$bid" "$cnt" "$hlist" "$verdict" >> "$REPLICATION_TSV"
-            audit REPLICATION_CHECK "$idx" "guid=$guid bucket=$bid hosts=$cnt list=[$hlist] $verdict"
-            if [[ "$verdict" == "PASS" ]]; then
-                pass=$((pass + 1))
-                echo -e "  ${GREEN}PASS${NC} ${idx} ${bid} — on ${cnt} indexer(s): ${hlist}"
-            else
-                fail=$((fail + 1))
-                echo -e "  ${RED}FAIL${NC} ${idx} ${bid} — on only ${cnt} indexer(s): ${hlist}"
-            fi
-        done <<< "$rows"
+        rc_query_rows "$idx" "$guid"
+        RC_ROWS_IDX+=("$idx")
+        RC_ROWS_GUID+=("$guid")
+        RC_ROWS_STATUS+=("$RC_Q_STATUS")
+        RC_ROWS_DATA+=("$RC_Q_ROWS")
+        case "$RC_Q_STATUS" in
+            error)
+                echo -e "${RED}Replication proof: dbinspect failed for index ${BOLD}${idx}${NC}${RED} on CM${NC}"
+                ;;
+            norows)
+                echo -e "${YELLOW}Replication proof: dbinspect returned no rows for index ${BOLD}${idx}${NC}${YELLOW} on CM — nothing to check${NC}"
+                ;;
+            ok)
+                if [[ -z "$RC_Q_ROWS" ]]; then
+                    echo -e "${YELLOW}Replication proof: no GUID-suffixed buckets found for index ${BOLD}${idx}${NC}${YELLOW} on CM — nothing to check${NC}"
+                else
+                    while IFS=$'\t' read -r bid cnt hlist verdict; do
+                        [[ -z "$bid" ]] && continue
+                        if [[ "$verdict" == "PASS" ]]; then
+                            echo -e "  ${GREEN}PASS${NC} ${idx} ${bid} — on ${cnt} indexer(s): ${hlist}"
+                        else
+                            echo -e "  ${RED}FAIL${NC} ${idx} ${bid} — on only ${cnt} indexer(s): ${hlist}"
+                        fi
+                    done <<< "$RC_Q_ROWS"
+                fi
+                ;;
+        esac
     done
 
-    {
-        printf '# summary\tchecked=%d\tpass=%d\tfail=%d\n' "$total" "$pass" "$fail"
-    } >> "$REPLICATION_TSV"
-    audit REPLICATION SUMMARY "checked=$total pass=$pass fail=$fail"
+    write_replication_report 0
+    # Verdict counts come from the SAME data the report/audit was written from
+    # (write_replication_report sets RC_REPORT_*), so console and audit cannot
+    # diverge.
+    total=$RC_REPORT_TOTAL; pass=$RC_REPORT_PASS; fail=$RC_REPORT_FAIL
 
     if [[ $total -eq 0 && $fail -eq 0 ]]; then
         # CM reachable, queries fine, but no GUID buckets to check — not a FAIL.
@@ -1137,6 +1303,105 @@ run_replication_check() {
         return 0
     fi
     echo -e "${RED}${BOLD}Replication proof: FAIL${NC} — $fail of $total checked buckets are not on >= 2 indexers. Report: $REPLICATION_TSV"
+    return 1
+}
+
+# run_replication_check_wait — the IN-RUN replication proof (v1.3.2 bounded
+# poll). After SPLUNK_START a peer may not have re-announced its renamed
+# buckets to the CM yet; the pre-fix single-shot check raced that
+# announcement and reported every migrated bucket as hosts=1 FAIL (p1
+# clicktest 2026-12-21: SUMMARY checked=24 pass=0 fail=24 ~19 s after start;
+# a verify run minutes later showed the same buckets at hosts=2 PASS). This
+# function re-queries the CM every REPL_WAIT_INTERVAL seconds until EVERY
+# migrated bucket shows >= 2 hosts, or REPL_WAIT_TIMEOUT expires (env
+# overrides: BUCKET_ROLLER_REPLICATION_TIMEOUT / BUCKET_ROLLER_REPLICATION_
+# INTERVAL; defaults 300 s / 15 s). Poll discipline: each attempt logs to the
+# MAIN log ONLY — zero audit lines while waiting. When the wait ends (pass or
+# timeout) the usual TSV + audit rows are written EXACTLY ONCE from the last
+# poll's data (write_replication_report); the verdict is honest: PASS at >= 2
+# hosts, else FAIL naming the hosts seen (per-bucket rows) + the elapsed wait
+# (SUMMARY detail). The reachability probe behaves exactly like the single-
+# shot check: an unreachable CM stays an honest PENDING, not a poll.
+run_replication_check_wait() {
+    local i n=${#RC_INDEXES[@]}
+    local attempt=0 t0 elapsed all_ready ready total rc bid cnt hlist verdict
+    declare -a RC_ROWS_IDX=() RC_ROWS_GUID=() RC_ROWS_STATUS=() RC_ROWS_DATA=()
+
+    rc=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "https://${CM_HOST}:${CM_PORT}/services/server/info" 2>/dev/null)
+    if [[ -z "$rc" || "$rc" == "000" ]]; then
+        write_pending_replication "cluster manager ${CM_HOST}:${CM_PORT} not reachable"
+        echo -e "${YELLOW}Replication proof: cluster manager ${CM_HOST}:${CM_PORT} not reachable — PENDING report written to $REPLICATION_TSV${NC}"
+        return 1
+    fi
+
+    echo -e "${CYAN}Replication proof: waiting for the cluster to announce the migrated buckets (bounded wait ${REPL_WAIT_TIMEOUT}s, poll every ${REPL_WAIT_INTERVAL}s)...${NC}"
+    t0=$(date +%s)
+    while :; do
+        attempt=$((attempt + 1))
+        elapsed=$(( $(date +%s) - t0 ))
+        RC_ROWS_IDX=()
+        RC_ROWS_GUID=()
+        RC_ROWS_STATUS=()
+        RC_ROWS_DATA=()
+        all_ready=1
+        ready=0
+        total=0
+        for ((i = 0; i < n; i++)); do
+            rc_query_rows "${RC_INDEXES[$i]}" "${RC_GUIDS[$i]}"
+            RC_ROWS_IDX+=("${RC_INDEXES[$i]}")
+            RC_ROWS_GUID+=("${RC_GUIDS[$i]}")
+            RC_ROWS_STATUS+=("$RC_Q_STATUS")
+            RC_ROWS_DATA+=("$RC_Q_ROWS")
+            # A pair is ready only when its GUID buckets are all present AND
+            # every one of them is on >= 2 hosts. norows/error/empty = the
+            # peer has not (re-)announced yet — keep waiting, bounded by the
+            # timeout below.
+            if [[ "$RC_Q_STATUS" != "ok" || -z "$RC_Q_ROWS" ]]; then
+                all_ready=0
+                continue
+            fi
+            while IFS=$'\t' read -r bid cnt hlist verdict; do
+                [[ -z "$bid" ]] && continue
+                total=$((total + 1))
+                if [[ "$cnt" -ge 2 ]]; then
+                    ready=$((ready + 1))
+                else
+                    all_ready=0
+                fi
+            done <<< "$RC_Q_ROWS"
+        done
+        # Recompute elapsed AFTER the queries (an attempt can take a while when
+        # the CM is slow/erroring — the timeout check and the log line must use
+        # the post-query elapsed, not a stale pre-query value).
+        elapsed=$(( $(date +%s) - t0 ))
+        # Exactly ONE main-log line per attempt — never an audit line.
+        log INFO "Replication wait: poll ${attempt} — ${ready}/${total} migrated bucket(s) on >= 2 hosts (elapsed ${elapsed}s of ${REPL_WAIT_TIMEOUT}s)"
+        if [[ $all_ready -eq 1 && $total -gt 0 ]]; then
+            break
+        fi
+        if [[ $elapsed -ge "$REPL_WAIT_TIMEOUT" ]]; then
+            break
+        fi
+        sleep "$REPL_WAIT_INTERVAL"
+    done
+
+    elapsed=$(( $(date +%s) - t0 ))
+    write_replication_report "$elapsed" "$attempt"
+    if [[ $RC_REPORT_TOTAL -gt 0 && $all_ready -eq 1 ]]; then
+        echo -e "${GREEN}${BOLD}Replication proof: PASS${NC} — all $RC_REPORT_TOTAL migrated bucket(s) announced on >= 2 indexers after ${elapsed}s (polls: ${attempt}). Report: $REPLICATION_TSV"
+        log INFO "Replication proof PASS after the bounded wait: ${RC_REPORT_PASS}/${RC_REPORT_TOTAL} buckets on >= 2 hosts (elapsed ${elapsed}s, polls ${attempt})."
+        return 0
+    fi
+    if [[ $RC_REPORT_TOTAL -eq 0 && $RC_REPORT_FAIL -eq 0 ]]; then
+        # Waited the full window, but the CM never enumerated a single GUID
+        # bucket for the migrated indexes (no-rows / no-buckets rows) — same
+        # honest "nothing to check" semantics as the single-shot check.
+        echo -e "${YELLOW}${BOLD}Replication proof: nothing to check${NC} after the bounded wait (${elapsed}s, polls: ${attempt}) — the CM enumerated no GUID buckets for the migrated indexes. Report: $REPLICATION_TSV"
+        log WARNING "Replication proof: the CM enumerated no GUID buckets for the migrated indexes within ${REPL_WAIT_TIMEOUT}s (elapsed ${elapsed}s, polls ${attempt}) — see $REPLICATION_TSV."
+        return 0
+    fi
+    echo -e "${RED}${BOLD}Replication proof: FAIL${NC} — not every migrated bucket reached >= 2 hosts within ${elapsed}s (polls: ${attempt}); hosts seen per bucket: $REPLICATION_TSV + audit REPLICATION_CHECK rows."
+    log WARNING "Replication proof FAIL after the bounded wait: ${RC_REPORT_PASS}/${RC_REPORT_TOTAL} buckets on >= 2 hosts within ${REPL_WAIT_TIMEOUT}s (elapsed ${elapsed}s, polls ${attempt}) — the cluster had not announced every migrated bucket to the CM in time. Hosts seen per bucket: $REPLICATION_TSV + audit REPLICATION_CHECK rows."
     return 1
 }
 
@@ -1387,7 +1652,10 @@ else
     PARITY_PENDING=1
 fi
 
-# Feature C: replication proof (never fails the migration run)
+# Feature C: replication proof (never fails the migration run). v1.3.2: the
+# IN-RUN check waits (bounded poll) for the cluster to announce the renamed
+# buckets instead of racing the post-restart re-announcement — see
+# run_replication_check_wait.
 if cm_configured; then
     RC_INDEXES=("${selected_indexes[@]}")
     RC_GUIDS=()
@@ -1396,7 +1664,7 @@ if cm_configured; then
         RC_GUIDS+=("$guid")
         local_i=$((local_i + 1))
     done
-    run_replication_check || true
+    run_replication_check_wait || true
 else
     write_pending_replication "cluster manager not configured (set CM_HOST/CM_USER/CM_PASS or use --cm-host/--cm-user/--cm-pass)"
 fi
