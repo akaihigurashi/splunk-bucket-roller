@@ -1,6 +1,6 @@
 <form version="1.1" label="bucket_roller — Movements">
   <label>bucket_roller — Movements</label>
-  <description>Audit-trail proof: every bucket movement (cold-to-warm, GUID rename) in the latest bucket_roller run, from index=bucket_roller.</description>
+  <description>Audit-trail proof: every bucket movement (cold-to-warm, GUID rename) plus the per-bucket PARITY_DETAIL audit statement of the latest bucket_roller run, from index=bucket_roller.</description>
 
   <row>
     <panel>
@@ -40,13 +40,14 @@
         <choice value="*">All movements</choice>
         <choice value="COLD_TO_WARM">COLD_TO_WARM</choice>
         <choice value="GUID_RENAME">GUID_RENAME</choice>
+        <choice value="PARITY_DETAIL">PARITY_DETAIL</choice>
         <default>*</default>
       </input>
       <input type="dropdown" token="f_index" searchWhenChanged="false">
         <label>Index</label>
         <choice value="*">All indexes</choice>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d action="COLD_TO_WARM" OR action="GUID_RENAME" | dedup target_index | sort target_index | fields target_index | rename target_index as value</query>
+          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d action="COLD_TO_WARM" OR action="GUID_RENAME" OR action="PARITY_DETAIL" | dedup target_index | sort target_index | fields target_index | rename target_index as value</query>
           <earliest>-30d@d</earliest>
           <latest>now</latest>
         </search>
@@ -64,7 +65,7 @@
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
 | where isnotnull(run_epoch) AND epoch&gt;=run_epoch
-| search action="COLD_TO_WARM" OR action="GUID_RENAME"
+| search action="COLD_TO_WARM" OR action="GUID_RENAME" OR action="PARITY_DETAIL"
 | search action=$f_action$
 | search target_index=$f_index$
 | eval when=strftime(epoch,"%Y-%m-%d %H:%M:%S")

@@ -153,6 +153,21 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
   reported at that snapshot — no name reconstruction; older rows still parse),
   rows without it fall back to `<bucketId> (creationTime=<C>, localId=<L>)`.
   Console + every existing audit shape stay byte-identical (audit-only).
+- **PARITY_DETAIL in the UI** (customer ask: "i need to see those logs in the
+  ui aswell"). **Movements view**: `PARITY_DETAIL` joins the action dropdown,
+  the movements filter and the Index dropdown's dedup search — the table
+  renders `when action target_index detail` verbatim (unchanged); the Overview
+  MOVEMENTS tile still counts movements only. **Parity view**: NEW panel after
+  the pairwise panel — "Per-bucket parity audit statement (latest run)" — reads
+  the audit rows directly (`sourcetype=bucket_roller:audit action=PARITY_DETAIL`,
+  audit-side RUN boundary, Movements-style): two rex attempts + coalesce parse
+  the detail into Time | Index | PRE bucket | PRE count | POST bucket | POST
+  count | Verdict | Detail (verbatim, wrap) — the detail string carries both
+  directory names, so already-indexed data renders WITHOUT re-ingestion (no
+  eventcount-row / `ec_dirName` parsing). MISSING shape: post side
+  `(absent at POST)`, count `—`. Verdict palette identical to the pairwise
+  panel (MATCH #1d7348, MISMATCH/MISSING #d8232a); NO DATA row like the other
+  panels. README view-description sections updated.
 
 ### Overview view review fixes (fix)
 - **M1 — replication tile stuck on PENDING**: the tile's rex anchored `$`

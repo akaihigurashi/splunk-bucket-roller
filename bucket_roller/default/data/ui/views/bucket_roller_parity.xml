@@ -168,6 +168,58 @@
     </panel>
   </row>
 
+  <!--
+    PER-BUCKET PARITY AUDIT STATEMENT PANEL (v1.4.0): the pairwise view above,
+    as the tool's OWN audit record — rows of sourcetype=bucket_roller:audit,
+    action=PARITY_DETAIL (ONE line per compared legacy bucket, written by
+    bin/bucket_roller.sh right before each index's aggregate PARITY row). The
+    detail string itself carries both directory names — NO eventcount-row /
+    ec_dirName parsing — so already-indexed v1.4.0 data renders without
+    re-ingestion. Two rex attempts + coalesce: the MATCH/MISMATCH shape first,
+    the MISSING shape second (post side "(absent at POST)", count "—").
+    Scoped to the latest run via the AUDIT-side RUN boundary — the same
+    pattern the Movements view uses (audit_epoch >= newest RUN epoch;
+    PARITY_DETAIL rows are written after the RUN line of their own run, so
+    no ingestion-tolerance offset is needed — unlike the TSV panels above).
+    Verdict palette identical to the pairwise panel; NO DATA row like the
+    other panels. Detail renders verbatim (wrap=true).
+  -->
+  <row>
+    <panel>
+      <title>Per-bucket parity audit statement (latest run) — from audit log action=PARITY_DETAIL</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| where isnotnull(run_epoch) AND epoch&gt;=run_epoch
+| search action="PARITY_DETAIL"
+| rex field=detail "^(?&lt;pd_pre_bucket&gt;.+) eventcount=(?&lt;pd_pre_count&gt;\d+) -&gt; (?&lt;pd_post_bucket&gt;.+) eventcount=(?&lt;pd_post_count&gt;\d+) verdict=(?&lt;pd_verdict&gt;MATCH|MISMATCH)$"
+| rex field=detail "^(?&lt;pd_pre_bucket2&gt;.+) eventcount=(?&lt;pd_pre_count2&gt;\d+) -&gt; \(absent at POST\) verdict=(?&lt;pd_verdict2&gt;MISSING)$"
+| eval pd_pre=coalesce(pd_pre_bucket,pd_pre_bucket2),
+       pd_pre_n=coalesce(pd_pre_count,pd_pre_count2),
+       pd_post=coalesce(pd_post_bucket,"(absent at POST)"),
+       pd_post_n=coalesce(pd_post_count,"—"),
+       pd_verdict=coalesce(pd_verdict,pd_verdict2)
+| eval when=strftime(epoch,"%Y-%m-%d %H:%M:%S")
+| table when target_index pd_pre pd_pre_n pd_post pd_post_n pd_verdict detail
+| sort when
+| appendpipe [ stats count | where count=0 | eval when="-", target_index="-", pd_pre="-", pd_pre_n="-", pd_post="-", pd_post_n="-", pd_verdict="NO DATA", detail="No PARITY_DETAIL audit statement for the latest run — the run predates v1.4.0, recorded no compared legacy bucket, or no run is recorded yet." ]
+| rename when as "Time", target_index as "Index", pd_pre as "PRE bucket", pd_pre_n as "PRE count", pd_post as "POST bucket", pd_post_n as "POST count", pd_verdict as "Verdict", detail as "Detail"</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">100</option>
+        <option name="wrap">true</option>
+        <format type="color">
+          <field>Verdict</field>
+          <colorPalette type="map">{"MATCH":"#1d7348","MISMATCH":"#d8232a","MISSING":"#d8232a","NO DATA":"#5f5360"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+
   <row>
     <panel>
       <html>
