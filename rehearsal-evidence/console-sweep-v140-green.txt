@@ -1,0 +1,12 @@
+bucket_roller v1.4.0 GREEN-RUN clicktest console sweep — p1 (172.20.20.92:8000) — 2026-12-21
+Run 4 (fully clustered lab, UI dispatch, customer mode) — all tiles green.
+Pages swept (Playwright, admin login):
+  bucket_roller_overview    -> Console: 1 errors, 0 warnings
+  bucket_roller_parity      -> Console: 1 errors, 0 warnings
+  bucket_roller_replication -> Console: 1 errors, 0 warnings
+  bucket_roller_movements   -> Console: 1 errors, 0 warnings (error text verified below)
+The single error on every page = identical Splunk-platform noise:
+  [ERROR] Failed to load resource: 503 (Service Unavailable)
+  .../storage/collections/data/RecentlyViewedKO?limit=1&query={"$and":[{"type":1},{"id":"<page>"},{"app":"bucket_roller"}]}
+Classification: v1.3.2 baseline (RecentlyViewedKO KV-store 503). ZERO bucket_roller-origin
+console errors/warnings. Sweep: CLEAN.
