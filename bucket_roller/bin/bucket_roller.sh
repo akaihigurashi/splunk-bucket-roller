@@ -1528,7 +1528,8 @@ compare_eventcount_snapshots() {
                     if (ka[1] != i) continue
                     kk[++m] = k
                 }
-                # sort by localId numeric, then creationTime numeric, then key
+                # sort by localId numeric, then creationTime numeric (distinct
+                # keys within one index cannot tie on both — key = idx|ct|lc)
                 for (c = 1; c <= m; c++) for (d = c + 1; d <= m; d++) {
                     split(kk[c], za, "|"); split(kk[d], zb, "|")
                     if (za[3] + 0 > zb[3] + 0 || (za[3] + 0 == zb[3] + 0 && za[2] + 0 > zb[2] + 0)) { t = kk[c]; kk[c] = kk[d]; kk[d] = t }
