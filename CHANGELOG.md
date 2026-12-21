@@ -115,6 +115,57 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
   audit action or detail format changed; the views render `THAWEDDB_NOTE`
   without modification.
 
+### Any-GUID rename guard (feat)
+- **Renaming is now idempotent per bucket**: a bucket directory that already
+  carries a GUID suffix is no longer renamed again — skip decisions surface as
+  ADDITIVE audit rows (e.g. `GUID_SKIP`); every existing audit row shape stays
+  byte-identical (`GUID_RENAME`, `GUID_RENAME_ERROR`, per-index `PARITY`,
+  `SNAPSHOT` PRE/POST, `MODE`, `CHOWN`, `CHOWN_WARN`, `REPLICATION SUMMARY`).
+
+### Legacy-only parity scope (feat)
+- **The console's parity comparison is scoped to buckets that were LEGACY at
+  PRE** — the bucket directories the run actually renames (no GUID suffix at
+  PRE time). The PRE snapshot records this as a 7th TSV column `pre_legacy`
+  (1/0 on PRE rows, blank on POST rows; additive — older rows still parse).
+- **The Parity view mirrors the scope**: the index-level totals panel's PRE
+  side is now legacy-at-PRE-scoped (rows without `ec_pre_legacy` — pre-v1.4.0
+  snapshots — fall back to whole-index comparison via `isnull`).
+
+### Per-bucket pairwise parity panel (feat, view)
+- **New panel in `bucket_roller_parity`** — the customer ask: see each legacy
+  bucket's PRE vs POST count individually (`bucketleg1 == bucketleg1_guid`),
+  not just index totals. Latest run's PRE rows with `ec_pre_legacy=1` (hot
+  exclusion kept) joined to POST rows on `(ec_index, ec_creationTime,
+  ec_localId)`; one row per legacy bucket with verdict MATCH / MISMATCH (with
+  delta) / MISSING@POST. The index-level totals panel + GRAND TOTAL stay.
+- transforms: `br-extract-eventcount-row` gains the optional trailing group
+  `ec_pre_legacy` (`[^\t]*` — tolerates a blank or absent 7th column); 3/4/5/6
+  -column rows still parse (verified against all row shapes).
+
+### Overview view review fixes (fix)
+- **M1 — replication tile stuck on PENDING**: the tile's rex anchored `$`
+  could never match the `REPLICATION SUMMARY` detail, which carries a
+  `waited=/interval=/attempts=` suffix; anchor dropped (prefix extraction of
+  checked/pass/fail).
+- **M2 — "indexes" column overcounted**: the run-summary `dc()` counted EVERY
+  audit `target_index`, including the `SNAPSHOT` PRE/POST labels, `PARITY
+  TOTAL` and `REPLICATION SUMMARY` rollups — a 5-index run rendered 9. Scope
+  is now distinct `target_index` over per-index processing actions
+  (`COLD_TO_WARM`/`GUID_RENAME` families + per-index `PARITY`, which covers
+  every selected index of a migrate run); rationale in an XML comment.
+- **m4 — WARN+ERROR count incomplete**: added `THAWEDDB_NOTE` (audit WARN)
+  and per-index `PARITY` FAIL rows (`FAIL missing=…` / `FAIL delta=…`; TOTAL
+  excluded — rollup, would double-count).
+- **m5 — replication PENDING reason dropped**: the computed `repl_note` is now
+  surfaced as a "replication note" column next to the replication verdict.
+- **m6 — NO-RUN backstop mislabeled**: the empty-window appendpipe set
+  pre-rename field names (`run_started`, `idx_count`, …) after `table`+
+  `rename`, creating stray columns; it now fills the rendered labels.
+- **m8 — "as root" wording dropped** from all view empty-state texts (root is
+  optional since v1.4.0). **m7/n1 — comment sync**: nav header comment
+  v1.3.2 → v1.4.0; `commands.conf` no longer claims the CSC elevates via
+  sudoers (sudo is gone from the launcher).
+
 ## 1.3.2 — 2026-12-21
 
 **All runtime files move into Splunk's own var tree — hardened-host fix.** The
