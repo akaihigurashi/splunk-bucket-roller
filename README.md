@@ -333,7 +333,7 @@ row (`check,status,detail`, with the exact fix command on FAIL):
 | `log_dir` | the resolved `LOG_DIR` (`BUCKET_ROLLER_LOG_DIR` override or `$SPLUNK_HOME/var/log/bucket_roller`) exists and is writable by the splunk user — created if needed |
 | `inputs_conf` | when the resolved dir ≠ the packaged default, regenerates `local/inputs.conf` through the tool's **shared** generation path (`bucket_roller.sh --write-inputs-only` → `write_inputs_override` — one copy of the logic, no divergent duplicate); mirrors the self-heal removal when resolved dir == default |
 | `index_defined` | index `bucket_roller` is defined on THIS node (`splunk btool indexes list bucket_roller` — btool reads conf files, no auth); missing → the CM-bundle-propagation hint |
-| `monitor_stanza` | the effective monitor config (`splunk btool inputs list`) points at the resolved dir; a stale `/opt/splunk` path while the resolved dir differs is named, with the lab-**VERIFIED** reload truth (p1, Splunk 9.4.16, gate G4: a running splunkd does **NOT** pick up regenerated monitor stanzas — the new path went un-ingested for 8+ min; **restart splunkd** to force the reload; after the restart, search visibility can lag the ~30 s confirmation window on a lightly-loaded index — wait ~30–60 s and re-run) |
+| `monitor_stanza` | the effective monitor config (`splunk btool inputs list`) points at the resolved dir; a stale `/opt/splunk` path while the resolved dir differs is named, with the lab-**VERIFIED** reload truth (p1, Splunk 9.4.16, gate G4: a running splunkd does **NOT** pick up regenerated monitor stanzas — the new path went un-ingested for 8+ min; **restart splunkd** to force the reload; after the restart, search visibility can lag the write by 60–103 s on a lightly-loaded index (window ~120 s) — wait and re-run) |
 
 It then writes ONE `INGEST_PROBE` audit line through the EXACT `audit()` writer
 path real runs use (same `bucket_roller_audit.log`, same
@@ -343,9 +343,9 @@ a run: every view's run boundary is an EXACT `action=="RUN"` match (grep-verifie
 across all five views) and `INGEST_PROBE` contains no `RUN` substring — it
 surfaces only via the dedicated self-test search. The UI then confirms, in the
 LOGGED-IN USER'S SESSION, that the marker reached `index=bucket_roller`
-(bounded ~60 s auto-rechecks for monitor latency — the window was 30 s until the
+(bounded ~120 s auto-rechecks for monitor latency — the window was 30 s until the
 p1 lab (gate G3/G4, 2026-12-21) showed search visibility on a lightly-loaded
-index lags the write by 35–100+ s, which made the short window false-alarm): PASS shows
+index lags the write by 60–103 s, which made the short window false-alarm): PASS shows
 `_time`/`host`/`sourcetype`/`marker`; FAIL names the failing preflight check and
 its fix. SPL fallback: `| brprobe`, then
 `index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE`.
