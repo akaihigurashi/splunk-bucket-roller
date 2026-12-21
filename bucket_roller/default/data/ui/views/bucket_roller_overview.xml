@@ -104,6 +104,19 @@
 
   <row>
     <panel>
+      <!-- M2: "indexes in scope of this run" = distinct target_index over
+           PER-INDEX processing actions only. Rationale from the audit() call
+           sites in bin/bucket_roller.sh: SNAPSHOT rows carry the snapshot
+           LABEL (PRE/POST) in target_index, not an index name (lines 1205/
+           1220/1241), so they can never contribute an index; PARITY TOTAL /
+           REPLICATION SUMMARY are rollups; RUN/MODE/SPLUNK_STOP/SPLUNK_START
+           and the startup CHOWN_WARN carry "-". The old predicate counted
+           every target_index, so a 5-index run rendered 9 (5 indexes + PRE +
+           POST + TOTAL + SUMMARY). Scope set = per-index movement/rename
+           actions (COLD_TO_WARM, GUID_RENAME families) + per-index PARITY
+           (written for EVERY selected index of a migrate run, so the set is
+           complete even for indexes with zero moves; verify-only mode writes
+           no PARITY rows and moves nothing). -->
       <search>
         <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
 | eval epoch=tonumber(audit_epoch)
@@ -115,7 +128,7 @@
       latest(eval(if(action=="MODE",detail,null()))) as mode_detail,
       count(eval(action=="COLD_TO_WARM" OR action=="GUID_RENAME")) as movements,
       sum(is_warn_err) as warn_err,
-      dc(eval(if(target_index!="-" AND isnotnull(target_index),target_index,null()))) as idx_count,
+      dc(eval(if(action=="COLD_TO_WARM" OR action=="COLD_TO_WARM_ERROR" OR action=="GUID_RENAME" OR action=="GUID_RENAME_ERROR" OR (action=="PARITY" AND target_index!="TOTAL"),target_index,null()))) as idx_count,
       latest(eval(if(action=="PARITY" AND target_index=="TOTAL",detail,null()))) as parity_detail,
       latest(eval(if(action=="REPLICATION" AND target_index=="SUMMARY",detail,null()))) as repl_summary,
       latest(eval(if(action=="REPLICATION" AND target_index=="-",detail,null()))) as repl_pending
