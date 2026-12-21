@@ -118,13 +118,18 @@
            (written for EVERY selected index of a migrate run, so the set is
            complete even for indexes with zero moves; verify-only mode writes
            no PARITY rows and moves nothing). -->
+      <!-- Run-summary v1.5.1: run_end source restricted to RUN-RELATED actions —
+           INGEST_PROBE lines (the ingestion self-test, runnable ANY time, e.g.
+           AFTER a run) are excluded so a post-run probe cannot inflate "run end"
+           / duration_s. run_start UNCHANGED: min(epoch) over the window (the RUN
+           line is its earliest row). -->
       <search>
         <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
 | where isnotnull(run_epoch) AND epoch&gt;=run_epoch
 | eval is_warn_err=if(match(action,"_ERROR$") OR action=="CHOWN_WARN" OR action=="THAWEDDB_NOTE" OR (action=="PARITY" AND target_index!="TOTAL" AND match(detail,"FAIL")),1,0)
-| stats min(epoch) as run_start, max(epoch) as run_end,
+| stats min(epoch) as run_start, max(eval(if(action!="INGEST_PROBE",epoch,null()))) as run_end,
       latest(eval(if(action=="RUN",detail,null()))) as run_detail,
       latest(eval(if(action=="MODE",detail,null()))) as mode_detail,
       count(eval(action=="COLD_TO_WARM" OR action=="GUID_RENAME")) as movements,
@@ -203,7 +208,7 @@
           </div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.5.0 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.5.1 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.5.1 — 2026-12-21
+
+Two fixes; no behaviour change outside the two items below.
+
+### Fixed
+- **CM Proof view — lab residue removed from customer-facing text**
+  (`bucket_roller_cm_proof.xml`). The shipped page carried lab internals that a
+  customer would see on an audited production box: (1) the CM sign-in guidance
+  named the lab cluster manager by IP ("in this lab: 172.20.20.91") — now generic
+  ("your cluster manager's Splunk UI"); (2) both paste-ready proof queries (CM
+  master + peer-side) hardcoded the lab fixture index `| search m_index="br_fixtures"`
+  — replaced with a clearly-marked COMMENTED optional scope line using the
+  placeholder `<migrated_index>`, so a customer pasting the query never gets lab
+  names in results (SPL comment; drop the leading `#` and set the index to scope);
+  (3) the rendered "Lab note: PEER probe evidence (what 172.20.20.92 actually
+  serves…)" sentence is stripped from the page — repo/commit provenance now lives
+  in a non-rendered XML comment + this CHANGELOG, where it belongs.
+- **Overview run summary — `run_end`/`duration_s` no longer inflated by
+  INGEST_PROBE** (`bucket_roller_overview.xml`, check-3 finding). `run_end` was
+  `max(epoch)` over ALL audit actions in the post-RUN window, so an ingestion
+  self-test probe run AFTER a migration stretched "run end" and the duration.
+  `run_end` now takes its epoch source from run-related actions only
+  (`max(eval(if(action!="INGEST_PROBE",epoch,null())))`); `run_start` behaviour is
+  unchanged (`min(epoch)` over the window — the RUN line is its earliest row).
+
+### Changed
+- Version bump 1.5.0 → 1.5.1 everywhere it pins the current version: app.conf
+  `[launcher] version`, `VERSION=` in `bin/bucket_roller.sh` + header line 3,
+  `VERSION` + header tag in all four `bin/*.py` CSCs, all six view footers,
+  README `--version` output line. Historical "v1.5.0 adds …" annotations kept.
+
 ## 1.5.0 — 2026-12-21
 
 **Session mode — migration verification with ZERO credentials.** Customer hard
