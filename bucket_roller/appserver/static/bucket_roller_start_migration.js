@@ -301,7 +301,11 @@
      * EMPTY — confirm the capture through the index instead (the rows land
      * as sourcetype bucket_roller:session_snapshot). Bounded poll; the
      * timeout is honest ("pending — check the audit log"), never a guess. */
-    var spl = "index=bucket_roller sourcetype=" + SESSION_SOURCETYPE +
+    /* Explicit `search ` prefix — lab truth (p1 bisect, Splunk 9.4.16,
+     * 2026-12-21): the REST /search/jobs dispatch REJECTS a bare
+     * field-start search ("Unknown search command 'index'"); a leading
+     * `search ` fixes it. Pipe-leading pipelines are unaffected. */
+    var spl = "search index=bucket_roller sourcetype=" + SESSION_SOURCETYPE +
       " run_id=" + runId + " earliest=0 | stats count as n";
     postJob(spl, function (j, err) {
       if (err) {
@@ -560,7 +564,10 @@
      * matched JS-side; the search is all-time (postJob pins earliest_time=0)
      * with newest-first sort, so this probe's line (the newest marker) is the
      * match regardless of the window. */
-    var spl = "index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE" +
+    /* Explicit `search ` prefix — same lab truth as the capture confirm
+     * (p1 bisect 2026-12-21: bare field-start searches are rejected by the
+     * REST dispatch with "Unknown search command 'index'"). */
+    var spl = "search index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE" +
       " | sort - _time";
     postJob(spl, function (j, err) {
       if (err) {
