@@ -168,6 +168,27 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 # input rows (shared shape with bucket_roller_capture.py — keep in sync)
 # ---------------------------------------------------------------------------
 
+def _strip_csc_metadata(lines):
+    """Mirror of bucket_roller_capture.py's _strip_csc_metadata — keep in sync.
+
+    splunkd prepends a `key:value` metadata block (splunkVersion, allowStream,
+    keywords, search, sid, realtime, preview, truncated — lab-observed on p1
+    Splunk 9.4.16, 2026-12-21) terminated by a BLANK line before the data
+    rows. The URL-encoded search: value can carry a literal "~" (the
+    dbinspect query's own delimiter) — never let it reach the shape fallback.
+    Strip ONLY when the leading non-blank run is ALL `identifier:` lines AND
+    a blank line terminates it; bare piped input passes through untouched."""
+    i = 0
+    n = len(lines)
+    while i < n and lines[i].strip() != "":
+        if not re.match(r"^[A-Za-z][A-Za-z0-9_-]*:", lines[i]):
+            return lines
+        i += 1
+    if 0 < i < n and lines[i].strip() == "":
+        return lines[i + 1:]
+    return lines
+
+
 def read_input_rows():
     """POST dbinspect rows from stdin — same shape-tolerant parser as
     brcapture (CSV or TAB; header with bucketId, or no header where the
@@ -178,7 +199,10 @@ def read_input_rows():
         data = sys.stdin.read()
     except OSError as exc:
         return [], "stdin unreadable: %s" % exc
-    lines = [l for l in data.splitlines() if l.strip() != ""]
+    # splunkd prepends its metadata block (key:value lines + blank terminator)
+    # — strip it BEFORE anything else touches the lines (mirror of
+    # bucket_roller_capture.py's _strip_csc_metadata; keep in sync).
+    lines = [l for l in _strip_csc_metadata(data.splitlines()) if l.strip() != ""]
     if not lines:
         return [], None
     delim = "\t" if "\t" in lines[0] else ","

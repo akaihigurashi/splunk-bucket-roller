@@ -205,12 +205,36 @@ def validate(name):
     return None
 
 
+def _strip_csc_metadata(lines):
+    """Strip splunkd's legacy-CSC metadata block from the head of stdin.
+
+    Lab-observed TRUTH (p1, Splunk 9.4.16, 2026-12-21 — brstdinprobe wire
+    dump): splunkd prefixes the rows with `key:value` metadata lines
+    (splunkVersion, allowStream, keywords, search, sid, realtime, preview,
+    truncated), terminates the block with a BLANK line, and only then sends
+    the data rows. The block must NEVER be parsed as data: the URL-encoded
+    `search:` value can contain a literal "~" (the dbinspect query's own
+    split(bucketId,"~") delimiter), which the no-header shape fallback would
+    otherwise mistake for a bucketId column.
+
+    Conservative: strip ONLY when the leading run of non-blank lines ALL look
+    like `identifier:` AND a blank line terminates the run. Bare piped input
+    (manual CLI tests without the block) is left untouched."""
+    i = 0
+    n = len(lines)
+    while i < n and lines[i].strip() != "":
+        if not re.match(r"^[A-Za-z][A-Za-z0-9_-]*:", lines[i]):
+            return lines          # not a metadata block — leave everything
+        i += 1
+    if 0 < i < n and lines[i].strip() == "":
+        return lines[i + 1:]      # metadata run + its terminating blank line
+    return lines                  # no terminating blank line — leave as-is
+
+
 def read_input_rows():
     """Parse the pipeline rows splunkd hands this command on stdin.
 
-    Shape-tolerant on purpose (the legacy CSC stdin wire format is the one
-    piece of this design not pinned by repo prior art — lab-probed on p1
-    Splunk 9.4.16 before ship): accepts CSV or TAB delimiters, with OR
+    Shape-tolerant on purpose: accepts CSV or TAB delimiters, with OR
     without a header line (header detection = a 'bucketId' column), quoted
     fields included. Without a header the bucketId column is located BY SHAPE
     (it contains "~"), so both the documented 7-col pipeline output (rec_index
@@ -222,7 +246,9 @@ def read_input_rows():
         data = sys.stdin.read()
     except OSError as exc:
         return [], "stdin unreadable: %s" % exc
-    lines = [l for l in data.splitlines() if l.strip() != ""]
+    # splunkd prepends its metadata block (key:value lines + blank terminator)
+    # — strip it BEFORE anything else touches the lines (see _strip_csc_metadata).
+    lines = [l for l in _strip_csc_metadata(data.splitlines()) if l.strip() != ""]
     if not lines:
         return [], None  # zero rows is a legitimate (if useless) answer
     delim = "\t" if "\t" in lines[0] else ","
