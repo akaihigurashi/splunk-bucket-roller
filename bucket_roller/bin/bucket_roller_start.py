@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-# brstart — custom search command (CSC) launcher for v1.3.2.
+# brstart — custom search command (CSC) launcher for v1.4.0.
 #
 # WHAT IT DOES: validates the requested indexes, refuses if another run is in
-# progress or the sudo prerequisite is missing, then spawns
-#   sudo -n /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh \
+# progress or the script is not runnable, then spawns
+#   setsid nohup /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh \
 #       --yes --indexes <csv>
 # DETACHED (new session, stdin </dev/null, stdout+stderr appended to the
 # launcher log under Splunk's own var tree ($SPLUNK_HOME/var/log/
@@ -12,6 +12,14 @@
 # construction on hardened hosts) and prints ONE honest status line:
 #   launched:<details>  or  refused:<reason>
 # It never migrates anything itself and holds no mock data.
+#
+# v1.4.0 — ROOT-OPTIONAL: the spawn runs the script DIRECTLY as the current
+# user (splunk under splunkd) — no sudo, no sudoers entry required (customer
+# constraint: the operator cannot authenticate as root on customer indexers).
+# The script auto-detects the mode: as splunk it downgrades root-posture
+# steps with CHOWN_WARN audit lines (see README 'Running without root
+# (customer mode)'). A sudoers NOPASSWD line remains OPTIONAL — only for
+# installs that deliberately want the full root posture from the UI.
 #
 # WHY A PYTHON FILE (live-verified on the legacy app line, Splunk 9.2.1):
 # splunkd will NOT exec an extension-less bash custom search command from an
@@ -32,17 +40,19 @@
 # SPL usage:  | brstart indexes=web,os
 #             | brstart index=web --index os   (both spellings)
 #
-# Stdlib only (csv, io, os, re, subprocess, sys) — same dependency spirit as the
+# Stdlib only (csv, io, os, pwd, re, subprocess, sys) — same dependency spirit as the
 # bash tool (bash/coreutils/curl/flock; no jq, no pip).
 
 import csv
+import datetime
 import io
 import os
+import pwd
 import re
 import subprocess
 import sys
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 
 # Runtime paths (v1.3.2): all runtime files live under Splunk's own var tree
 # ($SPLUNK_HOME/var/log/bucket_roller by default) — splunk-user accessible by
@@ -198,40 +208,63 @@ def main():
     except OSError as exc:
         refuse("launcher log %s not writable by user splunk (%s) — the runtime"
                " dir %s must exist and be splunk-writable (the migration script"
-               " creates it 0755 splunk:splunk on its first root run; see README"
-               " 'Start migration from the UI')" % (LAUNCHER_LOG, exc.strerror,
-                                                    LOG_DIR))
+               " creates/fixes it on every run; see README 'Start migration"
+               " from the UI' and 'Running without root (customer mode)')"
+               % (LAUNCHER_LOG, exc.strerror, LOG_DIR))
 
-    # sudo prerequisite, probed with the EXACT command shape the spawn uses
-    # (--version is side-effect-free: it exits before any log/lock/mutation).
-    # A non-NOPASSWD or missing sudoers entry fails this probe loudly.
+    # v1.4.0: mode note in the launcher log — ONE line per launch naming the
+    # user/mode the run will execute in (root posture vs unprivileged
+    # customer mode). The spawn itself no longer involves sudo at all.
     try:
-        probe = subprocess.run(["sudo", "-n", SCRIPT, "--version"],
+        _run_user = pwd.getpwuid(os.getuid()).pw_name
+    except (KeyError, ImportError):
+        _run_user = "uid=%d" % os.getuid()
+    if os.getuid() == 0:
+        _mode_note = "running as root (root posture)"
+    else:
+        _mode_note = ("running unprivileged as %s (customer mode — no sudo;"
+                      " root-posture steps downgrade with CHOWN_WARN audit"
+                      " lines)" % _run_user)
+    try:
+        os.write(log_fd, ("[%s] launcher v%s: %s — spawning %s directly\n"
+                          % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                             VERSION, _mode_note, SCRIPT)).encode())
+    except OSError:
+        pass  # the note is best-effort; never fails the launch
+
+    # Direct --version pre-probe (v1.4.0: NO sudo — the script runs as the
+    # current user). --version is side-effect-free: it exits before any
+    # log/lock/mutation. A failure here means the script is not runnable by
+    # this user — refuse loudly instead of spawning something that will die
+    # in the launcher log.
+    try:
+        probe = subprocess.run([SCRIPT, "--version"],
                                capture_output=True, text=True, timeout=15)
     except FileNotFoundError:
         os.close(log_fd)
-        refuse("sudo not available for user splunk — required to run the"
-               " migration script as root")
+        refuse("migration script not executable for user %s (%s)"
+               % (_run_user, SCRIPT))
     except subprocess.TimeoutExpired:
         os.close(log_fd)
-        refuse("sudo probe timed out (sudo -n %s --version)" % SCRIPT)
+        refuse("script pre-probe timed out (%s --version)" % SCRIPT)
     if probe.returncode != 0:
         os.close(log_fd)
-        err = (probe.stderr or "").strip() or "no passwordless sudo for splunk"
-        refuse("sudo prerequisite missing (%s) — add this exact line via"
-               " visudo (README 'Start migration from the UI'):"
-               " splunk ALL=(root) NOPASSWD: %s" % (err, SCRIPT))
+        err = (probe.stderr or "").strip() or "non-zero exit"
+        refuse("migration script pre-probe failed (%s) — is %s present and"
+               " executable? (%s --version: %s)" % (err, SCRIPT, SCRIPT, err))
     tool_version = (probe.stdout or "").strip() or "version unknown"
 
-    # Spawn detached: setsid + nohup + sudo -n, stdin </dev/null,
-    # stdout+stderr >> launcher log. start_new_session=True is setsid(2) for
-    # the intermediate process; the setsid(1)/nohup binaries in the argv keep
-    # the literal proven shape and add SIGHUP immunity on top. The script's
-    # own flock is the authority on overlapping starts — a race lost here
-    # surfaces as a refusal in the launcher log, never two concurrent runs.
+    # Spawn detached: setsid + nohup + the script DIRECTLY (v1.4.0: no sudo —
+    # root is optional; the script auto-detects its mode), stdin
+    # </dev/null, stdout+stderr >> launcher log. start_new_session=True is
+    # setsid(2) for the intermediate process; the setsid(1)/nohup binaries in
+    # the argv keep the literal proven shape and add SIGHUP immunity on top.
+    # The script's own flock is the authority on overlapping starts — a race
+    # lost here surfaces as a refusal in the launcher log, never two
+    # concurrent runs.
     try:
         proc = subprocess.Popen(
-            ["setsid", "nohup", "sudo", "-n", SCRIPT,
+            ["setsid", "nohup", SCRIPT,
              "--yes", "--indexes", ",".join(names)],
             stdin=subprocess.DEVNULL,
             stdout=log_fd,
@@ -247,9 +280,9 @@ def main():
     os.close(log_fd)  # the child inherited the fd; the run keeps appending
 
     emit("launched",
-         "indexes=%s · tool %s via sudo -n probe · detached run started;"
+         "indexes=%s · tool %s · %s · detached run started;"
          " console output: %s · watch the status panel below (audit log)"
-         % (",".join(names), tool_version, LAUNCHER_LOG))
+         % (",".join(names), tool_version, _mode_note, LAUNCHER_LOG))
     sys.exit(0)
 
 

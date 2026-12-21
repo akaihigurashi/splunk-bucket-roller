@@ -1,6 +1,6 @@
 <dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration.js">
   <label>bucket_roller — Start Migration</label>
-  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the brstart custom command, which validates, refuses on lock/sudo problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
+  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the brstart custom command, which validates, refuses on lock/prerequisite problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
 
   <!--
     WHY THIS VIEW LOOKS THE WAY IT DOES:
@@ -106,7 +106,7 @@
           <a id="br-start-fallback" href="/app/search/search?q=%7C%20brstart%20indexes%3D">| brstart indexes=</a>
           in the Search app, paste the index names after <span class="br-mono">indexes=</span>
           (comma-separated, e.g. <span class="br-mono">web,os</span>) and press Run. The
-          command validates the names, refuses when a run is already in progress or the sudo
+          command validates the names, refuses when a run is already in progress or a
           prerequisite is missing, and reports one status line.</div>
         </div>
       </html>
@@ -148,7 +148,7 @@
           never hidden). Full per-bucket detail lives on the Movements view.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.3.2 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.4.0 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

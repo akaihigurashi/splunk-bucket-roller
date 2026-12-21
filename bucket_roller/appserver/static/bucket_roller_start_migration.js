@@ -1,4 +1,4 @@
-/* calaguard · bucket_roller — "Start Migration" view logic (v1.3.2).
+/* calaguard · bucket_roller — "Start Migration" view logic (v1.4.0).
  *
  * LOADING MECHANISM (Splunk docs): inline <script> tags in Simple XML <html>
  * panels are stripped by the sanitizer (live-verified on the legacy app line,
@@ -29,7 +29,7 @@
  *
  * The search dispatched is the app's own custom command:
  *   | brstart indexes=<csv>
- * (default/commands.conf). The command validates, refuses on lock/sudo
+ * (default/commands.conf). The command validates, refuses on lock/prerequisite
  * problems, spawns the migration detached and returns ONE status row.
  * This file shows that row honestly — no mock data anywhere.
  *

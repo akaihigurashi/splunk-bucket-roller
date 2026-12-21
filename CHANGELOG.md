@@ -1,5 +1,62 @@
 # Changelog
 
+## 1.4.0 — 2026-12-21
+
+**Root-optional / unprivileged customer mode.** Customer constraint: the operator
+cannot sudo / authenticate as root on customer indexers. The migration tool now
+auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
+
+- **Root mode (`EUID == 0`)** — EXACTLY the v1.3.2 behavior: full root posture,
+  ownership fixes applied, audit output byte-identical (same `RUN` detail format,
+  same actions).
+- **Unprivileged mode (customer mode)** — no exit. Startup logs
+  `running unprivileged as <user>; root-posture steps downgrade` and audits a new
+  `MODE` action (`unprivileged user=<u>`) right after the `RUN` line so the
+  timeline views render it. Every ownership step downgrades to a new `CHOWN_WARN`
+  audit action + `WARNING` naming the exact admin fix command — a WARN never
+  aborts the run. Hard exception: an existing log dir that is NOT writable by the
+  unprivileged user is an `ERROR` exit 1 (the monitor stanzas cannot work).
+
+### Changed
+- **Dual-mode auto-detection in `bin/bucket_roller.sh`.** The hard root refusal
+  is gone; the migration flow (roll-hot → cold-to-warm → stop → GUID rename →
+  ownership → start → parity → replication) is operation-order-identical in both
+  modes. `splunk stop/start` runs directly when the unprivileged user IS `splunk`
+  (the normal customer case); otherwise the historical `su - splunk` path remains.
+- **Every chown site is now pre-checked.** Owner already correct for splunk →
+  skip (debug log). Root + wrong → today's chown + audit (`CHOWN`/`CHOWN_ERROR`).
+  Unprivileged + wrong → `CHOWN_WARN` + WARNING with the fix command
+  (`sudo chown … <path>`), run continues. Sites: the runtime log dir, the
+  per-index dirs after GUID rename, and the self-heal `local/inputs.conf`
+  override (unprivileged creates it splunk-owned 0644 instead of root:root —
+  downgrade noted in the same log line).
+- **New credential source: `$SPLUNK_HOME/var/lib/bucket-roller/credentials.conf`**
+  (splunk-writable, OUTSIDE the app dir so it never rides CM bundles; same
+  `KEY=VALUE` format and keys). Chain is now flags > env > `/etc/bucket-roller.conf`
+  > var-lib file. The script creates the dir 0700 and the file 0600 (comment
+  template) after arg parsing — `--version`/`--help` stay side-effect-free. An
+  unreadable `/etc` file logs an explicit WARNING (path + owner + mode + admin
+  fix command) and falls through to the var-lib source. The credential-source log
+  line now names `file`/`varfile` sources (names only, never values).
+- **UI launcher (`bin/bucket_roller_start.py`) no longer uses sudo.** The sudoers
+  probe/refusal and the `sudo -n` spawn are removed: the script is spawned
+  DIRECTLY as the current user (splunk under splunkd), keeping setsid+nohup,
+  `stdin </dev/null`, the launcher-log shape and the flock-refusal semantics.
+  The `--version` pre-probe is now a direct call (no sudo). The launcher log gets
+  a one-line mode note per launch (unprivileged/root). **The sudoers NOPASSWD
+  line is now OPTIONAL** — only relevant to deliberate root-posture installs run
+  via the CLI; README "Start migration from the UI" updated accordingly.
+- **Version surfaces bumped to 1.4.0**: `VERSION=` in `bin/bucket_roller.sh`,
+  `VERSION` in `bin/bucket_roller_start.py`, `app.conf [launcher] version`,
+  all five view footers, the Start Migration view JS header.
+
+### Audit schema
+- New actions: `MODE` (unprivileged runs only), `CHOWN_WARN` (ownership step
+  downgraded; detail names the admin fix command). No existing action or detail
+  format changed — the views' RUN-boundary/timeline queries render the new
+  actions without modification (the timeline shows every action at/after the
+  latest `RUN` line; `MODE`/startup `CHOWN_WARN` are written after it on purpose).
+
 ## 1.3.2 — 2026-12-21
 
 **All runtime files move into Splunk's own var tree — hardened-host fix.** The

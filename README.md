@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.3.2** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback).
+**Version 1.4.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback). Since v1.4.0 the tool is **root-optional**: it runs with the full root posture as root, or in unprivileged customer mode as the `splunk` user (no sudoers entry required) — see "Running without root (customer mode)".
 
 ## Purpose
 
@@ -30,7 +30,7 @@ bucket_roller/
 │       ├── img/    # calaguard-logo-horizontal-on-dark.svg — official logo in the view header bands
 │       └── fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
-│   ├── app.conf          # [launcher] version = 1.3.2 (keep in sync with the script)
+│   ├── app.conf          # [launcher] version = 1.4.0 (keep in sync with the script)
 │   ├── commands.conf     # brstart CSC registration (v1.3.0)
 │   ├── searchbnf.conf    # Search Assistant syntax for the CSC (v1.3.0)
 │   ├── data/ui/
@@ -41,8 +41,8 @@ bucket_roller/
 │   ├── transforms.conf   # extraction regexes (PCRE)
 │   └── indexes.conf      # [bucket_roller] index stanza (standalone auto-creates)
 ├── bin/
-│   ├── bucket_roller.sh       # the tool itself (executable; run as root)
-│   └── bucket_roller_start.py # CSC launcher for the UI (v1.3.0; runs as splunk, sudo -n spawn)
+│   ├── bucket_roller.sh       # the tool itself (executable; root or unprivileged — v1.4.0)
+│   └── bucket_roller_start.py # CSC launcher for the UI (v1.4.0; runs as splunk, direct detached spawn — no sudo)
 ├── metadata/
 │   └── default.meta      # object ACLs (house rule: every app ships one)
 └── static/
@@ -69,10 +69,13 @@ Restart Splunk (or trigger an app reload, e.g.
 port) so the monitor inputs and the `[bucket_roller]` index stanza take effect.
 Lab-verified on Splunk 9.4.16: a freshly copied app dir is not always picked up
 by the running splunkd on its own — use the reload endpoint or a restart. Then
-run the migration as root, e.g. from the app's own `bin/`:
+run the migration — as root (full posture) or as the `splunk` user (v1.4.0
+unprivileged customer mode, see "Running without root") — e.g. from the app's
+own `bin/`:
 
 ```bash
-sudo /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh
+sudo /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh   # root posture
+/opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh        # unprivileged (splunk user) — v1.4.0
 ```
 
 ### Log ingestion (no HEC)
@@ -235,8 +238,9 @@ How it works:
   `POST /en-US/splunkd/__raw/servicesNS/nobody/bucket_roller/search/jobs`
   (`nobody` = the documented shared-app namespace; poll `dispatchState`, read `results`).
 - The CSC validates the index names (same allowlist as the script), **refuses** when
-  another run holds the lock or a prerequisite is missing, then spawns the run detached:
-  `setsid + nohup + sudo -n <app>/bin/bucket_roller.sh --yes --indexes <csv>
+  another run holds the lock or a prerequisite is missing, then spawns the run detached
+  (v1.4.0: DIRECTLY as the current user — no sudo):
+  `setsid + nohup <app>/bin/bucket_roller.sh --yes --indexes <csv>
   </dev/null >>$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_launcher.log 2>&1 &`
 - The CSC returns ONE honest status line (`launched: …` / `refused: …`), which the view
   displays. There is no mock data anywhere; if JavaScript cannot run in the view, an SPL
@@ -244,12 +248,18 @@ How it works:
 
 ### Prerequisites (one-time, per instance)
 
-1. **sudoers** — the `splunk` user must run the script as root without a password.
-   Add this exact line via `visudo` (or a file in `/etc/sudoers.d/`):
+1. **sudoers — OPTIONAL (v1.4.0).** The UI launcher spawns the script directly as
+   the `splunk` user; no sudoers entry is required. Unprivileged mode downgrades
+   root-posture steps with `CHOWN_WARN` audit lines (see "Running without root
+   (customer mode)"). Only add a NOPASSWD line if you deliberately want the FULL
+   root posture from the UI — then the script's root path runs exactly as before:
 
    ```
    splunk ALL=(root) NOPASSWD: /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh
    ```
+
+   (v1.4.0 note: the launcher no longer uses `sudo -n` at all — this line alone
+   does not switch the UI launch to root; run the CLI with `sudo` for root posture.)
 
 2. **Launcher log** — the detached run's console output is appended to
    `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_launcher.log`, OUTSIDE the app
@@ -257,10 +267,10 @@ How it works:
    under Splunk's own var tree so the splunk user can write it by construction.
    **No manual step (v1.3.2):** the runtime dir is splunk-owned (`0755`) and the
    tool creates it itself — the CSC creates the dir when missing, the script
-   fixes ownership on every root run.
+   fixes ownership on every start (root posture) or warns with the fix command
+   (unprivileged mode).
 
-If a prerequisite is missing the CSC refuses with the exact reason — including the
-sudoers line needed — never silently.
+If a prerequisite is missing the CSC refuses with the exact reason — never silently.
 
 ### Safety notes
 
@@ -274,23 +284,76 @@ sudoers line needed — never silently.
   `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller.lock`, override `BUCKET_ROLLER_LOCK`) for its entire run; the
   CSC tests the same lock and refuses a second start. Overlapping starts are impossible:
   the script's own `flock -n` is the authority (a lost race exits 1 into the launcher log).
-- **The CLI remains the fallback.** Everything the UI does is available from the shell:
-  `sudo /opt/splunk/etc/apps/bucket_roller/bin/bucket_roller.sh --yes --indexes web,os`
-  is the exact command the launcher spawns.
+- **The CLI remains the fallback.** Everything the UI does is available from the
+  shell: `<app>/bin/bucket_roller.sh --yes --indexes web,os` is the exact command
+  the launcher spawns (v1.4.0: directly, as the current user — prefix with
+  `sudo` only when the full root posture is wanted).
 - Take a backup or snapshot first if the instance holds data you cannot recreate —
   bucket-directory renames have no built-in undo.
+
+## Running without root (customer mode) — v1.4.0
+
+Customer constraint: the operator **cannot sudo / authenticate as root** on
+customer indexers. v1.4.0 makes root OPTIONAL: the script auto-detects the mode
+at startup (`EUID`).
+
+- **Root mode (`EUID == 0`)** — EXACTLY the historical behavior: full root
+  posture, ownership fixes applied, audit output byte-identical to v1.3.2.
+- **Unprivileged mode (any other user, typically `splunk`)** — the run does NOT
+  exit. Startup logs `running unprivileged as <user>; root-posture steps
+  downgrade` and audits a `MODE` line (`unprivileged user=<u>`) right after the
+  `RUN` line. Every ownership step downgrades (table below) with the exact admin
+  fix command in a `WARNING` + `CHOWN_WARN` audit line — **a WARN never aborts
+  the run**. The migration itself (roll-hot, cold-to-warm, GUID rename, stop/
+  start, parity, replication proof) is unchanged and complete.
+
+One hard exception: if the log dir **exists and is not writable** by the
+unprivileged user, the run refuses with `exit 1` naming the fix command — the
+app's monitor stanzas cannot index from a directory the splunk user cannot
+write, so there is nothing honest to downgrade there.
+
+Splunk control (`splunk stop` / `splunk start`) runs directly when the
+unprivileged user IS `splunk` (the normal customer case); any other unprivileged
+user keeps the historical `su - splunk` path, which fails honestly — such a user
+cannot drive splunkd without root.
+
+### Posture differences (root vs unprivileged)
+
+| Step | Root mode (v1.3.2 behavior, unchanged) | Unprivileged mode (v1.4.0) |
+|---|---|---|
+| Log dir ownership (`$SPLUNK_HOME/var/log/bucket_roller`) | `chown splunk:splunk` on every start | owner already splunk → skip; else `CHOWN_WARN` + fix command, run continues; **not writable at all → ERROR exit 1** |
+| Index dirs after GUID rename (`$SPLUNK_DB/<idx>`) | `chown -R splunk:splunk` + audit `CHOWN` / `CHOWN_ERROR` | owner already splunk → skip; else `CHOWN_WARN` + fix command, run continues |
+| Self-heal `local/inputs.conf` override (non-default log dir only) | created `root:root` 0644 | created splunk-owned 0644 (downgrade noted in the same log line) |
+| Credential file `/etc/bucket-roller.conf` | root-owned 0600 (classic posture) | may be unreadable → WARNING (path+owner+mode+fix) and fall through to `$SPLUNK_HOME/var/lib/bucket-roller/credentials.conf` (splunk-writable, 0700 dir / 0600 file, script-created) |
+| Audit `RUN` line | `version=… mode=… pid=…` (unchanged) | identical format + a `MODE` line right after it |
+| sudoers entry for the UI | optional, historical posture | **not required** — the launcher spawns directly as `splunk` |
+
+### Setup checklist (customer mode, no root anywhere)
+
+1. App installed as usual (whoever packaged/installed it — e.g. via CM bundle or
+   an admin's deploy; the splunk user only needs to READ it).
+2. Credentials (optional but recommended for the proofs): as the `splunk` user,
+   `install -m 600 /dev/null $SPLUNK_HOME/var/lib/bucket-roller/credentials.conf`
+   and add the keys (see "Credential file(s)" above).
+3. Start from the UI (Start Migration view) or CLI:
+   `$SPLUNK_HOME/etc/apps/bucket_roller/bin/bucket_roller.sh --yes --indexes web,os`.
+4. When an admin with root becomes available, the fix commands in the
+   `CHOWN_WARN` audit lines restore the full root posture (they are exact,
+   copy-pasteable).
 
 ## Usage
 
 The script ships inside the Splunk app at `bucket_roller/bin/bucket_roller.sh`
-(run it as root — it must be run as root regardless of where it lives):
+(v1.4.0: runs as root OR unprivileged — root is auto-detected; see "Running
+without root (customer mode)"):
 
 ```bash
-sudo ./bucket_roller/bin/bucket_roller.sh            # normal migration run (prompts as before)
+sudo ./bucket_roller/bin/bucket_roller.sh            # normal migration run (prompts as before) — root posture
+./bucket_roller/bin/bucket_roller.sh                 # same, unprivileged (v1.4.0 customer mode)
 sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mode (unchanged)
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.3.2
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.4.0
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 
@@ -320,48 +383,66 @@ Flags accept `--flag value` and `--flag=value` forms. Passwords starting with `-
 | `BUCKET_ROLLER_LOG` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller.log` |
 | `BUCKET_ROLLER_AUDIT_LOG` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller_audit.log` |
 | `BUCKET_ROLLER_LOCK` | `$BUCKET_ROLLER_LOG_DIR/bucket_roller.lock` (whole-run flock; v1.3.0) |
-| `BUCKET_ROLLER_CONF` | `/etc/bucket-roller.conf` — root-only credential file (v1.3.2; see "Credential file" below) |
+| `BUCKET_ROLLER_CONF` | `/etc/bucket-roller.conf` — credential file (v1.3.2; root-owned 0600 or readable by the run's user). v1.4.0 adds a second source: `$SPLUNK_HOME/var/lib/bucket-roller/credentials.conf` (splunk-writable) — see "Credential file(s)" below |
 | `BUCKET_ROLLER_REPLICATION_TIMEOUT` | `300` — max seconds the in-run replication proof waits for every migrated bucket to be announced on ≥ 2 hosts after Splunk starts (v1.3.2) |
 | `BUCKET_ROLLER_REPLICATION_INTERVAL` | `15` — seconds between in-run replication wait polls (v1.3.2) |
 | `SPLUNK_MGMT_HOST` / `SPLUNK_MGMT_PORT` | `localhost` / `8089` (Feature B endpoint; v1.3.2+: also the roll-hot-buckets REST target) |
 
-### Credential file — root-only credentials for UI-launched runs (v1.3.2)
+### Credential file(s) — credentials for UI-launched runs (v1.3.2; v1.4.0: two sources)
 
-The Start Migration CTA spawns the script via `sudo -n`, and sudo strips the
-environment by design — a UI-launched run therefore never sees `SPLUNK_MGMT_*` /
-`CM_*` environment variables, and eventcount parity + replication proof would
-stay PENDING for every UI launch (CLI runs with env credentials worked fine).
-Instead of loosening sudo policy with an `env_keep`, the script reads an
-optional root-only credential file:
+The Start Migration CTA spawns the script detached; a UI-launched run never sees
+`SPLUNK_MGMT_*` / `CM_*` environment variables, and eventcount parity +
+replication proof would stay PENDING for every UI launch (CLI runs with env
+credentials worked fine). Instead of loosening sudo policy with an `env_keep`,
+the script reads an optional credential file. Since v1.4.0 there are TWO
+sources, checked in this order:
 
-```
-# create it once, as root (exact command):
-install -m 600 -o root /dev/null /etc/bucket-roller.conf
-# then edit it (as root) and add the keys you need:
-SPLUNK_MGMT_USER=svc_bucket_roller
-SPLUNK_MGMT_PASS=...
-CM_HOST=cm01.example.com
-CM_PORT=8089
-CM_USER=svc_bucket_roller
-CM_PASS=...
-```
+1. **`/etc/bucket-roller.conf`** (override `BUCKET_ROLLER_CONF`) — the classic
+   root-owned location:
+
+   ```
+   # create it once, as root (exact command):
+   install -m 600 -o root /dev/null /etc/bucket-roller.conf
+   # then edit it (as root) and add the keys you need:
+   SPLUNK_MGMT_USER=svc_bucket_roller
+   SPLUNK_MGMT_PASS=...
+   CM_HOST=cm01.example.com
+   CM_PORT=8089
+   CM_USER=svc_bucket_roller
+   CM_PASS=...
+   ```
+
+2. **`$SPLUNK_HOME/var/lib/bucket-roller/credentials.conf`** (v1.4.0) — the
+   splunk-writable customer-mode location, OUTSIDE the app dir (so it never
+   rides CM bundles), same `KEY=VALUE` format and keys. The script creates the
+   directory `0700` and the file `0600` on first use, so a non-root operator
+   (the `splunk` user) can populate it without touching `/etc`:
+
+   ```
+   # as the splunk user (no sudo needed):
+   install -m 600 /dev/null $SPLUNK_HOME/var/lib/bucket-roller/credentials.conf
+   # ...then append the same keys as above
+   ```
 
 - Format: `KEY=VALUE` lines, `#` comments allowed; keys exactly
   `SPLUNK_MGMT_USER`, `SPLUNK_MGMT_PASS`, `CM_HOST`, `CM_PORT`, `CM_USER`,
   `CM_PASS`. Path override (mainly for testing): `BUCKET_ROLLER_CONF`.
-- Precedence — one resolution point: **explicit CLI flags > environment > file**.
-  The parity, roll-hot-buckets (v1.3.2+) and replication-proof paths consume the
-  resolved credentials exactly as the flag/env paths always did. Secret values
-  are never placed in argv, echo or logs: authenticated REST calls feed the
-  basic-auth credential to curl base64-encoded via `--config` from stdin.
-- **The file lives OUTSIDE the app dir on purpose.** App contents ride CM
+- Precedence — one resolution point: **explicit CLI flags > environment >
+  `/etc` file > var-lib file**. The parity, roll-hot-buckets (v1.3.2+) and
+  replication-proof paths consume the resolved credentials exactly as the
+  flag/env paths always did. Secret values are never placed in argv, echo or
+  logs: authenticated REST calls feed the basic-auth credential to curl
+  base64-encoded via `--config` from stdin.
+- **Both files live OUTSIDE the app dir on purpose.** App contents ride CM
   bundles to every cluster peer — credentials must NEVER do that.
-  `/etc/bucket-roller.conf` is per-instance and never bundled.
-- Required posture: root-owned, mode `0600`. A group/world-readable file logs a
-  WARNING in the main log (naming the path and the required mode) but keeps the
-  run working — fix with `chmod 0600 /etc/bucket-roller.conf`.
-- The main log names only which SOURCE (flags/env/file) supplied each credential
-  group — secret values are never logged.
+- Required posture: mode `0600` (`/etc`: root-owned; var-lib: splunk-owned).
+  A group/world-readable file logs a WARNING in the main log (naming the path
+  and the required mode) but keeps the run working. If the `/etc` file exists
+  but is NOT readable by the run's user, that is an explicit WARNING (path +
+  owner + mode + admin fix command) and resolution falls through to the
+  var-lib file.
+- The main log names only which SOURCE (flags/env/file/varfile) supplied each
+  credential group — secret values are never logged.
 
 ## The three proofs
 
@@ -373,7 +454,7 @@ One line per mutation, format:
 epoch|ISO-timestamp|ACTION|index|detail
 ```
 
-Actions: `RUN` (first line of every run, carries `version=`), `SNAPSHOT` (pre/post), `ROLL_HOT`, `COLD_TO_WARM` (`oldname -> newpath` per moved bucket), `SPLUNK_STOP`, `GUID_RENAME` (`oldname -> newname` per renamed bucket), `CHOWN`, `SPLUNK_START`, `PARITY`, `REPLICATION_CHECK`, `REPLICATION`. A failed mutating command never writes a success line: it logs `ERROR` to console+log and audits `<ACTION>_ERROR` (`ROLL_HOT_ERROR`, `COLD_TO_WARM_ERROR`, `GUID_RENAME_ERROR`, `CHOWN_ERROR`) instead.
+Actions: `RUN` (first line of every run, carries `version=`), `MODE` (v1.4.0, unprivileged runs only, right after `RUN`: `unprivileged user=<u>`), `SNAPSHOT` (pre/post), `ROLL_HOT`, `COLD_TO_WARM` (`oldname -> newpath` per moved bucket), `SPLUNK_STOP`, `GUID_RENAME` (`oldname -> newname` per renamed bucket), `CHOWN`, `CHOWN_WARN` (v1.4.0, unprivileged mode only: an ownership step was downgraded; detail names the admin fix command), `SPLUNK_START`, `PARITY`, `REPLICATION_CHECK`, `REPLICATION`. A failed mutating command never writes a success line: it logs `ERROR` to console+log and audits `<ACTION>_ERROR` (`ROLL_HOT_ERROR`, `COLD_TO_WARM_ERROR`, `GUID_RENAME_ERROR`, `CHOWN_ERROR`) instead.
 
 ### B — Eventcount parity (`bucket_roller_eventcount_pre.tsv` / `_post.tsv`)
 
@@ -413,7 +494,7 @@ accessible by construction:
 | Code | Meaning |
 |---|---|
 | 0 | success (also: no indexes selected, `--verify` with nothing to check) |
-| 1 | error (not root, unwritable log, bad option, unknown GUID, aborted at prompt, invalid `--indexes` name, another run holding the lock, `--verify` failure/PENDING) |
+| 1 | error (unprivileged run with a non-writable log dir, unwritable log, bad option, unknown GUID, aborted at prompt, invalid `--indexes` name, another run holding the lock, `--verify` failure/PENDING) |
 | 2 | eventcount parity FAIL — migration completed, report files written |
 
 ## Dependencies

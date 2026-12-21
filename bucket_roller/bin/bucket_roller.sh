@@ -24,10 +24,19 @@
 # post-restart re-announcement; (2) roll-hot-buckets no longer depends on an
 # interactive splunk CLI session — it goes over the management REST API with
 # the already-resolved credentials (secret never in argv/echo/logs).
+# v1.4.0 makes root OPTIONAL (customer constraint: the operator cannot sudo on
+# customer indexers): EUID==0 keeps EXACTLY the historical root posture; any
+# other user runs in unprivileged mode — no exit, a MODE audit line, every
+# chown/ownership step downgrades to a CHOWN_WARN with the exact admin fix
+# command (never aborting the run), EXCEPT an unwritable LOG_DIR (hard ERROR,
+# the monitor stanzas cannot work without it). Credentials gain a second,
+# splunk-writable source: $SPLUNK_HOME/var/lib/bucket-roller/credentials.conf
+# (same KEY=VALUE format; precedence flags > env > /etc file > var-lib file).
+# See README "Running without root (customer mode)".
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.3.2"
+VERSION="1.4.0"
 
 # Color definitions
 RED='\033[0;31m'
@@ -37,12 +46,14 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m' # No Color
 
-# Splunk locations (env-overridable; defaults = standard install)
+# Splunk locations (env-overridable; defaults = standard install). v1.4.0:
+# SPLUNK_USER/SPLUNK_GROUP are overridable for testing (the unprivileged
+# run_splunk path keys off them); defaults unchanged.
 SPLUNK_HOME="${SPLUNK_HOME:-/opt/splunk}"
 SPLUNK_DB="$SPLUNK_HOME/var/lib/splunk"
 SPLUNK_BIN="$SPLUNK_HOME/bin/splunk"
-SPLUNK_USER="splunk"
-SPLUNK_GROUP="splunk"
+SPLUNK_USER="${SPLUNK_USER:-splunk}"
+SPLUNK_GROUP="${SPLUNK_GROUP:-splunk}"
 
 # Log / report locations (overridable for testing). v1.3.2: all runtime files
 # live under Splunk's OWN var tree ($SPLUNK_HOME/var/log/bucket_roller), NOT the
@@ -86,47 +97,89 @@ make_readable() {
 }
 
 # Credentials / endpoints (never hardcoded). Precedence, ONE resolution point:
-# explicit CLI flags > environment > optional root-only credential file.
-# v1.3.2: the Start Migration CSC spawns this script via `sudo -n`, which
-# STRIPS the environment — a UI-launched run therefore has no SPLUNK_MGMT_*/
-# CM_* credentials unless it reads them from a file. The credential file is
-# read by THIS script (which runs as root), so sudo's stripping is irrelevant.
-# File: KEY=VALUE lines, # comments allowed; keys exactly SPLUNK_MGMT_USER,
+# explicit CLI flags > environment > /etc credential file > var-lib credential
+# file. v1.3.2: the Start Migration CSC spawns this script, which STRIPS the
+# environment when run via sudo — a UI-launched run therefore has no
+# SPLUNK_MGMT_*/CM_* credentials unless it reads them from a file. The
+# credential files are read by THIS script, so sudo's stripping is irrelevant.
+# Files: KEY=VALUE lines, # comments allowed; keys exactly SPLUNK_MGMT_USER,
 # SPLUNK_MGMT_PASS, CM_HOST, CM_PORT, CM_USER, CM_PASS. Parsed with grep/sed
 # only (house style — no jq). Secret VALUES are never logged: the main log
-# names only which SOURCE (flags/env/file) supplied each credential group.
+# names only which SOURCE (flags/env/etc-file/var-file) supplied each
+# credential group.
+# v1.4.0: SECOND source for customer mode (operator cannot sudo / write /etc):
+# $SPLUNK_HOME/var/lib/bucket-roller/credentials.conf — a splunk-writable
+# location OUTSIDE the app dir (so it never rides CM bundles), dir mode 0700,
+# file mode 0600. If the /etc file exists but is unreadable by the current
+# user, that is an explicit WARNING (file + owner + mode + admin fix command)
+# and resolution falls through to the var-lib file.
 CRED_FILE_PATH="${BUCKET_ROLLER_CONF:-/etc/bucket-roller.conf}"
-CRED_FILE_MODE_WARN=""   # set (to the file's mode) when it is group/world-readable
+CRED_VAR_DIR="$SPLUNK_HOME/var/lib/bucket-roller"
+CRED_VAR_FILE="$CRED_VAR_DIR/credentials.conf"
+CRED_FILE_MODE_WARN=""   # set (to the /etc file's mode) when it is group/world-readable
+CRED_VAR_MODE_WARN=""    # set (to the var-lib file's mode) when it is group/world-readable
+CRED_ETC_UNREADABLE=""   # set when the /etc file exists but the current user cannot read it
 
-# cred_file_value KEY — print the file's value for KEY (last match wins), or
-# nothing. grep/sed only; never fails the run.
+# cred_file_value PATH KEY — print the file's value for KEY (last match wins),
+# or nothing. grep/sed only; never fails the run.
 cred_file_value() {
-    local key="$1" line
-    [[ -f "$CRED_FILE_PATH" ]] || return 0
-    line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$CRED_FILE_PATH" 2>/dev/null | tail -n 1)"
+    local path="$1" key="$2" line
+    [[ -f "$path" ]] || return 0
+    line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$path" 2>/dev/null | tail -n 1)"
     [[ -n "$line" ]] || return 0
     printf '%s\n' "$line" | sed -e "s/^[[:space:]]*${key}[[:space:]]*=//" -e 's/\r$//' -e 's/[[:space:]]*$//'
 }
 
-# load_credential_file — read CRED_FILE_PATH into CRED_FILE_<KEY> vars for the
-# six known keys; unknown keys are ignored. Also records a mode warning flag
-# (root-owned 0600 is the required posture; a looser mode logs a WARNING but
-# keeps working). Called once, before the env fallbacks below.
+# load_credential_file PATH VARPREFIX — read PATH into <VARPREFIX>_<KEY> vars
+# for the six known keys; unknown keys are ignored. Mode posture is checked
+# separately by the caller (it knows which fix command fits which file).
+# Called once per source, before the env fallbacks below.
 load_credential_file() {
-    local key m
-    [[ -f "$CRED_FILE_PATH" ]] || return 0
-    m="$(stat -c '%a' "$CRED_FILE_PATH" 2>/dev/null)"
-    if [[ "$m" =~ ^[0-9]{3,4}$ ]] && (( 8#$m & 0077 )); then
-        CRED_FILE_MODE_WARN="$m"
-    fi
+    local path="$1" prefix="$2" key v
+    [[ -f "$path" ]] || return 0
     for key in SPLUNK_MGMT_USER SPLUNK_MGMT_PASS CM_HOST CM_PORT CM_USER CM_PASS; do
-        local v
-        v="$(cred_file_value "$key")"
+        v="$(cred_file_value "$path" "$key")"
         [[ -n "$v" ]] || continue
-        printf -v "CRED_FILE_$key" '%s' "$v"
+        printf -v "${prefix}_${key}" '%s' "$v"
     done
 }
-load_credential_file
+
+# ensure_var_cred_source — v1.4.0: make the var-lib credential source usable:
+# mkdir -p the dir 0700 and create the file 0600 (comment-only template) when
+# missing, so a non-root operator has a correctly-permissioned, discoverable
+# place for credentials. Best effort — never fails the run.
+ensure_var_cred_source() {
+    [[ -d "$CRED_VAR_DIR" ]] || mkdir -p "$CRED_VAR_DIR" 2>/dev/null
+    [[ -d "$CRED_VAR_DIR" ]] || return 0
+    chmod 0700 "$CRED_VAR_DIR" 2>/dev/null
+    if [[ ! -f "$CRED_VAR_FILE" ]]; then
+        {
+            echo "# bucket_roller credentials (v1.4.0 customer-mode source)."
+            echo "# KEY=VALUE lines, # comments allowed. Keys:"
+            echo "# SPLUNK_MGMT_USER, SPLUNK_MGMT_PASS, CM_HOST, CM_PORT, CM_USER, CM_PASS"
+            echo "# Precedence: CLI flags > environment > $CRED_FILE_PATH > this file."
+        } > "$CRED_VAR_FILE" 2>/dev/null
+    fi
+    [[ -f "$CRED_VAR_FILE" ]] && chmod 0600 "$CRED_VAR_FILE" 2>/dev/null
+    return 0
+}
+
+# v1.4.0: /etc file readability check (exists but unreadable by the current
+# user -> explicit WARNING at the credential-posture block below, then fall
+# through to the var-lib file).
+if [[ -f "$CRED_FILE_PATH" && ! -r "$CRED_FILE_PATH" ]]; then
+    CRED_ETC_UNREADABLE=1
+fi
+load_credential_file "$CRED_FILE_PATH" CRED_FILE
+m="$(stat -c '%a' "$CRED_FILE_PATH" 2>/dev/null)"
+if [[ "$m" =~ ^[0-9]{3,4}$ ]] && (( 8#$m & 0077 )); then
+    CRED_FILE_MODE_WARN="$m"
+fi
+load_credential_file "$CRED_VAR_FILE" CRED_VAR
+m="$(stat -c '%a' "$CRED_VAR_FILE" 2>/dev/null)"
+if [[ "$m" =~ ^[0-9]{3,4}$ ]] && (( 8#$m & 0077 )); then
+    CRED_VAR_MODE_WARN="$m"
+fi
 
 # Raw-env snapshot BEFORE the folding below (CM_* keys share their name with
 # the resolved vars, so after folding the raw env value is unrecoverable).
@@ -140,22 +193,23 @@ BR_RAW_ENV_CM_PASS="${CM_PASS-}"
 
 MGMT_HOST="${SPLUNK_MGMT_HOST:-localhost}"
 MGMT_PORT="${SPLUNK_MGMT_PORT:-8089}"
-MGMT_USER="${SPLUNK_MGMT_USER:-${CRED_FILE_SPLUNK_MGMT_USER-}}"
-MGMT_PASS="${SPLUNK_MGMT_PASS:-${CRED_FILE_SPLUNK_MGMT_PASS-}}"
-CM_HOST="${CM_HOST:-${CRED_FILE_CM_HOST-}}"
-CM_PORT="${CM_PORT:-${CRED_FILE_CM_PORT:-8089}}"
-CM_USER="${CM_USER:-${CRED_FILE_CM_USER-}}"
-CM_PASS="${CM_PASS:-${CRED_FILE_CM_PASS-}}"
+MGMT_USER="${SPLUNK_MGMT_USER:-${CRED_FILE_SPLUNK_MGMT_USER-${CRED_VAR_SPLUNK_MGMT_USER-}}}"
+MGMT_PASS="${SPLUNK_MGMT_PASS:-${CRED_FILE_SPLUNK_MGMT_PASS-${CRED_VAR_SPLUNK_MGMT_PASS-}}}"
+CM_HOST="${CM_HOST:-${CRED_FILE_CM_HOST-${CRED_VAR_CM_HOST-}}}"
+CM_PORT="${CM_PORT:-${CRED_FILE_CM_PORT-${CRED_VAR_CM_PORT-8089}}}"
+CM_USER="${CM_USER:-${CRED_FILE_CM_USER-${CRED_VAR_CM_USER-}}}"
+CM_PASS="${CM_PASS:-${CRED_FILE_CM_PASS-${CRED_VAR_CM_PASS-}}}"
 
 # cred_detect_sources — bookkeeping ONLY (resolution above is the single
-# point): record which source (flag/env/file/none) supplied each of the six
-# credential keys, for the main-log line. Flags have already been applied by
-# parse_args, so a key whose final value differs from the env/file base came
-# from a flag. Degenerate corner: a flag passing the exact same value as env/
-# file is indistinguishable from that source — harmless (same credentials).
+# point): record which source (flag/env/etc-file/var-file/none) supplied each
+# of the six credential keys, for the main-log line. Flags have already been
+# applied by parse_args, so a key whose final value differs from the
+# env/file base came from a flag. Degenerate corner: a flag passing the exact
+# same value as env/file is indistinguishable from that source — harmless
+# (same credentials).
 declare -A CRED_SRC=()
 cred_detect_sources() {
-    local k v fin envv filev base src
+    local k v fin envv filev varv base src
     for k in SPLUNK_MGMT_USER SPLUNK_MGMT_PASS CM_HOST CM_PORT CM_USER CM_PASS; do
         v="${k/SPLUNK_MGMT_/MGMT_}"
         fin="${!v}"
@@ -172,10 +226,12 @@ cred_detect_sources() {
         esac
         filev="CRED_FILE_$k"
         filev="${!filev-}"
-        if [[ "$k" == CM_PORT && -z "$envv" && -z "$filev" ]]; then
+        varv="CRED_VAR_$k"
+        varv="${!varv-}"
+        if [[ "$k" == CM_PORT && -z "$envv" && -z "$filev" && -z "$varv" ]]; then
             base="8089"   # packaged default, not a supplied source
         else
-            base="${envv:-$filev}"
+            base="${envv:-${filev:-$varv}}"
         fi
         if [[ "$fin" != "$base" ]]; then
             src="flag"
@@ -183,6 +239,8 @@ cred_detect_sources() {
             src="env"
         elif [[ -n "$filev" ]]; then
             src="file"
+        elif [[ -n "$varv" ]]; then
+            src="varfile"
         else
             src="none"
         fi
@@ -193,7 +251,7 @@ cred_detect_sources() {
 # cred_source_line — the human-readable source report (names only, never
 # values): one fragment per credential key, grouped mgmt / cluster-manager.
 cred_source_line() {
-    printf 'mgmt: SPLUNK_MGMT_USER=%s SPLUNK_MGMT_PASS=%s | cm: CM_HOST=%s CM_PORT=%s CM_USER=%s CM_PASS=%s (precedence flags>env>file)' \
+    printf 'mgmt: SPLUNK_MGMT_USER=%s SPLUNK_MGMT_PASS=%s | cm: CM_HOST=%s CM_PORT=%s CM_USER=%s CM_PASS=%s (precedence flags>env>file>varfile)' \
         "${CRED_SRC[SPLUNK_MGMT_USER]}" "${CRED_SRC[SPLUNK_MGMT_PASS]}" \
         "${CRED_SRC[CM_HOST]}" "${CRED_SRC[CM_PORT]}" \
         "${CRED_SRC[CM_USER]}" "${CRED_SRC[CM_PASS]}"
@@ -292,7 +350,11 @@ Environment overrides (mainly for testing):
   BUCKET_ROLLER_CONF       credential file path (default /etc/bucket-roller.conf;
                            root-owned 0600 KEY=VALUE file — keys SPLUNK_MGMT_USER,
                            SPLUNK_MGMT_PASS, CM_HOST, CM_PORT, CM_USER, CM_PASS;
-                           precedence flags > env > file)
+                           precedence flags > env > file > varfile). v1.4.0 adds a
+                           second source: $SPLUNK_HOME/var/lib/bucket-roller/
+                           credentials.conf (splunk-writable, same format — the
+                           customer-mode credential location when /etc is not
+                           writable by the operator)
   BUCKET_ROLLER_REPLICATION_TIMEOUT
                            max seconds the in-run replication proof waits for
                            every migrated bucket to be announced on >= 2 hosts
@@ -442,6 +504,11 @@ parse_args() {
 
 parse_args "$@"
 
+# v1.4.0: ensure the var-lib credential source exists (dir 0700 + file 0600
+# template) — AFTER arg parsing so --version/--help stay side-effect-free.
+# Best effort; never fails the run (the /etc source keeps working regardless).
+ensure_var_cred_source
+
 # v1.3.2: record credential sources once, after flags are applied (resolution
 # itself already happened at the env/file fallbacks above — single point).
 cred_detect_sources
@@ -450,6 +517,15 @@ cred_detect_sources
 # file is created or anything else is touched (bad input mutates nothing).
 if [[ ${#CLI_INDEXES[@]} -gt 0 ]]; then
     validate_cli_indexes || exit 1
+fi
+
+# v1.4.0 (unprivileged): an EXISTING log dir that the current user cannot
+# write is a hard refusal — the app's monitor stanzas cannot index from it.
+# Checked BEFORE the generic writability preflight so the message names the
+# exact admin fix command (root-posture style).
+if [[ $EUID -ne 0 && -e "$LOG_DIR" && ! -w "$LOG_DIR" ]]; then
+    echo "ERROR: log dir $LOG_DIR exists but is NOT writable by $(id -un 2>/dev/null || echo "uid=$EUID") — the app's monitor stanzas cannot index from it and this run cannot continue. Admin fix: sudo chown $SPLUNK_USER:$SPLUNK_GROUP $LOG_DIR && sudo chmod 0755 $LOG_DIR — or re-run this script as root (root posture fixes ownership on every start)." >&2
+    exit 1
 fi
 
 # v1.3.2 (verifier MINOR B): startup writability PREFLIGHT — before ANY
@@ -489,26 +565,60 @@ touch "$LOG_FILE" 2>/dev/null || {
 }
 make_readable "$LOG_FILE"
 
-# v1.3.2: credential posture + source report (main log only; source NAMES,
-# never secret values). A group/world-readable credential file is a WARNING,
-# not a refusal — the run keeps working.
+# v1.3.2/v1.4.0: credential posture + source report (main log only; source
+# NAMES, never secret values). A group/world-readable credential file is a
+# WARNING, not a refusal — the run keeps working.
+if [[ -n "$CRED_ETC_UNREADABLE" ]]; then
+    log WARNING "Credential file $CRED_FILE_PATH exists but is NOT readable by user $(id -un 2>/dev/null || echo "uid=$EUID") (owner $(stat -c '%U' "$CRED_FILE_PATH" 2>/dev/null || echo '?'), mode $(stat -c '%a' "$CRED_FILE_PATH" 2>/dev/null || echo '?')) — falling through to the var-lib source $CRED_VAR_FILE. Admin fix: sudo chown $SPLUNK_USER:$SPLUNK_GROUP $CRED_FILE_PATH && sudo chmod 0644 $CRED_FILE_PATH (or move the keys to $CRED_VAR_FILE, splunk-owned 0600)."
+fi
 if [[ -n "$CRED_FILE_MODE_WARN" ]]; then
     log WARNING "Credential file $CRED_FILE_PATH is group/world-readable (mode $CRED_FILE_MODE_WARN) — required posture: root-owned 0600. Fix with: chmod 0600 $CRED_FILE_PATH (the run continues)."
 fi
+if [[ -n "$CRED_VAR_MODE_WARN" ]]; then
+    log WARNING "Credential file $CRED_VAR_FILE is group/world-readable (mode $CRED_VAR_MODE_WARN) — required posture: splunk-owned 0600. Fix with: chmod 0600 $CRED_VAR_FILE (the run continues)."
+fi
 log INFO "Credential sources: $(cred_source_line)"
 
-# Check for root privileges
-if [[ $EUID -ne 0 ]]; then
-    echo -e "${RED}${BOLD}Error:${NC} This script must be run as root (use ${YELLOW}sudo${NC} or log in as root)."
-    exit 1
+# v1.4.0: ROOT-OPTIONAL (customer constraint: the operator cannot sudo on
+# customer indexers). EUID==0 -> EXACTLY the historical root posture (every
+# chown/ownership step runs as before). Any other user -> unprivileged mode:
+# NO exit; startup INFO + a MODE audit line (emitted right after the RUN line
+# so the timeline views — boundary = latest RUN, epoch >= run_epoch — render
+# it); every ownership step downgrades to CHOWN_WARN + WARNING naming the
+# exact admin fix command, never aborting the run — EXCEPT LOG_DIR (hard
+# ERROR below: the app's monitor stanzas cannot work without it).
+IS_ROOT=0
+RUN_USER="$(id -un 2>/dev/null || echo "uid=$EUID")"
+if [[ $EUID -eq 0 ]]; then
+    IS_ROOT=1
+else
+    # (The hard refusal for an existing non-writable LOG_DIR in unprivileged
+    # mode fires earlier — right after index validation — so the message names
+    # the admin fix command instead of the generic preflight one.)
+    log INFO "running unprivileged as ${RUN_USER}; root-posture steps downgrade (ownership fixes become CHOWN_WARN with the admin fix command — see README 'Running without root (customer mode)')"
 fi
 
 # v1.3.2: runtime dir under Splunk's own var tree — owned by splunk:splunk,
 # mode 0755, so the splunk user can read the report files (app monitor inputs)
 # and open the lock file (CSC probe) by construction. root creates/fixes it on
 # every start; report files inside stay 0644 (make_readable), lock 0666.
+# v1.4.0: ownership PRE-CHECK — already splunk-owned -> skip (debug log);
+# root -> today's chown; unprivileged + wrong owner -> CHOWN_WARN + WARNING
+# with the exact admin fix command, then CONTINUE (the hard refusal for an
+# existing non-writable LOG_DIR already fired above).
 mkdir -p "$LOG_DIR" 2>/dev/null
-chown "$SPLUNK_USER:$SPLUNK_GROUP" "$LOG_DIR" 2>/dev/null
+# BR_STARTUP_CHOWN_WARN carries the audit detail for an unprivileged LOG_DIR
+# owner mismatch; it is audited right AFTER the RUN line (both modes) so the
+# timeline views (boundary = latest RUN, epoch >= run_epoch) always render it.
+BR_STARTUP_CHOWN_WARN=""
+if [[ "$(stat -c '%U:%G' "$LOG_DIR" 2>/dev/null)" == "$SPLUNK_USER:$SPLUNK_GROUP" ]]; then
+    log DEBUG "LOG_DIR $LOG_DIR already owned by $SPLUNK_USER:$SPLUNK_GROUP — chown skipped"
+elif [[ $IS_ROOT -eq 1 ]]; then
+    chown "$SPLUNK_USER:$SPLUNK_GROUP" "$LOG_DIR" 2>/dev/null
+else
+    log WARNING "unprivileged: $LOG_DIR is not owned by $SPLUNK_USER:$SPLUNK_GROUP (owner $(stat -c '%U:%G' "$LOG_DIR" 2>/dev/null || echo '?')) — root-posture step downgraded. Admin fix: sudo chown $SPLUNK_USER:$SPLUNK_GROUP $LOG_DIR"
+    BR_STARTUP_CHOWN_WARN="unprivileged: $LOG_DIR owner $(stat -c '%U:%G' "$LOG_DIR" 2>/dev/null || echo '?') != $SPLUNK_USER:$SPLUNK_GROUP — admin fix: sudo chown $SPLUNK_USER:$SPLUNK_GROUP $LOG_DIR"
+fi
 make_readable "$LOG_DIR"
 
 # v1.3.2 self-healing local override: default/inputs.conf monitors the packaged
@@ -516,8 +626,10 @@ make_readable "$LOG_DIR"
 # (custom SPLUNK_HOME, or a BUCKET_ROLLER_LOG_DIR override — e.g. hardened
 # hosts, mounted volumes), regenerate the installed app's local/inputs.conf
 # with the same 5 stanzas pointed at the resolved dir, so ingestion follows
-# the tool with no manual edit. Idempotent: byte-identical on every start,
-# root-owned 0644. When the resolved dir IS the packaged default, nothing is
+# the tool with no manual edit. Idempotent: byte-identical on every start;
+# root mode keeps it root-owned 0644, unprivileged mode creates it
+# splunk-owned 0644 (v1.4.0 — noted in the log line about the override).
+# When the resolved dir IS the packaged default, nothing is
 # written — and a stale tool-generated local/inputs.conf from an earlier run
 # with a different dir is REMOVED (self-heal symmetry, verifier MINOR A).
 BR_LOCAL_INPUTS="$SPLUNK_HOME/etc/apps/bucket_roller/local/inputs.conf"
@@ -544,7 +656,16 @@ if [[ "$LOG_DIR" != "$BR_DEFAULT_LOG_DIR" ]]; then
         echo "ERROR: Cannot write $BR_LOCAL_INPUTS" >&2
         exit 1
     }
-    chown root:root "$BR_LOCAL_INPUTS" 2>/dev/null
+    # v1.4.0: root mode keeps root:root (today's posture); unprivileged mode
+    # cannot chown root — the override is created $SPLUNK_USER-owned 0644
+    # instead (same content, same 5 stanzas); the downgrade is noted in the
+    # same log line about the override.
+    if [[ $IS_ROOT -eq 1 ]]; then
+        chown root:root "$BR_LOCAL_INPUTS" 2>/dev/null
+    else
+        chown "$SPLUNK_USER:$SPLUNK_GROUP" "$BR_LOCAL_INPUTS" 2>/dev/null
+        log INFO "Generated tool-managed local override $BR_LOCAL_INPUTS (resolved log dir differs from the packaged default $BR_DEFAULT_LOG_DIR) — root-posture DOWNGRADE: unprivileged mode creates it ${SPLUNK_USER}:${SPLUNK_GROUP}-owned 0644 instead of root:root. Admin fix for the root posture: sudo chown root:root $BR_LOCAL_INPUTS"
+    fi
     chmod 0644 "$BR_LOCAL_INPUTS" 2>/dev/null
 else
     # Reverted to the packaged default: a leftover tool-generated override
@@ -595,14 +716,22 @@ fi
 
 # Run a Splunk command as the splunk user.
 # v1.3.1 (review MAJOR): close the lock fd (9) inside EVERY child before the
-# command runs. bash cannot mark `exec 9>"$LOCK_FILE"` (line ~303) CLOEXEC, so
-# a daemonized grandchild — splunkd via `splunk start` through su — would
-# inherit fd 9 and keep the flock held after this script exits, refusing every
-# later run (CLI + UI launcher) until splunkd restarts. `exec 9>&-` is a no-op
-# when fd 9 is already closed (bash + dash verified rc=0), so prepending it is
-# safe on every path (stop, start, _internal calls); the parent keeps its lock.
+# command runs. bash cannot mark `exec 9>"$LOCK_FILE"` CLOEXEC, so a
+# daemonized grandchild — splunkd via `splunk start` through su — would inherit
+# fd 9 and keep the flock held after this script exits, refusing every later
+# run (CLI + UI launcher) until splunkd restarts. `exec 9>&-` is a no-op when
+# fd 9 is already closed (bash + dash verified rc=0), so prepending it is safe
+# on every path (stop, start, _internal calls); the parent keeps its lock.
+# v1.4.0: root mode keeps today's `su - splunk` posture EXACTLY. Unprivileged
+# mode: when we ARE the splunk user the commands run directly (su would demand
+# a password there); any other unprivileged user keeps the su path (which
+# fails honestly — such a user cannot drive splunkd without root).
 run_splunk() {
-    su - "$SPLUNK_USER" -c "exec 9>&-; $SPLUNK_BIN $*"
+    if [[ $IS_ROOT -eq 0 && "$RUN_USER" == "$SPLUNK_USER" ]]; then
+        bash -c "exec 9>&-; $SPLUNK_BIN $*"
+    else
+        su - "$SPLUNK_USER" -c "exec 9>&-; $SPLUNK_BIN $*"
+    fi
 }
 
 # Get Splunk server GUID from instance.cfg
@@ -1474,12 +1603,25 @@ run_verify_mode() {
 # Main
 # ----------------------------------------------------------------------------
 
+# v1.4.0: the RUN line stays FIRST and its detail format is UNCHANGED (the
+# overview view parses version=/mode= out of it). Unprivileged runs add the
+# MODE audit line right after it — plus any startup CHOWN_WARN (LOG_DIR owner
+# mismatch, captured above) — so all three land at/after run_epoch and the
+# timeline views render them. Root mode: byte-identical to today (RUN only).
 if [[ $VERIFY_MODE -eq 1 ]]; then
     audit RUN - "version=$VERSION mode=verify pid=$$"
+    if [[ $IS_ROOT -eq 0 ]]; then
+        audit MODE - "unprivileged user=$RUN_USER"
+        [[ -n "$BR_STARTUP_CHOWN_WARN" ]] && audit CHOWN_WARN - "$BR_STARTUP_CHOWN_WARN"
+    fi
     run_verify_mode
 fi
 
 audit RUN - "version=$VERSION mode=migrate pid=$$"
+if [[ $IS_ROOT -eq 0 ]]; then
+    audit MODE - "unprivileged user=$RUN_USER"
+    [[ -n "$BR_STARTUP_CHOWN_WARN" ]] && audit CHOWN_WARN - "$BR_STARTUP_CHOWN_WARN"
+fi
 
 print_header
 echo -e "${YELLOW}${BOLD}WARNING:${NC} This script will ${RED}roll hot buckets to warm${NC} for selected indexes and ${RED}shut down Splunk${NC}."
@@ -1609,12 +1751,26 @@ fi
 for idx in "${selected_indexes[@]}"; do
     echo -e "${CYAN}Appending GUID to buckets in index: ${BOLD}$idx${NC}"
     append_guid_to_buckets "$idx" "$guid"
-    if chown -R $SPLUNK_USER:$SPLUNK_GROUP "$SPLUNK_DB/$idx"; then
-        audit CHOWN "$idx" "-R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx"
+    # v1.4.0: ownership PRE-CHECK + privilege-aware fix. Root: today's
+    # chown -R + CHOWN/CHOWN_ERROR audit, byte-identical. Unprivileged: skip
+    # when already splunk-owned (debug log); wrong owner -> CHOWN_WARN +
+    # WARNING naming the exact admin fix command, then CONTINUE — a WARN
+    # never aborts the run (Splunk keeps running with current ownership;
+    # the rename/parity/replication proofs are unaffected).
+    if [[ "$(stat -c '%U:%G' "$SPLUNK_DB/$idx" 2>/dev/null)" == "$SPLUNK_USER:$SPLUNK_GROUP" ]]; then
+        log DEBUG "index dir $SPLUNK_DB/$idx already owned by $SPLUNK_USER:$SPLUNK_GROUP — chown -R skipped"
+    elif [[ $IS_ROOT -eq 1 ]]; then
+        if chown -R $SPLUNK_USER:$SPLUNK_GROUP "$SPLUNK_DB/$idx"; then
+            audit CHOWN "$idx" "-R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx"
+        else
+            rc=$?
+            log ERROR "chown FAILED: -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx (rc=$rc)"
+            audit CHOWN_ERROR "$idx" "chown -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx FAILED rc=$rc"
+        fi
     else
-        rc=$?
-        log ERROR "chown FAILED: -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx (rc=$rc)"
-        audit CHOWN_ERROR "$idx" "chown -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx FAILED rc=$rc"
+        cur_owner="$(stat -c '%U:%G' "$SPLUNK_DB/$idx" 2>/dev/null || echo '?')"
+        log WARNING "unprivileged: $SPLUNK_DB/$idx is not owned by $SPLUNK_USER:$SPLUNK_GROUP (owner $cur_owner) — root-posture step downgraded; the run CONTINUES. Admin fix: sudo chown -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx"
+        audit CHOWN_WARN "$idx" "unprivileged: owner $cur_owner != $SPLUNK_USER:$SPLUNK_GROUP — admin fix: sudo chown -R $SPLUNK_USER:$SPLUNK_GROUP $SPLUNK_DB/$idx"
     fi
     echo -e "${GREEN}Processed index: ${BOLD}$idx${NC}"
 done
