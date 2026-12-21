@@ -57,6 +57,40 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
   actions without modification (the timeline shows every action at/after the
   latest `RUN` line; `MODE`/startup `CHOWN_WARN` are written after it on purpose).
 
+### Overview tiles + run summary (fix)
+- **Root cause of the "Waiting for data..." tiles (evidence-verified on live p1
+  via REST, Splunk 9.4.16):** the verdict tiles' SPLs were NOT row-guaranteed —
+  `stats sum(...)/latest(...)` over an empty run-scoped stream emits ZERO rows
+  (only `stats count` materializes), and a `<single>` panel with zero rows
+  renders Splunk's bare empty state instead of an honest verdict. Every tile now
+  ends with the house `appendpipe` backstop (appends a `NO DATA` row when the
+  stream is empty, placed BEFORE the final `fields` so the inner `count` never
+  leaks).
+- **New "Run summary (latest run)" row on Overview:** one audit-sourced row —
+  run start/end + duration, mode, privilege posture (`MODE` line; legacy runs
+  show "root (no MODE line — pre-v1.4.0 run)"), tool version, indexes touched,
+  buckets moved, parity delta (post−pre from the scoped `TOTAL` row),
+  replication pass/checked (or PENDING reason), and WARN+ERROR audit-line count.
+  Run-boundary pattern preserved; every branch `isnotnull`-guarded.
+
+### Parity scoped to migrated buckets (feat)
+- **Parity is now SCOPED to migrated buckets — sound on live indexes.** The PRE
+  snapshot captures per-bucket identity: rows gain three ADDITIVE columns
+  (`creationTime`, `localId`, `bucketState`) — `index`/`bucketId`/`eventCount`
+  unchanged, `TOTAL` row keeps its full-sum semantics. The comparison matches
+  buckets POST by `(creationTime, localId)` — the pair that survives
+  `GUID_RENAME` (bucketId does NOT: its guId segment is the appended directory
+  suffix). Hot-at-PRE buckets are excluded (their counts keep growing until
+  roll-hot) and NEW POST buckets are excluded (live ingestion lands in fresh
+  buckets) — so an index can stay live across the run without false FAILs. A
+  scoped PRE bucket missing at POST is a hard FAIL with identity detail; scoped
+  totals compare with strict equality. Pending-aware semantics unchanged.
+- **Parity view** re-implements the same scoped matching in SPL
+  (`ec_creationTime`/`ec_localId`/`ec_bucketState`; pre-v1.4.0 3-column rows fall
+  back to whole-index comparison via `coalesce`); `delta_show` = post−pre on the
+  matched subset. transforms: `br-extract-eventcount-row` gains optional
+  trailing groups — old rows still parse.
+
 ## 1.3.2 — 2026-12-21
 
 **All runtime files move into Splunk's own var tree — hardened-host fix.** The

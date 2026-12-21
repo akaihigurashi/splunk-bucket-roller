@@ -1,6 +1,6 @@
 <form version="1.1" label="bucket_roller — Parity">
   <label>bucket_roller — Parity</label>
-  <description>Eventcount parity proof: per-index PRE vs POST event counts from the latest run's dbinspect snapshots (bucket_roller:eventcount events in index=bucket_roller).</description>
+  <description>Eventcount parity proof, scoped to migrated buckets: per-index PRE vs POST event counts from the latest run's dbinspect snapshots (bucket_roller:eventcount events in index=bucket_roller). Buckets are matched by (creationTime, localId) — the identity that survives GUID_RENAME — so parity is sound on live indexes.</description>
 
   <!--
     RUN BOUNDARY (v1.3.2 fix): the table is scoped to the latest run — rows with
@@ -49,7 +49,7 @@
 
   <row>
     <panel>
-      <title>Per-index event counts — latest run (PRE vs POST)</title>
+      <title>Per-index event counts — latest run (PRE vs POST, scoped to migrated buckets)</title>
       <table>
         <search>
           <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount) earliest=-30d@d
@@ -61,21 +61,33 @@
 | eventstats max(eval(if(side=="PRE",hdr_time,null()))) as pre_hdr, max(eval(if(side=="POST",hdr_time,null()))) as post_hdr
 | eval keep=case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0)
 | where keep=1
-| eval n=tonumber(ec_eventCount)
-| eval pre=if(side=="PRE" AND isnotnull(n),n,null())
-| eval post=if(side=="POST" AND isnotnull(n),n,null())
-| stats sum(pre) as pre_total, sum(post) as post_total by ec_index
 | where ec_index!="PENDING" AND ec_index!="TOTAL" AND isnotnull(ec_index)
-| eval comparable=if(isnotnull(pre_total) AND isnotnull(post_total),1,0)
-| eval verdict=case(comparable=0,"PENDING",pre_total=post_total,"PASS",true(),"FAIL")
-| eval delta=if(comparable=1,post_total-pre_total,null())
-| eval pre_show=if(isnull(pre_total),"—",tostring(pre_total))
-| eval post_show=if(isnull(post_total),"—",tostring(post_total))
+| eval n=tonumber(ec_eventCount)
+| eval is_hot=if(ec_bucketState=="hot" OR ec_bucketState=="active",1,0)
+| eval key=ec_index."|".coalesce(ec_creationTime,"-")."|".coalesce(ec_localId,"-")
+| stats sum(eval(if(side=="PRE" AND is_hot=0,n,null()))) as pre_n,
+        sum(eval(if(side=="POST",n,null()))) as post_n,
+        max(eval(if(isnull(n),1,0))) as has_null,
+        max(eval(if(side=="PRE",1,0))) as has_pre,
+        max(eval(if(side=="POST",1,0))) as has_post
+  by ec_index, key
+| eval scoped=if(isnotnull(pre_n),1,0)
+| eval matched=if(scoped=1 AND isnotnull(post_n),1,0)
+| stats sum(eval(if(scoped=1,pre_n,0))) as pre_total,
+        sum(eval(if(matched=1,post_n,0))) as post_total,
+        sum(eval(if(scoped=1 AND isnull(post_n),1,0))) as pre_missing,
+        max(has_null) as any_null, max(has_pre) as has_pre
+  by ec_index
+| eval verdict=case(any_null=1,"PENDING",has_pre=0,"PENDING",pre_missing&gt;0,"FAIL",pre_total=post_total,"PASS",true(),"FAIL")
+| eval comparable=if(verdict="PASS" OR verdict="FAIL",1,0)
+| eval delta=if(comparable=1 AND pre_missing=0,post_total-pre_total,null())
+| eval pre_show=if(verdict="PENDING","—",tostring(pre_total))
+| eval post_show=if(verdict="PENDING","—",tostring(post_total))
 | eval delta_show=if(isnull(delta),"—",tostring(delta))
 | eval sort_key=1, index_label=ec_index
-| appendpipe [ stats count as c, sum(comparable) as comp_n, sum(eval(if(comparable=1,pre_total,0))) as comp_pre, sum(eval(if(comparable=1,post_total,0))) as comp_post
+| appendpipe [ stats count as c, sum(comparable) as comp_n, sum(eval(if(verdict="FAIL",1,0))) as fail_n, sum(eval(if(comparable=1,pre_total,0))) as comp_pre, sum(eval(if(comparable=1,post_total,0))) as comp_post
               | eval any_pending=if(comp_n&lt;c,"yes","no")
-              | eval g_verdict=case(c=0,"NO DATA",comp_n=0,"PENDING",comp_pre=comp_post,if(any_pending="yes","PASS (partial)","PASS"),true(),"FAIL")
+              | eval g_verdict=case(c=0,"NO DATA",comp_n=0,"PENDING",fail_n&gt;0,"FAIL",comp_pre=comp_post,if(any_pending="yes","PASS (partial)","PASS"),true(),"FAIL")
               | eval g_pre=tostring(comp_pre), g_post=tostring(comp_post), g_delta=tostring(comp_post-comp_pre)
               | eval index_label="GRAND TOTAL", pre_show=g_pre, post_show=g_post, delta_show=g_delta, verdict=g_verdict, sort_key=999
               | fields index_label pre_show post_show delta_show verdict sort_key ]
@@ -99,7 +111,7 @@
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest snapshot window. A --verify-only run produces no eventcount snapshots, so this view shows NO DATA until the next migration run. No table rows yet? Run bucket_roller/bin/bucket_roller.sh as root on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
+          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. Parity is SCOPED to migrated buckets (v1.4.0): only buckets that were closed (warm/cold) at PRE time are compared, matched POST by (creationTime, localId) — the pair that survives GUID_RENAME, unlike bucketId. Hot-at-PRE buckets are excluded (their counts keep growing until roll-hot) and new POST buckets are excluded (live ingestion lands in fresh buckets), so the comparison is sound while an index is live. A scoped PRE bucket missing at POST is a hard FAIL (detail in the tool's console/audit). PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest snapshot window. A --verify-only run produces no eventcount snapshots, so this view shows NO DATA until the next migration run. No table rows yet? Run bucket_roller/bin/bucket_roller.sh as root on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
             <span>bucket_roller app v1.4.0 · information security from the Swiss Alps</span>

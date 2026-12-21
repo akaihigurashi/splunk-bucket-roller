@@ -1102,16 +1102,35 @@ rest_csv() {
 }
 
 # take_eventcount_snapshot LABEL OUTFILE
-# Writes per-bucket eventCount rows (index<TAB>bucketId<TAB>eventCount) plus a
-# TOTAL line. Without credentials: PENDING rows, never a crash.
+# Writes per-bucket rows plus a TOTAL line. Without credentials: PENDING rows,
+# never a crash.
+# Row format (tab-delimited), v1.4.0 ADDITIVE extension of the v1.3.x layout:
+#   index<TAB>bucketId<TAB>eventCount            (first three columns UNCHANGED)
+#   ... <TAB>creationTime<TAB>localId<TAB>bucketState   (new in v1.4.0)
+# TOTAL row keeps its full-sum semantics; PENDING rows pad the new columns.
+#
+# v1.4.0 (Item C) — per-bucket identity for SCOPED parity. Empirical evidence
+# (live p1, Splunk 9.4.16, dbinspect via REST):
+#   - bucketId = <index>~<localId>~<guId>. The guId segment is the bucket
+#     directory's GUID suffix, which append_guid_to_buckets CHANGES (it renames
+#     db_*/rb_*/tb_* by appending _<guid>) — so bucketId is NOT stable across a
+#     run, and (creationTime, localId) is the stable pair instead.
+#   - localId = the 3rd numeric component of the bucket directory name
+#     (db_<end>_<start>_<localId>[_<guid>]; p1 orders end-then-start) and equals
+#     bucketId's 2nd segment — extracted here via bucketId (API-level field,
+#     prefix-agnostic: db_/rb_/tb_/hot_v1_ all agree).
+#   - creationTime = dbinspect startEpoch (authoritative; the directory name
+#     carries it too but with end/start ordering that varies by prefix).
+#   - state: hot|warm|cold. Hot buckets keep ingesting until roll-hot, so the
+#     comparison (and the parity view) scopes them OUT.
 take_eventcount_snapshot() {
     local label="$1" outfile="$2"
-    local idx spl out rc grand idx_sum
+    local idx spl out rc grand idx_sum scoped_grand scoped_n
     local -a pending_idx=()
 
     {
         printf '# bucket_roller %s eventcount snapshot v%s %s\n' "$label" "$VERSION" "$(date -Iseconds)"
-        printf '# index\tbucketId\teventCount\n'
+        printf '# index\tbucketId\teventCount\tcreationTime\tlocalId\tbucketState\n'
     } > "$outfile"
     # All later writes are appends (mode preserved), so one chmod covers the file.
     make_readable "$outfile"
@@ -1119,108 +1138,168 @@ take_eventcount_snapshot() {
     if [[ -z "$MGMT_USER" || -z "$MGMT_PASS" ]]; then
         {
             printf '# PENDING: no credentials — set SPLUNK_MGMT_USER/SPLUNK_MGMT_PASS or use --mgmt-user/--mgmt-pass\n'
-            printf 'PENDING\t-\t-\n'
+            printf 'PENDING\t-\t-\t-\t-\t-\n'
         } >> "$outfile"
         audit SNAPSHOT "$label" "PENDING no-credentials"
         return 2
     fi
 
-    grand=0
+    grand=0; scoped_grand=0; scoped_n=0
     for idx in "${selected_indexes[@]}"; do
-        spl="| dbinspect index=${idx} | stats sum(eventCount) as eventCount by bucketId"
+        # One dbinspect per index; localId extracted from bucketId's 2nd segment
+        # (see function header). CSV columns: bucketId,startEpoch,local,eventCount,state
+        spl="| dbinspect index=${idx} | eval local=replace(bucketId,\"^[^~]+~([0-9]+)~.*\",\"\\\\1\") | table bucketId,startEpoch,local,eventCount,state"
         out=$(rest_csv "$spl" "$MGMT_HOST" "$MGMT_PORT" "$MGMT_USER" "$MGMT_PASS")
         rc=$?
         if [[ $rc -ne 0 || -z "$out" ]]; then
             echo -e "${YELLOW}eventcount ${label}: dbinspect query failed for index ${BOLD}${idx}${NC}${YELLOW} — recording PENDING${NC}"
-            printf '%s\tPENDING\t-\n' "$idx" >> "$outfile"
+            printf '%s\tPENDING\t-\t-\t-\t-\n' "$idx" >> "$outfile"
             pending_idx+=("$idx")
             audit SNAPSHOT "$label" "index=$idx PENDING query-failed"
             continue
         fi
+        # The awk below emits per-bucket rows plus a trailing TOTAL_IDX marker;
+        # split them: rows into the file, sums into the totals. Scoped sums skip
+        # hot/active buckets (their counts are still in flux until roll-hot).
         idx_sum=$(printf '%s\n' "$out" | awk -F, -v idx_var="$idx" 'NR>1 {
-            gsub(/"/, "", $1); gsub(/"/, "", $2)
-            if ($2 ~ /^[0-9]+$/) { printf "%s\t%s\t%s\n", idx_var, $1, $2; s += $2 }
-        } END { printf "TOTAL_IDX\t%d\n", s+0 }')
-        # The awk above emits per-bucket rows plus a trailing TOTAL_IDX marker;
-        # split them: rows into the file, sum into grand total.
+            gsub(/"/, "", $1); gsub(/"/, "", $2); gsub(/"/, "", $3); gsub(/"/, "", $4); gsub(/"/, "", $5)
+            if ($4 ~ /^[0-9]+$/) {
+                printf "%s\t%s\t%s\t%s\t%s\t%s\n", idx_var, $1, $4, $2, $3, $5
+                s += $4
+                if ($5 != "hot" && $5 != "active") { sc += $4; sn++ }
+            }
+        } END { printf "TOTAL_IDX\t%d\t%d\t%d\n", s+0, sc+0, sn+0 }')
         printf '%s\n' "$idx_sum" | grep -v '^TOTAL_IDX' >> "$outfile"
-        grand=$((grand + $(printf '%s\n' "$idx_sum" | sed -n 's/^TOTAL_IDX\t//p')))
+        grand=$((grand + $(printf '%s\n' "$idx_sum" | sed -n 's/^TOTAL_IDX\t\([0-9]*\)\t.*/\1/p')))
+        scoped_grand=$((scoped_grand + $(printf '%s\n' "$idx_sum" | sed -n 's/^TOTAL_IDX\t[0-9]*\t\([0-9]*\)\t.*/\1/p')))
+        scoped_n=$((scoped_n + $(printf '%s\n' "$idx_sum" | sed -n 's/^TOTAL_IDX\t[0-9]*\t[0-9]*\t\([0-9]*\)/\1/p')))
     done
 
-    printf 'TOTAL\t-\t%d\n' "$grand" >> "$outfile"
-    audit SNAPSHOT "$label" "indexes=${#selected_indexes[@]} total=$grand pending=${#pending_idx[@]}"
+    printf 'TOTAL\t-\t%d\t-\t-\t-\n' "$grand" >> "$outfile"
+    audit SNAPSHOT "$label" "indexes=${#selected_indexes[@]} total=$grand scoped=$scoped_grand scoped_buckets=$scoped_n pending=${#pending_idx[@]}"
     return 0
 }
 
 # compare_eventcount_snapshots -> sets PARITY_FAIL=1 on a TRUE mismatch; sets
 # PARITY_PENDING=1 when the comparison is partial (some index PENDING).
 # Console summary + audit entries.
-# Pending-awareness: a failed dbinspect query silently drops that index's events
-# from one side's TOTAL line, so whenever ANY index is PENDING on either side the
+#
+# v1.4.0 (Item C) — SCOPED parity, sound on live indexes: the comparison is
+# restricted to buckets that existed (closed) at PRE time, matched POST by
+# (creationTime, localId):
+#   - scope EXCLUDES hot/active-at-PRE buckets: they keep ingesting until
+#     roll-hot, so a PRE-vs-POST count difference there is expected growth,
+#     not loss (lab evidence: hot_v1_* dirs carry live eventCounts).
+#   - NEW POST buckets (no PRE counterpart) are excluded — incoming events land
+#     in fresh buckets between the two snapshots; that is what makes parity
+#     sound while the index is live.
+#   - a scoped PRE bucket MISSING at POST is a hard FAIL with detail (the
+#     migration must never drop a bucket); count mismatches are FAIL too
+#     (strict equality on the scoped totals).
+#   - bucketId is deliberately NOT the match key: GUID_RENAME rewrites it
+#     (guId segment); (creationTime, localId) survives every rename/move.
+#
+# Pending-awareness (unchanged): a failed dbinspect query silently drops that
+# index's events from one side's snapshot, so whenever ANY index is PENDING the
 # grand comparison is restricted to indexes present-and-numeric on BOTH sides.
 # If no index remains comparable, parity is reported PENDING (not FAIL).
 compare_eventcount_snapshots() {
     local pre_file="$PRE_TSV" post_file="$POST_TSV"
-    local mismatch=0 grand_pre grand_post per_index idx p q
+    local mismatch=0
     local any_pending=0 pending_n=0 comp_n=0 comp_pre=0 comp_post=0
+    local g_pre=0 g_post=0
+    local per_index idx p q missn missdetail buckets
 
-    echo -e "${CYAN}Comparing eventcount snapshots (pre vs post)...${NC}"
+    echo -e "${CYAN}Comparing eventcount snapshots (pre vs post — scoped to migrated buckets)...${NC}"
 
-    # Per-index view from both snapshot files. Numeric rows are summed per side;
-    # PENDING rows (query failed / no data) mark the index non-comparable.
+    # Per-index view from both snapshot files. For every index: the scoped PRE
+    # total, the POST total of buckets MATCHED by (creationTime, localId), the
+    # count of scoped PRE buckets missing at POST, the scoped bucket count, and
+    # the missing-bucket identity detail LAST (empty detail must not collapse
+    # fields under IFS=tab read). PENDING rows (query failed / no data) mark
+    # the index non-comparable. Output columns:
+    #   idx<TAB>pre<TAB>post<TAB>missing_n<TAB>scoped_buckets<TAB>missing_detail
     per_index=$(awk -F'\t' '
         FNR == 1 { fi++ }
         $1 != "index" && $1 != "PENDING" && $1 !~ /^#/ && $1 != "TOTAL" {
-            if ($3 ~ /^[0-9]+$/) {
-                if (fi == 1) pre[$1] += $3; else post[$1] += $3
-            } else if ($2 == "PENDING" || $3 == "-") {
-                pend[$1] = 1
+            if ($2 == "PENDING" || $3 == "-") { pend[$1] = 1; next }
+            if ($3 !~ /^[0-9]+$/) next
+            if (NF >= 6) {
+                if ($4 !~ /^[0-9]+$/ || $5 !~ /^[0-9]+$/) next
+                ct = $4; lc = $5; st = $6
+            } else if ($4 == "" && $5 == "") {
+                ct = "-"; lc = "-"; st = ""   # pre-v1.4.0 3-column row: per-index identity
+            } else {
+                next
+            }
+            key = $1 "|" ct "|" lc
+            idxs[$1] = 1
+            if (fi == 1) {
+                if (st != "hot" && st != "active") {
+                    pre_s[key] += $3; pre_sc[$1] += $3; pre_n[$1]++
+                }
+            } else {
+                post_s[key] += $3
             }
         }
         END {
-            for (i in pre) idxs[i] = 1
-            for (i in post) idxs[i] = 1
             for (i in pend) idxs[i] = 1
             n = 0
             for (i in idxs) list[++n] = i
             for (a = 1; a <= n; a++) for (b = a + 1; b <= n; b++) if (list[a] > list[b]) { t = list[a]; list[a] = list[b]; list[b] = t }
             for (a = 1; a <= n; a++) {
                 i = list[a]
-                if ((i in pre) && (i in post)) printf "%s\t%d\t%d\n", i, pre[i], post[i]
-                else printf "%s\t%s\t%s\n", i, (i in pre) ? pre[i] : "-", (i in post) ? post[i] : "-"
+                if (i in pend) { printf "%s\tPENDING\t-\t-\t-\t-\n", i; continue }
+                sc_pre = (i in pre_sc) ? pre_sc[i] : 0
+                sc_post = 0; missn = 0; miss = ""
+                for (k in pre_s) {
+                    split(k, ka, "|")
+                    if (ka[1] != i) continue
+                    if (k in post_s) sc_post += post_s[k]
+                    else {
+                        missn++
+                        if (missn <= 5) miss = miss (miss == "" ? "" : ", ") ka[2] "/" ka[3]
+                    }
+                }
+                if (missn > 5) miss = miss ", ...+" (missn - 5) " more"
+                printf "%s\t%d\t%d\t%d\t%d\t%s\n", i, sc_pre, sc_post, missn, (i in pre_n) ? pre_n[i] : 0, miss
             }
         }
     ' "$pre_file" "$post_file")
 
-    grand_pre=$(awk -F'\t' '$1 == "TOTAL" && $3 ~ /^[0-9]+$/ {print $3; exit}' "$pre_file")
-    grand_post=$(awk -F'\t' '$1 == "TOTAL" && $3 ~ /^[0-9]+$/ {print $3; exit}' "$post_file")
-
     echo "=============================================="
-    printf "%-24s %14s %15s  %s\n" "INDEX" "PRE" "POST" "RESULT"
-    while IFS=$'\t' read -r idx p q; do
+    printf "%-24s %14s %15s  %s\n" "INDEX" "PRE (scoped)" "POST (matched)" "RESULT"
+    while IFS=$'\t' read -r idx p q missn buckets missdetail; do
         [[ -z "$idx" ]] && continue
-        if [[ "$p" == "-" || "$q" == "-" ]]; then
+        if [[ "$p" == "PENDING" ]]; then
             any_pending=1
             pending_n=$((pending_n + 1))
-            printf "%-24s %14s %15s  ${YELLOW}%s${NC}\n" "$idx" "$p" "$q" "PENDING"
-            audit PARITY "$idx" "PRE=$p POST=$q PENDING"
+            printf "%-24s %14s %15s  ${YELLOW}%s${NC}\n" "$idx" "-" "-" "PENDING"
+            audit PARITY "$idx" "PRE=- POST=- PENDING"
             continue
         fi
-        if [[ "$p" == "$q" ]]; then
+        g_pre=$((g_pre + p))
+        g_post=$((g_post + q))
+        if [[ "$missn" -gt 0 ]]; then
+            printf "%-24s %14s %15s  ${RED}%s${NC}\n" "$idx" "$p" "$q" "FAIL (missing $missn)"
+            echo -e "  ${RED}scoped PRE bucket(s) missing at POST (creationTime/localId):${NC} $missdetail"
+            audit PARITY "$idx" "PRE=$p POST=$q FAIL missing=$missn detail=$missdetail"
+            mismatch=1
+        elif [[ "$p" == "$q" ]]; then
             printf "%-24s %14s %15s  ${GREEN}%s${NC}\n" "$idx" "$p" "$q" "PASS"
-            audit PARITY "$idx" "PRE=$p POST=$q PASS"
+            audit PARITY "$idx" "PRE=$p POST=$q PASS buckets=$buckets"
         else
             printf "%-24s %14s %15s  ${RED}%s${NC}\n" "$idx" "$p" "$q" "FAIL"
-            audit PARITY "$idx" "PRE=$p POST=$q FAIL"
+            audit PARITY "$idx" "PRE=$p POST=$q FAIL delta=$((q - p))"
             mismatch=1
         fi
     done <<< "$per_index"
 
     if [[ $any_pending -eq 1 ]]; then
         # PENDING on at least one side: compare only indexes numeric on BOTH sides.
-        while IFS=$'\t' read -r idx p q; do
+        while IFS=$'\t' read -r idx p q _rest; do
             [[ -z "$idx" ]] && continue
-            [[ "$p" == "-" || "$q" == "-" ]] && continue
+            [[ "$p" == "PENDING" || "$q" == "PENDING" ]] && continue
             comp_n=$((comp_n + 1))
             comp_pre=$((comp_pre + p))
             comp_post=$((comp_post + q))
@@ -1228,7 +1307,7 @@ compare_eventcount_snapshots() {
         if [[ $comp_n -eq 0 ]]; then
             # Nothing comparable left — parity is PENDING, never FAIL.
             printf "%-24s %14s %15s  ${YELLOW}%s${NC}\n" "GRAND TOTAL" "-" "-" "PENDING (no comparable indexes)"
-            audit PARITY TOTAL "PRE=${grand_pre:-?} POST=${grand_post:-?} PENDING no-comparable-indexes pending=$pending_n"
+            audit PARITY TOTAL "PRE=- POST=- PENDING no-comparable-indexes pending=$pending_n"
             PARITY_PENDING=1
         elif [[ $comp_pre -eq $comp_post ]]; then
             printf "%-24s %14s %15s  ${GREEN}%s${NC}\n" "GRAND TOTAL (partial)" "$comp_pre" "$comp_post" "PASS"
@@ -1239,11 +1318,11 @@ compare_eventcount_snapshots() {
             audit PARITY TOTAL "PARTIAL comparable=$comp_n pending=$pending_n PRE=$comp_pre POST=$comp_post FAIL"
             mismatch=1
         fi
-    elif [[ -n "$grand_pre" && -n "$grand_post" ]]; then
-        if [[ "$grand_pre" == "$grand_post" ]]; then
-            printf "%-24s %14s %15s  ${GREEN}%s${NC}\n" "GRAND TOTAL" "$grand_pre" "$grand_post" "PASS"
+    else
+        if [[ "$g_pre" == "$g_post" ]]; then
+            printf "%-24s %14s %15s  ${GREEN}%s${NC}\n" "GRAND TOTAL (scoped)" "$g_pre" "$g_post" "PASS"
         else
-            printf "%-24s %14s %15s  ${RED}%s${NC}\n" "GRAND TOTAL" "$grand_pre" "$grand_post" "FAIL"
+            printf "%-24s %14s %15s  ${RED}%s${NC}\n" "GRAND TOTAL (scoped)" "$g_pre" "$g_post" "FAIL"
             mismatch=1
         fi
     fi
@@ -1251,12 +1330,12 @@ compare_eventcount_snapshots() {
 
     if [[ $mismatch -eq 1 ]]; then
         PARITY_FAIL=1
-        echo -e "${RED}${BOLD}EVENTCOUNT PARITY: FAIL${NC} — pre/post totals differ. Report files: $pre_file, $post_file"
+        echo -e "${RED}${BOLD}EVENTCOUNT PARITY: FAIL${NC} — scoped pre/post totals differ (or buckets went missing). Report files: $pre_file, $post_file"
     elif [[ $PARITY_PENDING -eq 1 ]]; then
         echo -e "${YELLOW}${BOLD}EVENTCOUNT PARITY: PENDING${NC} — $pending_n index(es) not comparable (query failure); grand comparison restricted to comparable indexes. Report files: $pre_file, $post_file"
     else
-        audit PARITY TOTAL "PRE=$grand_pre POST=$grand_post PASS"
-        echo -e "${GREEN}${BOLD}EVENTCOUNT PARITY: PASS${NC} — grand total ${grand_pre:-?} events preserved."
+        audit PARITY TOTAL "PRE=$g_pre POST=$g_post PASS"
+        echo -e "${GREEN}${BOLD}EVENTCOUNT PARITY: PASS${NC} — scoped grand total ${g_pre} events preserved across migrated buckets."
     fi
 }
 

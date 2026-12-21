@@ -15,7 +15,7 @@ On a standalone Splunk indexer, `bucket_roller.sh`:
 Version 1.0.0 adds, without changing that flow:
 
 - **Feature A — audit log**: one structured line per mutation in `$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_audit.log` (runtime dir; see "Hardened or custom-SPLUNK_HOME hosts").
-- **Feature B — eventcount parity**: dbinspect snapshots before shutdown and after restart; PASS/FAIL comparison; exit code 2 on mismatch (after everything else completed).
+- **Feature B — eventcount parity**: dbinspect snapshots before shutdown and after restart; **since v1.4.0 scoped to migrated buckets** (buckets matched by `(creationTime, localId)` — the identity that survives GUID rename — so parity is sound while an index stays live); PASS/FAIL comparison; exit code 2 on mismatch (after everything else completed).
 - **Feature C — replication proof**: verify every GUID bucket exists on ≥ 2 indexers via the cluster manager (`--verify` mode, plus an optional post-restart check during migration).
 
 ## Splunk app packaging (since v1.1.0)
@@ -189,9 +189,9 @@ line defines the boundary; TSV snapshots are scoped by their newest header per s
 
 | View | Shows |
 |---|---|
-| **Overview** (`bucket_roller_overview`) | Three verdict tiles for the latest run — MOVEMENTS (count of `COLD_TO_WARM` + `GUID_RENAME` audit events), PARITY (worst of the run's `PARITY` audit verdicts: PASS / PENDING / FAIL), REPLICATION (summary line: checked / pass / fail, or PENDING) — plus the latest-run table (start time, **tool version from the audit RUN line**, mode). |
+| **Overview** (`bucket_roller_overview`) | Three verdict tiles for the latest run — MOVEMENTS (count of `COLD_TO_WARM` + `GUID_RENAME` audit events), PARITY (worst of the run's `PARITY` audit verdicts: PASS / PENDING / FAIL), REPLICATION (summary line: checked / pass / fail, or PENDING) — every tile row-guaranteed (empty window renders an honest `NO DATA`, never a blank panel), plus a **Run summary** row (start/end + duration, mode, privilege posture, tool version, indexes, buckets moved, parity delta, replication, WARN+ERROR count) and the latest-run table (start time, **tool version from the audit RUN line**, mode). |
 | **Movements** (`bucket_roller_movements`) | Every bucket movement of the latest run (`audit_iso`, action, target_index, detail), filterable by action and index. |
-| **Parity** (`bucket_roller_parity`) | Per-index PRE vs POST event counts + delta + verdict from the latest run's `bucket_roller:eventcount` rows (`ec_*` fields; PRE/POST told apart by `source`; `row_type` TOTAL/PENDING handled). A pending-aware **GRAND TOTAL** row compares only indexes numeric on both sides — the tool's own semantics. |
+| **Parity** (`bucket_roller_parity`) | Per-index PRE vs POST event counts + delta + verdict from the latest run's `bucket_roller:eventcount` rows (`ec_*` fields; PRE/POST told apart by `source`; `row_type` TOTAL/PENDING handled). **Scoped to migrated buckets (v1.4.0)**: buckets are matched by `(ec_creationTime, ec_localId)`, hot-at-PRE and new POST buckets are excluded, so the delta is sound on live indexes; pre-v1.4.0 3-column rows fall back to whole-index comparison. A pending-aware **GRAND TOTAL** row compares only indexes numeric on both sides — the tool's own semantics. |
 | **Replication** (`bucket_roller_replication`) | Summary (checked / pass / fail from the `# summary` line, or the PENDING reason) + per-bucket `rp_verdict` table (index, guid, bucketId, hosts, host_list). |
 
 Design rules baked in:
@@ -458,7 +458,7 @@ Actions: `RUN` (first line of every run, carries `version=`), `MODE` (v1.4.0, un
 
 ### B — Eventcount parity (`bucket_roller_eventcount_pre.tsv` / `_post.tsv`)
 
-Per-index event counts are captured via dbinspect over the local management REST endpoint (default `https://localhost:8089`) **before** shutdown and again **after** Splunk is back up. Files contain `index<TAB>bucketId<TAB>eventCount` rows plus a `TOTAL` line. Per-index totals and the grand total are compared; a mismatch prints a loud FAIL and the script exits **2 after everything else completed** (all report files are still written). The grand-total comparison is pending-aware: if any index query failed (PENDING) on either side, the grand comparison is restricted to indexes present-and-numeric on both sides; if nothing remains comparable, parity is reported **PENDING** — never a spurious FAIL.
+Per-index event counts are captured via dbinspect over the local management REST endpoint (default `https://localhost:8089`) **before** shutdown and again **after** Splunk is back up. Files contain `index<TAB>bucketId<TAB>eventCount` rows plus a `TOTAL` line; since v1.4.0 each data row carries three additional columns — `creationTime<TAB>localId<TAB>bucketState` (additive; older rows still parse). **Comparison is scoped to migrated buckets**: buckets are matched POST by `(creationTime, localId)` — the pair that survives `GUID_RENAME` (bucketId does not: its guId segment is the appended directory suffix). Hot-at-PRE buckets are excluded (their counts keep growing until roll-hot) and new POST buckets are excluded (live ingestion lands in fresh buckets), so parity is sound while an index stays live. A scoped PRE bucket missing at POST is a hard FAIL with identity detail; scoped totals compare with strict equality; a mismatch prints a loud FAIL and the script exits **2 after everything else completed** (all report files are still written). The grand-total comparison is pending-aware: if any index query failed (PENDING) on either side, the grand comparison is restricted to indexes present-and-numeric on both sides; if nothing remains comparable, parity is reported **PENDING** — never a spurious FAIL.
 
 Requirements/quirks handled:
 - dbinspect must be scoped (`index=<idx>`) and searched all-time; the REST call passes `earliest_time=0` (REST searches default to all time anyway).
