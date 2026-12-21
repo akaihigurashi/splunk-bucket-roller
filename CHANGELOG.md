@@ -124,6 +124,15 @@ writes now lives in one directory under Splunk's own var tree:
   error (`ROLL_HOT_ERROR` … no-credentials) and the run continues — never a
   silent success. Audit action types and schema are unchanged; `splunk stop`
   / `splunk start` remain CLI calls (process control — they need no session).
+- **Parity and replication views now scope to the latest run via the audit
+  log's run boundary.** Both views used to keep every proof row ingested within
+  300 s of the newest TSV header — with two runs less than five minutes apart,
+  the earlier run's rows leaked into the latest run's window (parity totals
+  doubled; per-bucket replication verdicts listed twice). The views now take
+  the most recent RUN line in the audit log as the run boundary — the same
+  mechanism the Overview tiles already use — and keep only that run's rows.
+  With no run recorded in range, they fall back to the previous newest-header
+  window so older data still displays.
 
 ### Unchanged
 - **Environment overrides keep working exactly as before**: `BUCKET_ROLLER_LOG_DIR`,

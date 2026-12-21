@@ -2,6 +2,20 @@
   <label>bucket_roller — Replication</label>
   <description>Replication proof: every GUID bucket checked against the cluster manager via dbinspect — present on at least two indexers? (bucket_roller:replication events in index=bucket_roller).</description>
 
+  <!--
+    RUN BOUNDARY (v1.3.2 fix): both tables are scoped to the latest run — rows
+    with _time >= (epoch of the most recent RUN line in
+    sourcetype=bucket_roller:audit) - 120 (TOL). Ordering evidence
+    (bin/bucket_roller.sh): flock first, then the RUN audit line, then the
+    replication TSV — every row of the latest run was written AFTER the RUN
+    line, and TSV _time (ingestion time, pinned by props.conf TIME_PREFIX=^$)
+    is >= write time: all current-run rows pass for any TOL >= 0. TOL=120
+    absorbs ingestion/clock skew between the audit log and the TSV file (same
+    monitor dir — seconds-scale). Fallback: with no RUN line in range, the
+    previous newest-header lookback (-300 s) applies so data from before this
+    fix still displays.
+  -->
+
   <row>
     <panel>
       <html>
@@ -38,10 +52,14 @@
       <title>Summary — latest run</title>
       <table>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:replication earliest=-30d@d
+          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:replication) earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| search sourcetype=bucket_roller:replication
 | eval hdr_time=if(isnotnull(proof_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
-| where isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300
+| eval keep=case(isnotnull(run_epoch), _time &gt;= run_epoch - 120, isnotnull(latest_hdr), _time &gt;= latest_hdr - 300, true(), 0)
+| where keep=1
 | stats count as rows, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(rp_pending_reason) as pending_reason
 | eval state=case(rows=0,"NO DATA",isnotnull(checked),if(failed&gt;0,"FAIL","PASS"),isnotnull(pending_reason),"PENDING",true(),"UNKNOWN")
 | eval detail=case(rows=0,"No replication proof ingested yet. To produce one: run bucket_roller/bin/bucket_roller.sh as root on this indexer with --cm-host/--cm-user/--cm-pass (cluster manager), or re-run just the check with --verify.",isnotnull(pending_reason),"Cluster manager issue when the proof ran: "+pending_reason,true(),checked+" GUID buckets checked via the cluster manager.")
@@ -65,10 +83,14 @@
       <title>Per-bucket verdicts — latest run</title>
       <table>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:replication earliest=-30d@d
+          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:replication) earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| search sourcetype=bucket_roller:replication
 | eval hdr_time=if(isnotnull(proof_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
-| where isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300
+| eval keep=case(isnotnull(run_epoch), _time &gt;= run_epoch - 120, isnotnull(latest_hdr), _time &gt;= latest_hdr - 300, true(), 0)
+| where keep=1
 | eventstats latest(rp_pending_reason) as pend_reason
 | search rp_verdict=*
 | table rp_index rp_guid rp_bucketId rp_hosts rp_host_list rp_verdict
@@ -95,7 +117,7 @@
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows.</div>
+          <div class="br-muted">A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest proof window.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
             <span>bucket_roller app v1.3.2 · information security from the Swiss Alps</span>

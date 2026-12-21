@@ -2,6 +2,20 @@
   <label>bucket_roller — Parity</label>
   <description>Eventcount parity proof: per-index PRE vs POST event counts from the latest run's dbinspect snapshots (bucket_roller:eventcount events in index=bucket_roller).</description>
 
+  <!--
+    RUN BOUNDARY (v1.3.2 fix): the table is scoped to the latest run — rows with
+    _time >= (epoch of the most recent RUN line in sourcetype=bucket_roller:audit)
+    - 120 (TOL). Ordering evidence (bin/bucket_roller.sh): flock is acquired
+    first, then the RUN audit line is written, and only afterwards the PRE / POST
+    snapshots and the replication TSV — so every row of the latest run was
+    written AFTER the RUN line, and TSV _time (ingestion time, pinned by
+    props.conf TIME_PREFIX=^$) is >= write time: all current-run rows pass for
+    any TOL >= 0. TOL=120 absorbs ingestion/clock skew between the audit log and
+    the TSV files (same monitor dir — seconds-scale). Fallback: with no RUN line
+    in range, the previous newest-header lookback (-300 s) applies so data from
+    before this fix still displays.
+  -->
+
   <row>
     <panel>
       <html>
@@ -38,11 +52,15 @@
       <title>Per-index event counts — latest run (PRE vs POST)</title>
       <table>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:eventcount earliest=-30d@d
+          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount) earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| search sourcetype=bucket_roller:eventcount
 | eval side=if(match(source,"_pre\.tsv$"),"PRE","POST")
 | eval hdr_time=if(isnotnull(snapshot_ts),_time,null())
 | eventstats max(eval(if(side=="PRE",hdr_time,null()))) as pre_hdr, max(eval(if(side=="POST",hdr_time,null()))) as post_hdr
-| where (side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300) OR (side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300)
+| eval keep=case(isnotnull(run_epoch), _time &gt;= run_epoch - 120, side=="PRE" AND isnotnull(pre_hdr), _time &gt;= pre_hdr - 300, side=="POST" AND isnotnull(post_hdr), _time &gt;= post_hdr - 300, true(), 0)
+| where keep=1
 | eval n=tonumber(ec_eventCount)
 | eval pre=if(side=="PRE" AND isnotnull(n),n,null())
 | eval post=if(side=="POST" AND isnotnull(n),n,null())
@@ -81,7 +99,7 @@
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. No table rows yet? Run bucket_roller/bin/bucket_roller.sh as root on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
+          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest snapshot window. No table rows yet? Run bucket_roller/bin/bucket_roller.sh as root on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
             <span>bucket_roller app v1.3.2 · information security from the Swiss Alps</span>
