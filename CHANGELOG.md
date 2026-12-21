@@ -139,6 +139,10 @@ writes now lives in one directory under Splunk's own var tree:
   plain text and carries the version); audit write failures are surfaced as a
   named warning in the main log and console instead of staying silent — the run
   itself is never affected by an audit-append failure.
+- **Platform logo probe resolves cleanly.** The Splunk platform optionally probes a
+  legacy asset path (`/static/app/bucket_roller/appLogo.png`); that file is now shipped
+  as an exact copy of the app icon, so the optional probe resolves instead of returning
+  404 — the browser console stays clean. The tile image itself is unchanged.
 
 ### Unchanged
 - **Environment overrides keep working exactly as before**: `BUCKET_ROLLER_LOG_DIR`,
