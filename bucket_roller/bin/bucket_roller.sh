@@ -36,7 +36,11 @@
 # non-GUID bucket dirs inside <idx>/thaweddb/ are audited as a THAWEDDB_NOTE
 # WARN (index + count + paths) — thaweddb is Splunk's restore path and is
 # NEVER renamed/moved by this tool; detection only, silent when nothing is
-# found.
+# found. v1.4.0 rename-guard fix: append_guid_to_buckets skips ANY bucket dir
+# whose name already contains a valid GUID (post-join, clustered buckets carry
+# their own FOREIGN GUID — appending the instance GUID to them was
+# double-GUID corruption); skips summarize as ONE additive GUID_SKIP audit
+# row per index (shared bucket_name_has_guid() detection).
 # See README "Running without root (customer mode)".
 #
 # See README.md for usage, flags, environment variables and report file locations.
@@ -767,6 +771,22 @@ get_guid() {
     grep -E '^[[:space:]]*guid[[:space:]]*=' "$SPLUNK_HOME/etc/instance.cfg" | awk -F= '{print $2}' | tr -d '[:space:]'
 }
 
+# bucket_name_has_guid NAME — rc 0 when NAME contains a valid GUID ANYWHERE.
+# Single source of truth for legacy detection, shared by the list functions
+# below and the rename loop in append_guid_to_buckets (v1.4.0 rename-guard
+# fix). Regex = the exact one list_nonclustered_indexes has always used
+# inline: [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-
+# [0-9A-Fa-f]{12} (grep -E — same engine as the original inline check).
+# Post-join semantics: a LEGACY bucket dir carries NO GUID anywhere in its
+# name; CLUSTERED buckets always carry one (their own foreign GUID or the
+# instance GUID) — so "contains a GUID" is exactly the skip test that
+# protects foreign-GUID cluster buckets from rename. Idempotency: a bucket
+# this tool renames ends with the instance GUID -> contains a GUID -> is
+# skipped on every re-run.
+bucket_name_has_guid() {
+    printf '%s' "$1" | grep -Eq '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'
+}
+
 # List indexes where at least one bucket in db/ does NOT have a GUID
 
 list_nonclustered_indexes() {
@@ -783,14 +803,11 @@ list_nonclustered_indexes() {
             bucket_name=$(basename "$bucket")
             case "$bucket_name" in
                 db_*|rb_*|tb_*)
-                    # Print the actual command with variables expanded
-                    #echo "DEBUG: echo \"$bucket_name\" | grep -Eq '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'"
-                    # Check for any valid GUID anywhere in the name
-                    if echo "$bucket_name" | grep -Eqv '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'; then
+                    # Legacy = no valid GUID anywhere in the dir name (shared
+                    # helper — same regex as before, now one source of truth).
+                    if ! bucket_name_has_guid "$bucket_name"; then
                         found=1
                         break
-                    else
-                        :
                     fi
                     ;;
             esac
@@ -815,14 +832,11 @@ list_nonclustered_indexes_cold() {
             bucket_name=$(basename "$bucket")
             case "$bucket_name" in
                 db_*|rb_*|tb_*)
-                    # Print the actual command with variables expanded
-                    #echo "DEBUG: echo \"$bucket_name\" | grep -Eq '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'"
-                    # Check for any valid GUID anywhere in the name
-                    if echo "$bucket_name" | grep -Eqv '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'; then
+                    # Legacy = no valid GUID anywhere in the dir name (shared
+                    # helper — same regex as before, now one source of truth).
+                    if ! bucket_name_has_guid "$bucket_name"; then
                         found=1
                         break
-                    else
-                        :
                     fi
                     ;;
             esac
@@ -916,30 +930,48 @@ roll_hot_buckets() {
 
 
 # Append GUID to buckets
+# v1.4.0 rename-guard fix (post-join data-corruption bug): the skip test used
+# to be "name does NOT end with _<instance-guid>" — a new CLUSTER bucket (dir
+# name carrying its OWN foreign GUID, e.g. rb_..._486EDD01-... after the
+# indexer joined a cluster) did not match that test, so the instance GUID got
+# APPENDED to it: double-GUID corruption. The skip test is now "name CONTAINS
+# a valid GUID anywhere" (bucket_name_has_guid — the same detection the list
+# functions use; clustered buckets always carry one). Idempotency preserved:
+# a bucket this loop renames ends with the instance GUID -> contains a GUID
+# -> skipped on every re-run. Skips stay quiet per bucket: at most ONE
+# additive summary audit row per index (GUID_SKIP, with the count) — never
+# per-bucket spam. Existing audit shapes (GUID_RENAME / GUID_RENAME_ERROR)
+# are byte-identical.
 append_guid_to_buckets() {
     local index="$1"
     local guid="$2"
     local idx_path="$SPLUNK_DB/$index/db"
     local rc
+    local skipped=0
     shopt -s nullglob
     for bucket in "$idx_path"/*; do
         [[ ! -d "$bucket" ]] && continue
-        bucket_name=$(basename "$bucket")   
+        bucket_name=$(basename "$bucket")
         # Only operate on db_*, rb_*, tb_* (not hot buckets)
         if [[ "$bucket_name" == db_* || "$bucket_name" == rb_* || "$bucket_name" == tb_* ]]; then
-            # Only append if the name does NOT already end with _<guid>
-            if [[ ! "$bucket_name" =~ _$guid$ ]]; then
-                if mv "$bucket" "${bucket}_$guid"; then
-                    audit GUID_RENAME "$index" "$bucket_name -> ${bucket_name}_$guid"
-                else
-                    rc=$?
-                    log ERROR "rename FAILED: $idx_path/$bucket_name -> ${bucket_name}_$guid (rc=$rc)"
-                    audit GUID_RENAME_ERROR "$index" "mv FAILED: $bucket_name -> ${bucket_name}_$guid rc=$rc"
-                fi
+            # Skip anything that already carries a valid GUID ANYWHERE in the
+            # name (clustered / foreign-GUID buckets — never append; this is
+            # also what makes re-runs idempotent).
+            if bucket_name_has_guid "$bucket_name"; then
+                skipped=$((skipped + 1))
+            elif mv "$bucket" "${bucket}_$guid"; then
+                audit GUID_RENAME "$index" "$bucket_name -> ${bucket_name}_$guid"
+            else
+                rc=$?
+                log ERROR "rename FAILED: $idx_path/$bucket_name -> ${bucket_name}_$guid (rc=$rc)"
+                audit GUID_RENAME_ERROR "$index" "mv FAILED: $bucket_name -> ${bucket_name}_$guid rc=$rc"
             fi
         fi
     done
     shopt -u nullglob
+    if [[ $skipped -gt 0 ]]; then
+        audit GUID_SKIP "$index" "skipped=$skipped bucket dir(s) already carry a GUID (clustered/foreign) — left untouched"
+    fi
 }
 
 # Detection-only thaweddb disclosure (v1.4.0 item D). <index>/thaweddb/ is
