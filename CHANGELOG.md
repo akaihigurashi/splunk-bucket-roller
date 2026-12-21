@@ -166,6 +166,15 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
   optional since v1.4.0). **m7/n1 — comment sync**: nav header comment
   v1.3.2 → v1.4.0; `commands.conf` no longer claims the CSC elevates via
   sudoers (sudo is gone from the launcher).
+- **BUG — UI-dispatched runs inherit splunkd's `LD_*` env** (p1 clicktest
+  2026-12-21): the CSC spawn passed splunkd's environ through to the script,
+  including `LD_LIBRARY_PATH=/opt/splunk/lib` (bundled old OpenLDAP libs) —
+  every system curl died at the dynamic linker (`liblber.so.2: version
+  OPENLDAP_2.200' not found`, rc=1), so rest_roll_hot errored, PRE/POST
+  dbinspect snapshots failed (parity degraded to PENDING) and the CM
+  reachability check false-"not reachable". `bucket_roller_start.py` now
+  strips every `LD_*` var before spawning. SSH/CLI-dispatched runs (clean
+  env) were unaffected.
 
 ## 1.3.2 — 2026-12-21
 

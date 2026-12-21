@@ -281,10 +281,19 @@ def main():
     # The script's own flock is the authority on overlapping starts — a race
     # lost here surfaces as a refusal in the launcher log, never two
     # concurrent runs.
+    # v1.4.0 (p1 clicktest 2026-12-21): splunkd's environ carries LD_LIBRARY_PATH
+    # pointing at /opt/splunk/lib (bundled old OpenLDAP libs) — inherited through
+    # this chain, every system curl in the script died at the dynamic linker
+    # ("liblber.so.2: version `OPENLDAP_2.200' not found" -> curl rc=1; parity/
+    # roll-hot/CM-check degraded). Sanitize ALL LD_* dynamic-linker vars out.
+    # (SSH/CLI-dispatched runs have a clean env and were unaffected.)
+    _spawn_env = {k: v for k, v in os.environ.items()
+                  if not k.startswith("LD_")}
     try:
         proc = subprocess.Popen(
             ["setsid", "nohup", SCRIPT,
              "--yes", "--indexes", ",".join(names)],
+            env=_spawn_env,
             stdin=subprocess.DEVNULL,
             stdout=log_fd,
             stderr=subprocess.STDOUT,
