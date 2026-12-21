@@ -1,0 +1,10 @@
+bucket_roller v1.4.0 UI-FEATURE clicktest (4cd8225) — p1 (172.20.20.92:8000) — 2026-12-21
+Pages swept (Playwright, admin login, post-deploy restart):
+  bucket_roller_movements -> Console: 1 errors, 0 warnings
+  bucket_roller_parity    -> Console: 1 errors, 0 warnings
+The single error on both = Splunk-platform noise (RecentlyViewedKO KV-store 503), v1.3.2 baseline class.
+ZERO bucket_roller-origin console errors. Sweep: CLEAN.
+VERIFIED RENDERING (shots 105-106):
+  movements: row 2026-12-21 14:01:52 | PARITY_DETAIL | br_fixtures | db_1797846536_1797846536_900504 eventcount=65 -> db_1797846536_1797846536_900504_0F42465D-3E96-4CEA-BC46-792FD80169F8 eventcount=65 verdict=MATCH (verbatim detail; GUID_RENAME 14:00:49 row adjacent)
+  parity: new panel "Per-bucket parity audit statement (latest run)" full row: Time 14:01:52 | br_fixtures | db_..._900504 | 65 | db_..._900504_0F42... | 65 | MATCH | verbatim detail
+Data source: already-indexed audit events (action=PARITY_DETAIL) — rendered WITHOUT re-ingestion or re-run, as designed.
