@@ -133,6 +133,12 @@ writes now lives in one directory under Splunk's own var tree:
   mechanism the Overview tiles already use — and keep only that run's rows.
   With no run recorded in range, they fall back to the previous newest-header
   window so older data still displays.
+- **Customer-facing polish.** End-of-run guidance now points at the app's own
+  index (`index=bucket_roller` and its sourcetypes) instead of a legacy foreign
+  index name; debug noise removed from the launcher log (the completion line is
+  plain text and carries the version); audit write failures are surfaced as a
+  named warning in the main log and console instead of staying silent — the run
+  itself is never affected by an audit-append failure.
 
 ### Unchanged
 - **Environment overrides keep working exactly as before**: `BUCKET_ROLLER_LOG_DIR`,

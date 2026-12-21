@@ -231,13 +231,24 @@ log() {
 
 # Audit one mutation: epoch|ISO-timestamp|ACTION|index|detail
 # The version travels in the RUN line written at startup.
+# v1.3.2 polish: an append failure is no longer silent — ONE named WARNING goes
+# to the main log + console (once per run: a migration audits hundreds of
+# mutations, so re-warning every failed call would be noise). Never fatal —
+# migration correctness first, honest visibility only. The startup writability
+# preflight (refusal before any mutation) is unchanged.
+AUDIT_WARNED=0
 audit() {
     local action="$1"
     local index="$2"
     local detail="${3:-}"
-    printf '%s|%s|%s|%s|%s\n' \
+    if ! printf '%s|%s|%s|%s|%s\n' \
         "$(date +%s)" "$(date -Iseconds)" "$action" "$index" "$detail" \
-        >> "$AUDIT_LOG" 2>/dev/null
+        >> "$AUDIT_LOG" 2>/dev/null; then
+        if [[ "$AUDIT_WARNED" -eq 0 ]]; then
+            AUDIT_WARNED=1
+            log WARNING "audit append failed ($AUDIT_LOG) — audit entries may be missing from here on; the migration itself is unaffected (this warning is emitted once per run)."
+        fi
+    fi
 }
 
 usage() {
@@ -729,9 +740,7 @@ roll_hot_buckets() {
     local rc
     selindex="$1"
     singlePath="$SPLUNK_DB/$index/db "
-    echo "singlepath variable: $singlePath"
     findIdxPath+=$singlePath
-    echo "findIdxPathvariable: $findIdxPath"
     if rest_roll_hot "$index"; then
         audit ROLL_HOT "$index" "REST POST /services/data/indexes/$index/roll-hot-buckets"
     else
@@ -837,12 +846,11 @@ print_legacy_count_and_monitor_cmd() {
     echo "TARGET=$total; BARLEN=20; while true; do COUNT=\$(sudo find $findIdxPath -maxdepth 1 -type d -name '*$guid' 2>/dev/null | wc -l); FILLED=\$(( COUNT * BARLEN / TARGET )); EMPTY=\$(( BARLEN - FILLED )); BAR=\"\$(printf '%0.s#' \$(seq 1 \$FILLED))\$(printf '%0.s-' \$(seq 1 \$EMPTY))\"; PERCENT=\$(( 100 * COUNT / TARGET )); printf \"\rReplicated: %d/%d [%s] %d%%\" \"\$COUNT\" \"\$TARGET\" \"\$BAR\" \"\$PERCENT\"; [ \"\$COUNT\" -ge \"\$TARGET\" ] && echo -e \"\nDone!\" && break; sleep 5; done"
     echo "=============================================="
     echo
-    echo "Alternatively run following SPL on the Searchhead-Cluster to track non-replicated buckets:"
+    echo "Alternatively run following SPL on the Searchhead-Cluster to review this run's proofs (all of them land in index=bucket_roller — sourcetypes bucket_roller:audit, bucket_roller:eventcount and bucket_roller:replication):"
     echo
     echo "=============================================="
-    echo "| dbinspect index=t_plx_tl"
-    echo "| stats dc(splunk_server) AS indexer_count values(splunk_server) AS indexers values(index) AS indexes values(path) AS paths BY bucketId"
-    echo "| where indexer_count = 2"
+    echo "index=bucket_roller sourcetype=bucket_roller:replication"
+    echo "| stats count by rp_guid rp_verdict"
     echo "=============================================="
 }
 
@@ -1173,8 +1181,9 @@ rc_query_rows() {
 # + audit entries EXACTLY ONCE per check from the RC_ROWS_* parallel arrays
 # (filled by rc_query_rows; the wait loop keeps the LAST poll's data). Audit
 # schema and action types UNCHANGED: per-bucket REPLICATION_CHECK rows, then
-# exactly one REPLICATION SUMMARY line. WAITED_S > 0 marks a waited in-run
-# check: the SUMMARY detail then names the bounded wait next to the counts.
+# exactly one REPLICATION SUMMARY line whose detail ALWAYS names the
+# waited/interval/attempts bookkeeping next to the counts (a fast first-poll
+# PASS reads waited=0s attempts=1 — correct and informative).
 write_replication_report() {
     local waited="${1:-0}" attempts="${2:-1}"
     local i n=${#RC_ROWS_IDX[@]}
@@ -1224,11 +1233,10 @@ write_replication_report() {
     {
         printf '# summary\tchecked=%d\tpass=%d\tfail=%d\n' "$RC_REPORT_TOTAL" "$RC_REPORT_PASS" "$RC_REPORT_FAIL"
     } >> "$REPLICATION_TSV"
-    if [[ "$waited" -gt 0 ]]; then
-        audit REPLICATION SUMMARY "checked=$RC_REPORT_TOTAL pass=$RC_REPORT_PASS fail=$RC_REPORT_FAIL waited=${waited}s interval=${REPL_WAIT_INTERVAL}s attempts=$attempts"
-    else
-        audit REPLICATION SUMMARY "checked=$RC_REPORT_TOTAL pass=$RC_REPORT_PASS fail=$RC_REPORT_FAIL"
-    fi
+    # v1.3.2 polish: the waited/interval/attempts detail is ALWAYS shown — a
+    # first-poll PASS (cluster already announced, elapsed=0) correctly reports
+    # waited=0s attempts=1; gating it on waited>0 silently dropped the detail.
+    audit REPLICATION SUMMARY "checked=$RC_REPORT_TOTAL pass=$RC_REPORT_PASS fail=$RC_REPORT_FAIL waited=${waited}s interval=${REPL_WAIT_INTERVAL}s attempts=$attempts"
 }
 
 # run_replication_check — single-shot proof (--verify mode): uses
@@ -1680,4 +1688,4 @@ if [[ $PARITY_PENDING -eq 1 ]]; then
     log INFO "Eventcount parity PENDING (no credentials or query failure) — see $PRE_TSV / $POST_TSV."
 fi
 
-echo -e "${GREEN}${BOLD}All done!${NC} 🚀"
+echo -e "${GREEN}${BOLD}All done — bucket_roller v$VERSION.${NC}"
