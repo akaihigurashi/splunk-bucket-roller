@@ -86,6 +86,11 @@ writes now lives in one directory under Splunk's own var tree:
   repo's license) and `NOTICE` (brand assets © Calaguard, all rights reserved;
   bundled fonts SIL OFL 1.1). No behaviour changes to the tool, CSC, SPLs or
   report formats.
+- **Bundled font license text.** The full text of the SIL Open Font License
+  1.1 is now bundled with the shipped fonts (Archivo, JetBrains Mono —
+  `bucket_roller/appserver/static/fonts/`) in that folder's `LICENSE.txt`,
+  alongside the existing reference links. No behaviour changes to the tool,
+  CSC, SPLs or report formats.
 
 ### Unchanged
 - **Environment overrides keep working exactly as before**: `BUCKET_ROLLER_LOG_DIR`,
