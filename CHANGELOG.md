@@ -37,6 +37,25 @@ writes now lives in one directory under Splunk's own var tree:
   `BUCKET_ROLLER_LOG_DIR` / `BUCKET_ROLLER_LOCK` resolution as the script, and
   creates the runtime dir when missing (first-ever UI launch before any root run).
   Its unwritable-launcher-log refusal names the new path.
+- **Self-heal symmetry: reverting to the default log dir cleans up (verifier
+  follow-up).** Dropping `BUCKET_ROLLER_LOG_DIR` (or a custom SPLUNK_HOME moving
+  back to the default) makes the next start remove the stale tool-generated
+  `local/inputs.conf` — otherwise the monitor stanzas would keep pointing at
+  the abandoned dir. The removal is noted in the main log only (no new audit
+  action type; audit schema and transforms unchanged).
+- **Startup writability preflight (verifier follow-up).** Every resolved output
+  path (log dir, main/audit logs, both eventcount TSVs, the replication TSV,
+  the lock) is checked writable BEFORE any mkdir/mutation and before the lock
+  is acquired. A read-only log location with overridden log/audit paths now
+  exits 1 naming the offending path, instead of continuing silently and
+  finishing without report files (the TSV redirects had no guard).
+- **Sandbox caveat (disclosure, v1.3.1 precedent).** The ownership proof ran
+  under an unprivileged user namespace, which maps a single uid: dir/file
+  ownership is therefore proven as "the uid splunk resolves to in that
+  namespace" plus the mode fixes (0755 dir / 0644 files / 0666 lock) — not as
+  a real root≠splunk separation. The mode bits are what guarantee splunk-user
+  access regardless of owner; live verification on a real multi-uid host is
+  part of the clicktest.
 
 ### Unchanged
 - **Environment overrides keep working exactly as before**: `BUCKET_ROLLER_LOG_DIR`,

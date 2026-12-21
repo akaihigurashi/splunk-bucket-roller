@@ -104,7 +104,8 @@ filenames, sourcetypes and index). `BUCKET_ROLLER_LOG_DIR` may point at any
 splunk-readable location (mounted volume etc.) and the override follows it. The
 `local/` file is tool-managed and regenerated on every run; app redeploys may
 safely wipe it (the next run recreates it). When the resolved dir IS the
-packaged default, no `local/` file is written at all.
+packaged default, no `local/` file is written — and a stale tool-generated one
+left over from an earlier run with a different dir is removed automatically.
 
 **Why the runtime dir lives under `$SPLUNK_HOME/var/log`:** the monitor inputs
 run as the splunk user, which on hardened hosts often cannot read system log
