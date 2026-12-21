@@ -108,6 +108,10 @@ elsewhere (report file formats, audit schema, exit codes and flags all unchanged
   script keeps its own lock. Sandbox-proven with the real script + a fake
   SPLUNK_HOME: a daemonized child no longer holds the lock after the script
   exits, and a second run acquires it immediately after the first completes.
+  (The sandbox test had `su` stubbed — the kernel blocks setgroups in an
+  unprivileged user namespace, so the real su cannot run there; the stub
+  models only the fd-inheritance property, and the real su path is unchanged.
+  Live two-run verification on the lab node is part of the clicktest.)
 - **Empty `--indexes` / `--index` values are refused.** `--index ""` or
   `--indexes=` used to collect zero index names and fall through into the
   interactive selection flow; they now exit 1 with an honest error before
