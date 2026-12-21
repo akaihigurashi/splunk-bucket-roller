@@ -1,0 +1,14 @@
+bucket_roller v1.4.0 RUN-5 clicktest console sweep — p1 (172.20.20.92:8000) — 2026-12-21
+Run 5 (UI-dispatched 13:59:58 UTC, customer mode, fully-rejoined cluster, PARITY_DETAIL build 24b2a30):
+  overview          -> Console: 1 errors, 0 warnings
+  parity            -> Console: 1 errors, 0 warnings
+  replication       -> Console: 1 errors, 0 warnings
+  movements         -> Console: 1 errors, 0 warnings
+  start_migration   -> Console: 1 errors, 0 warnings
+The single error on every page = identical Splunk-platform noise:
+  [ERROR] Failed to load resource: 503 ... storage/collections/data/RecentlyViewedKO ...
+Classification: v1.3.2-baseline platform noise. ZERO bucket_roller-origin errors. Sweep: CLEAN.
+Run-5 verdicts captured in shots 101-104: tiles Movements=1 / Parity=PASS / Replication=PASS 32-32;
+pairwise MATCH row 900504 (65==65); replication row 900504 | 2 | splunk-p1 splunk-p2 | PASS;
+movements row GUID_RENAME 14:00:49. Audit line action=PARITY_DETAIL indexed VERBATIM (detail field)
+at 14:01:52: db_1797846536_1797846536_900504 eventcount=65 -> db_..._900504_0F42... eventcount=65 verdict=MATCH.
