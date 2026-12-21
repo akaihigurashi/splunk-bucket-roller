@@ -107,8 +107,8 @@
       <!-- M2: "indexes in scope of this run" = distinct target_index over
            PER-INDEX processing actions only. Rationale from the audit() call
            sites in bin/bucket_roller.sh: SNAPSHOT rows carry the snapshot
-           LABEL (PRE/POST) in target_index, not an index name (lines 1205/
-           1220/1241), so they can never contribute an index; PARITY TOTAL /
+           LABEL (PRE/POST) in target_index, not an index name, so they can
+           never contribute an index; PARITY TOTAL /
            REPLICATION SUMMARY are rollups; RUN/MODE/SPLUNK_STOP/SPLUNK_START
            and the startup CHOWN_WARN carry "-". The old predicate counted
            every target_index, so a 5-index run rendered 9 (5 indexes + PRE +
