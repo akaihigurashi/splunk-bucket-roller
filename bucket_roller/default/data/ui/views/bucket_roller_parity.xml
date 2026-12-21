@@ -1,6 +1,6 @@
 <form version="1.1" label="bucket_roller — Parity">
   <label>bucket_roller — Parity</label>
-  <description>Eventcount parity proof, scoped to migrated buckets: per-index PRE vs POST event counts from the latest run's dbinspect snapshots (bucket_roller:eventcount events in index=bucket_roller). Buckets are matched by (creationTime, localId) — the identity that survives GUID_RENAME — so parity is sound on live indexes.</description>
+  <description>Eventcount parity proof, scoped to LEGACY buckets at PRE time (v1.4.0): the run renames exactly the bucket directories that carried NO GUID suffix at PRE — parity compares those buckets only, pairwise (each legacy bucket's PRE vs POST count, matched by creationTime + localId — the identity that survives GUID_RENAME) and per-index totals, from the latest run's dbinspect snapshots (bucket_roller:eventcount events in index=bucket_roller).</description>
 
   <!--
     RUN BOUNDARY (v1.3.2 fix): the table is scoped to the latest run — rows with
@@ -49,7 +49,7 @@
 
   <row>
     <panel>
-      <title>Per-index event counts — latest run (PRE vs POST, scoped to migrated buckets)</title>
+      <title>Per-index event counts — latest run (PRE vs POST, scoped to legacy buckets at PRE)</title>
       <table>
         <search>
           <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount) earliest=-30d@d
@@ -65,7 +65,7 @@
 | eval n=tonumber(ec_eventCount)
 | eval is_hot=if(ec_bucketState=="hot" OR ec_bucketState=="active",1,0)
 | eval key=ec_index."|".coalesce(ec_creationTime,"-")."|".coalesce(ec_localId,"-")
-| stats sum(eval(if(side=="PRE" AND is_hot=0,n,null()))) as pre_n,
+| stats sum(eval(if(side=="PRE" AND is_hot=0 AND (isnull(ec_pre_legacy) OR ec_pre_legacy=="1"),n,null()))) as pre_n,
         sum(eval(if(side=="POST",n,null()))) as post_n,
         max(eval(if(isnull(n),1,0))) as has_null,
         max(eval(if(side=="PRE",1,0))) as has_pre,
@@ -107,11 +107,71 @@
     </panel>
   </row>
 
+  <!--
+    PER-BUCKET PAIRWISE PANEL (v1.4.0): the customer ask — see bucketleg1 ==
+    bucketleg1_guid per bucket, not index totals. Latest run's PRE rows with
+    ec_pre_legacy=1 (the run renames exactly these; is_hot exclusion kept —
+    hot buckets keep ingesting until roll-hot) joined to POST rows on
+    (ec_index, ec_creationTime, ec_localId) — the identity pair that survives
+    GUID_RENAME. One row per legacy bucket: verdict MATCH / MISMATCH (with
+    delta) / MISSING@POST (a scoped PRE bucket gone at POST = the console's
+    hard FAIL, per bucket). PENDING = no numeric count on one side. Rows with
+    ec_pre_legacy null/blank (pre-v1.4.0 snapshots, POST rows) never enter the
+    PRE side; the index-level totals panel above keeps the whole-index view.
+  -->
+  <row>
+    <panel>
+      <title>Per-bucket pairwise — legacy buckets at PRE (latest run): PRE vs POST, matched by (creationTime, localId)</title>
+      <table>
+        <search>
+          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount) earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| search sourcetype=bucket_roller:eventcount
+| eval side=if(match(source,"_pre\.tsv$"),"PRE","POST")
+| eval hdr_time=if(isnotnull(snapshot_ts),_time,null())
+| eventstats max(eval(if(side=="PRE",hdr_time,null()))) as pre_hdr, max(eval(if(side=="POST",hdr_time,null()))) as post_hdr
+| eval keep=case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0)
+| where keep=1
+| where ec_index!="PENDING" AND ec_index!="TOTAL" AND isnotnull(ec_index)
+| eval n=tonumber(ec_eventCount)
+| eval is_hot=if(ec_bucketState=="hot" OR ec_bucketState=="active",1,0)
+| eval pre_keep=if(side=="PRE" AND ec_pre_legacy=="1" AND is_hot=0,1,0)
+| eval post_keep=if(side=="POST",1,0)
+| where pre_keep=1 OR post_keep=1
+| stats sum(eval(if(pre_keep=1,n,null()))) as pre_n,
+        sum(eval(if(post_keep=1,n,null()))) as post_n,
+        max(post_keep) as has_post,
+        max(eval(if(isnull(n),1,0))) as any_null
+  by ec_index, ec_creationTime, ec_localId
+| where isnotnull(pre_n)
+| eval verdict=case(any_null=1,"PENDING",has_post=0,"MISSING@POST",isnull(post_n),"PENDING",pre_n=post_n,"MATCH",true(),"MISMATCH")
+| eval delta=if(verdict="MISMATCH",post_n-pre_n,null())
+| eval pre_show=if(verdict="PENDING","—",tostring(pre_n)),
+      post_show=if(verdict="PENDING","—",tostring(post_n)),
+      delta_show=if(isnull(delta),"—",tostring(delta))
+| sort ec_index, ec_creationTime, ec_localId
+| fields ec_index ec_creationTime ec_localId pre_show post_show delta_show verdict
+| appendpipe [ stats count | where count=0 | eval ec_index="(no legacy buckets in this run)", ec_creationTime="-", ec_localId="-", pre_show="-", post_show="-", delta_show="-", verdict="NO DATA" ]
+| rename ec_index as "Index", ec_creationTime as "creationTime", ec_localId as "localId", pre_show as "PRE count", post_show as "POST count", delta_show as delta, verdict as verdict</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">100</option>
+        <format type="color">
+          <field>verdict</field>
+          <colorPalette type="map">{"MATCH":"#1d7348","MISMATCH":"#d8232a","MISSING@POST":"#d8232a","PENDING":"#5f5360","NO DATA":"#5f5360"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+
   <row>
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. Parity is SCOPED to migrated buckets (v1.4.0): only buckets that were closed (warm/cold) at PRE time are compared, matched POST by (creationTime, localId) — the pair that survives GUID_RENAME, unlike bucketId. Hot-at-PRE buckets are excluded (their counts keep growing until roll-hot) and new POST buckets are excluded (live ingestion lands in fresh buckets), so the comparison is sound while an index is live. A scoped PRE bucket missing at POST is a hard FAIL (detail in the tool's console/audit). PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest snapshot window. A --verify-only run produces no eventcount snapshots, so this view shows NO DATA until the next migration run. No table rows yet? Run bucket_roller/bin/bucket_roller.sh as root on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
+          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. Parity is SCOPED to LEGACY buckets at PRE (v1.4.0): only bucket directories that carried NO GUID suffix at PRE — the ones the run renames — are compared (PRE rows carry the flag in ec_pre_legacy), matched POST by (creationTime, localId) — the pair that survives GUID_RENAME, unlike bucketId. The pairwise panel above lists every legacy bucket individually: PRE vs POST count, verdict MATCH / MISMATCH (delta) / MISSING@POST. Hot-at-PRE buckets are excluded (their counts keep growing until roll-hot) and new POST buckets are excluded (live ingestion lands in fresh buckets), so the comparison is sound while an index is live. A scoped PRE bucket missing at POST is a hard FAIL (detail in the tool's console/audit). PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest snapshot window. A --verify-only run produces no eventcount snapshots, so this view shows NO DATA until the next migration run. No table rows yet? Run bucket_roller/bin/bucket_roller.sh on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
             <span>bucket_roller app v1.4.0 · information security from the Swiss Alps</span>
