@@ -68,14 +68,14 @@ logged-in Splunk user's session (`| dbinspect` executes server-side AS THAT USER
   points at the resolved dir, naming a stale /opt/splunk path with the reload truth —
   lab-VERIFIED on p1 Splunk 9.4.16 (gate G4): a running splunkd does NOT pick up
   regenerated monitor stanzas (8+ min un-ingested); restart splunkd to force the
-  reload, and after the restart visibility can lag the write by 60–103 s on
-  idle indexes (window ~120 s) — wait and re-run). Then writes ONE `INGEST_PROBE` audit line through the EXACT
+  reload, and after the restart visibility can lag the write by a variable amount on
+  sparse/idle indexes — hot-bucket flush cycling, observed up to ~300 s (window ~240 s) — wait and re-run). Then writes ONE `INGEST_PROBE` audit line through the EXACT
   `audit()` writer path (same file/format/sourcetype) with a unique marker (epoch +
   random + node GUID) — grep-verified that no view can read it as a RUN line (every
   run boundary is an exact `action=="RUN"` match). The UI confirms the marker
-  reached index=bucket_roller in the logged-in user's session (bounded ~120 s
-  auto-rechecks; 40 × 3 s — widened from 10 after the p1 lab showed visibility
-  lag of 60–103 s on idle indexes): PASS shows _time/host/sourcetype/marker, FAIL names the failing
+  reached index=bucket_roller in the logged-in user's session (bounded ~240 s
+  auto-rechecks; 80 × 3 s — widened from 10 after the p1 lab showed visibility
+  lag of up to ~300 s on sparse/idle indexes, hot-bucket flush cycling): PASS shows _time/host/sourcetype/marker, FAIL names the failing
   check + fix. SPL fallback: `| brprobe`.
 - **Start Migration view: Session mode section** — two aubergine interface
   buttons (brand: the red CTA stays the view's ONE accent) on the SAME index

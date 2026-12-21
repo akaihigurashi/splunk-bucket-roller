@@ -51,10 +51,11 @@ SPL usage:  | brprobe            (no arguments — everything resolves from
                                  SPLUNK_HOME / BUCKET_ROLLER_LOG_DIR env)
 The UI's "Test Ingestion" button dispatches this, reads the preflight rows,
 then verifies in the LOGGED-IN USER'S SESSION that the marker line reached
-index=bucket_roller (bounded ~120s auto-rechecks for monitor latency — the
+index=bucket_roller (bounded ~240s auto-rechecks for monitor latency — the
 window was 30s until the p1 lab (gate G3/G4, 2026-12-21) showed search
-visibility on a lightly-loaded index lags the write by 60-103 s, which
-made the short window false-alarm).
+visibility on a sparse/idle index lags the write by a variable amount
+(hot-bucket flush cycling; observed up to ~300 s), which made the short
+window false-alarm).
 
 Stdlib only (os, re, subprocess, sys, time, datetime, csv, io) — same
 dependency spirit as the other CSCs (no jq, no pip, no requests).
@@ -76,20 +77,21 @@ VERSION = "1.5.0"
 # G4, 2026-12-21): it does NOT. Observed: after the probe regenerated
 # local/inputs.conf for a non-default log dir, the running splunkd left the
 # new path un-ingested for 8+ minutes (TailingProcessor only re-parses the
-# conf at startup). After a restart, ingestion works — but on a
-# lightly-loaded index the probe line can take LONGER than the ~120 s
-# confirmation window to become search-visible (observed 60-103 s). The
+# conf at startup). After a restart, ingestion works — but on a sparse/idle
+# index the probe line can take a variable amount to become search-visible
+# (hot-bucket flush cycling; observed up to ~300 s on the idle p1 node). The
 # probe states the VERIFIED fact, never a guess (contract).
 RELOAD_TRUTH = (
     "Verified on the p1 lab (Splunk 9.4.16, gate G4, 2026-12-21): a running "
     "splunkd does NOT pick up regenerated monitor stanzas — the new path "
     "went un-ingested for 8+ minutes while splunkd kept running (the input "
     "manager re-parses inputs.conf only at startup). RESTART splunkd to force "
-    "the reload. After the restart, ingestion works — but on a lightly-loaded "
-    "index the probe line can take 60-103 s to become search-visible "
-    "(lab-observed on the idle p1 index); the confirmation window is ~120 s: "
-    "if the self-test times out with all checks OK, wait another ~60 s and "
-    "re-run Test ingestion before suspecting anything else."
+    "the reload. After the restart, ingestion works — but on a sparse/idle "
+    "index the probe line's search visibility lags the write by a variable "
+    "amount (hot-bucket flush cycling; observed up to ~300 s on the idle p1 "
+    "node); the confirmation window is ~240 s: if the self-test times out "
+    "with all checks OK, wait another ~60 s and re-run Test ingestion before "
+    "suspecting anything else."
 )
 
 # The packaged default the shipped default/inputs.conf monitors. Mirrors

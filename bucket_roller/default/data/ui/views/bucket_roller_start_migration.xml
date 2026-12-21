@@ -110,7 +110,7 @@
           <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
             <button type="button" class="br-cta2" id="br-probe-run">Test ingestion now</button>
           </div>
-          <div class="br-status br-info" id="br-probe-status"><span class="br-icon">(i)</span><span>Click to run the preflight checks + write a probe line, then confirm it reached the index in your session (~120s).</span></div>
+          <div class="br-status br-info" id="br-probe-status"><span class="br-icon">(i)</span><span>Click to run the preflight checks + write a probe line, then confirm it reached the index in your session (~240s).</span></div>
           <div class="br-card" id="br-probe-results" style="display:none;margin-top:12px"></div>
           <div class="br-muted br-fallback" style="margin-top:8px">SPL fallback (no JavaScript): run <span class="br-mono">| brprobe</span> in the Search app (it prints the preflight rows and writes the probe line), then confirm ingestion with <span class="br-mono">index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE</span>.</div>
 

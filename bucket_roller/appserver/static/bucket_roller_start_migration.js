@@ -496,7 +496,7 @@
    * v1.5.0 INGESTION SELF-TEST (zero credentials) — "Test ingestion now".
    * Dispatches | brprobe (preflight checks + writes ONE INGEST_PROBE audit
    * line), renders the check rows, then CONFIRMS IN THE LOGGED-IN USER'S
-   * SESSION that the marker line reached index=bucket_roller (bounded ~120s
+   * SESSION that the marker line reached index=bucket_roller (bounded ~240s
    * auto-rechecks for monitor latency). No credentials anywhere: brprobe runs
    * as the splunk user (filesystem stat + local `splunk btool` + its own
    * script), and the confirmation search runs as THIS user via the same-origin
@@ -598,24 +598,25 @@
               window.setTimeout(function () { confirmIngestion(root, marker, tries - 1, hadFails); }, 3000);
               return;
             }
-            /* Timeout: written but not visible in ~120s. Two honest branches
-             * (p1 lab truth, Splunk 9.4.16, gate G4): preflight FAILED -> the
+            /* Timeout: written but not visible in ~240s. Two honest branches
+             * (p1 lab truth, Splunk 9.4.16, gates G3/G4): preflight FAILED -> the
              * monitor config is the suspect (restart forces the reload); all
              * checks OK -> the config IS right and search VISIBILITY simply
-             * lags ingestion on a lightly-loaded index (lab-observed 60-103 s)
-             * -> wait and re-run. Never a fabricated PASS. */
+             * lags ingestion on a sparse/idle index (hot-bucket flush cycling;
+             * lab-observed up to ~300 s) -> wait and re-run. Never a fabricated PASS. */
             if (hadFails) {
               setProbeStatus(root, "fail", "(x)",
-                "Ingestion NOT confirmed within ~120s — the probe line was written to the audit log " +
+                "Ingestion NOT confirmed within ~240s — the probe line was written to the audit log " +
                 "but has not appeared in index=bucket_roller yet, and a preflight row above is FAIL. " +
                 "Fix the failing check first (its detail names the exact command); if the config is " +
                 "now correct, note that a running splunkd does NOT pick up regenerated monitor " +
                 "stanzas — restart splunkd to force the reload, then re-run Test ingestion.");
             } else {
               setProbeStatus(root, "fail", "(x)",
-                "Ingestion NOT confirmed within ~120s — the probe line was written and EVERY preflight " +
-                "check is OK, so the monitor config is right. On a lightly-loaded index, search " +
-                "visibility can lag ingestion by 60-103 s (lab-observed on the idle p1 index): wait " +
+                "Ingestion NOT confirmed within ~240s — the probe line was written and EVERY preflight " +
+                "check is OK, so the monitor config is right. On a sparse/idle index, search " +
+                "visibility can lag ingestion by a couple of minutes (hot-bucket flush cycling; " +
+                "lab-observed up to ~300 s on the idle p1 node): wait " +
                 "another ~60 s and " +
                 "re-run Test ingestion. If it still fails, check index=bucket_roller " +
                 "sourcetype=bucket_roller:audit action=INGEST_PROBE manually.");
@@ -679,9 +680,9 @@
             } else {
               setProbeStatus(root, "info", "(i)",
                 "Preflight OK — probe line written; confirming it reached index=bucket_roller in " +
-                "your session (~120s)…");
+                "your session (~240s)…");
             }
-            confirmIngestion(root, marker, 40, fails.length > 0);  /* ~120s bounded (40 x 3s) */
+            confirmIngestion(root, marker, 80, fails.length > 0);  /* ~240s bounded (80 x 3s) */
           });
       }, function (err2) {
         setProbeStatus(root, "fail", "(x)", "brprobe job problem: " + err2);
