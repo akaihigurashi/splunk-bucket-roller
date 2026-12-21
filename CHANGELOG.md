@@ -142,6 +142,17 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
 - transforms: `br-extract-eventcount-row` gains the optional trailing group
   `ec_pre_legacy` (`[^\t]*` — tolerates a blank or absent 7th column); 3/4/5/6
   -column rows still parse (verified against all row shapes).
+- **Audit: `PARITY_DETAIL` — the same pairwise view as audit lines (the
+  customer ask, in audit form).** ONE `PARITY_DETAIL` row per compared legacy
+  bucket — `<pre-dir> eventcount=<N> -> <post-dir> eventcount=<N>
+  verdict=MATCH|MISMATCH` (MISSING: `-> (absent at POST)`) — sorted by
+  localId, emitted right before each index's aggregate `PARITY` row. Scope +
+  join identical to the aggregate comparison (so verdicts can never disagree
+  with the tallies); PENDING-side indexes emit nothing. Dir names come from a
+  new ADDITIVE 8th TSV column `dirName` (the dbinspect path basename Splunk
+  reported at that snapshot — no name reconstruction; older rows still parse),
+  rows without it fall back to `<bucketId> (creationTime=<C>, localId=<L>)`.
+  Console + every existing audit shape stay byte-identical (audit-only).
 
 ### Overview view review fixes (fix)
 - **M1 — replication tile stuck on PENDING**: the tile's rex anchored `$`

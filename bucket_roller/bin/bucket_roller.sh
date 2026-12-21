@@ -1273,7 +1273,7 @@ take_eventcount_snapshot() {
 
     {
         printf '# bucket_roller %s eventcount snapshot v%s %s\n' "$label" "$VERSION" "$(date -Iseconds)"
-        printf '# index\tbucketId\teventCount\tcreationTime\tlocalId\tbucketState\tpre_legacy\n'
+        printf '# index\tbucketId\teventCount\tcreationTime\tlocalId\tbucketState\tpre_legacy\tdirName\n'
     } > "$outfile"
     # All later writes are appends (mode preserved), so one chmod covers the file.
     make_readable "$outfile"
@@ -1308,7 +1308,11 @@ take_eventcount_snapshot() {
         # the legacy-only scope on top of this, see compare_eventcount_snapshots).
         # 7th column pre_legacy: 1/0 on PRE rows from the dbinspect path field
         # (basename carries NO valid GUID anywhere -> legacy), BLANK on POST
-        # rows. The GUID pattern is written WITHOUT {n,m} intervals (single-char
+        # rows. 8th column dirName (v1.4.0 PARITY_DETAIL): the path basename —
+        # the bucket directory name Splunk reported at THAT snapshot (PRE: the
+        # legacy name; POST: the renamed name). EMPTY when the query returned no
+        # path (PARITY_DETAIL then falls back to bucketId identity for that row).
+        # The GUID pattern is written WITHOUT {n,m} intervals (single-char
         # class concatenation) so every awk dialect parses it (mawk <1.3.4 has
         # no interval support; the shipped tool must not depend on one).
         idx_sum=$(printf '%s\n' "$out" | awk -F, -v idx_var="$idx" -v lab="$label" '
@@ -1323,7 +1327,7 @@ take_eventcount_snapshot() {
                     dn = (np > 0) ? pp[np] : ""
                     pl = (dn == "" || !guid_in(dn)) ? 1 : 0
                     plf = (lab == "PRE") ? pl : ""
-                    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", idx_var, $1, $4, $2, $3, $5, plf
+                    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", idx_var, $1, $4, $2, $3, $5, plf, dn
                     s += $4
                     if ($5 != "hot" && $5 != "active") { sc += $4; sn++ }
                 }
@@ -1364,8 +1368,19 @@ take_eventcount_snapshot() {
 #     (guId segment); (creationTime, localId) survives every rename/move.
 #   - console: the per-index totals line is KEPT, plus ONE additive line per
 #     index — legacy=N matched=N mismatched=N missing=N (per-bucket pairwise
-#     view; missing-detail cap unchanged at 5 + "...+N more"). Audit row
-#     shapes (PARITY per-index, PARITY TOTAL, SNAPSHOT) stay byte-identical.
+#     view; missing-detail cap unchanged at 5 + "...+N more"). Existing audit
+#     row shapes (PARITY per-index, PARITY TOTAL, SNAPSHOT) stay byte-identical.
+#   - v1.4.0 AUDIT addition — PARITY_DETAIL: ONE audit-only line per compared
+#     legacy bucket (the customer ask: the legacy dir name + its eventcount vs
+#     the renamed dir name + its eventcount + the verdict), emitted per index
+#     right BEFORE that index's aggregate PARITY row, sorted by localId. SAME
+#     scope + join as above (legacy-at-PRE, hot/active out, PRE-keys-only);
+#     PENDING-side indexes emit NOTHING (their POST side is unknown — never
+#     guess MISSING). Dir names come from the snapshots' dirName column (the
+#     dbinspect path basename recorded at each snapshot — the REAL dir names
+#     Splunk reported, no reconstruction); rows without it (pre-v1.4.0 /
+#     path-less) fall back to "<bucketId> (creationTime=<C>, localId=<L>)".
+#     Console output is UNCHANGED by this addition (audit is the record).
 #
 # Pending-awareness (unchanged): a failed dbinspect query silently drops that
 # index's events from one side's snapshot, so whenever ANY index is PENDING the
@@ -1377,6 +1392,7 @@ compare_eventcount_snapshots() {
     local any_pending=0 pending_n=0 comp_n=0 comp_pre=0 comp_post=0
     local g_pre=0 g_post=0
     local per_index idx p q missn missdetail buckets legn matn mismn
+    local parity_detail didx dline
 
     echo -e "${CYAN}Comparing eventcount snapshots (pre vs post — scoped to LEGACY buckets at PRE)...${NC}"
 
@@ -1448,6 +1464,94 @@ compare_eventcount_snapshots() {
         }
     ' "$pre_file" "$post_file")
 
+    # PARITY_DETAIL pass (v1.4.0 audit addition): ONE line per compared legacy
+    # bucket, tab-separated <index><TAB><detail>, indexes in the same sorted
+    # order as the aggregate pass and — within an index — sorted by localId
+    # (numeric, then creationTime). Scoping + join mirror the aggregate awk
+    # EXACTLY (same guards, same legacy/hot-active filter, same PRE-keys-only
+    # iteration, same pend exclusion), so the detail verdicts can never
+    # disagree with the legacy/matched/mismatched/missing tallies. Counts are
+    # the per-key SUMS pre_s/post_s — identical to what the aggregate compares.
+    # Detail shapes:
+    #   MATCH/MISMATCH: <pre-label> eventcount=<N> -> <post-label> eventcount=<N> verdict=<V>
+    #   MISSING:        <pre-label> eventcount=<N> -> (absent at POST) verdict=MISSING
+    # Labels: the dirName column when present; else the fallback identity
+    #   <bucketId> (creationTime=<C>, localId=<L>).
+    parity_detail=$(awk -F'\t' '
+        FNR == 1 { fi++ }
+        $1 != "index" && $1 != "PENDING" && $1 !~ /^#/ && $1 != "TOTAL" {
+            if ($2 == "PENDING" || $3 == "-") { pend[$1] = 1; next }
+            if ($3 !~ /^[0-9]+$/) next
+            if (NF >= 6) {
+                if ($4 !~ /^[0-9]+$/ || $5 !~ /^[0-9]+$/) next
+                ct = $4; lc = $5; st = $6
+                pl = (NF >= 7) ? $7 : "1"
+                dn = (NF >= 8) ? $8 : ""
+            } else if ($4 == "" && $5 == "") {
+                ct = "-"; lc = "-"; st = ""; pl = "1"; dn = ""
+            } else {
+                next
+            }
+            key = $1 "|" ct "|" lc
+            idxs[$1] = 1
+            if (fi == 1) {
+                # LEGACY-only scope + hot/active exclusion: identical to the
+                # aggregate pass above. Labels come from the FIRST row of a
+                # key; counts accumulate per key (duplicate keys degenerate —
+                # localId is unique per index in practice).
+                if (pl == "1" && st != "hot" && st != "active") {
+                    if (!(key in pre_seen)) {
+                        pre_seen[key] = 1
+                        pre_bid[key] = $2; pre_ct[key] = ct; pre_lc[key] = lc; pre_dn[key] = dn
+                    }
+                    pre_s[key] += $3
+                }
+            } else {
+                post_s[key] += $3
+                if (!(key in post_seen)) {
+                    post_seen[key] = 1
+                    post_bid[key] = $2; post_dn[key] = dn
+                }
+            }
+        }
+        END {
+            for (i in pend) idxs[i] = 1
+            n = 0
+            for (i in idxs) list[++n] = i
+            for (a = 1; a <= n; a++) for (b = a + 1; b <= n; b++) if (list[a] > list[b]) { t = list[a]; list[a] = list[b]; list[b] = t }
+            for (a = 1; a <= n; a++) {
+                i = list[a]
+                if (i in pend) continue
+                m = 0
+                for (k in pre_s) {
+                    split(k, ka, "|")
+                    if (ka[1] != i) continue
+                    kk[++m] = k
+                }
+                # sort by localId numeric, then creationTime numeric, then key
+                for (c = 1; c <= m; c++) for (d = c + 1; d <= m; d++) {
+                    split(kk[c], za, "|"); split(kk[d], zb, "|")
+                    if (za[3] + 0 > zb[3] + 0 || (za[3] + 0 == zb[3] + 0 && za[2] + 0 > zb[2] + 0)) { t = kk[c]; kk[c] = kk[d]; kk[d] = t }
+                }
+                for (c = 1; c <= m; c++) {
+                    k = kk[c]
+                    split(k, ka, "|")
+                    if (pre_dn[k] != "") prelab = pre_dn[k]
+                    else prelab = pre_bid[k] " (creationTime=" pre_ct[k] ", localId=" pre_lc[k] ")"
+                    if (!(k in post_s)) {
+                        printf "%s\t%s eventcount=%d -> (absent at POST) verdict=MISSING\n", i, prelab, pre_s[k]
+                        continue
+                    }
+                    if (post_dn[k] != "") postlab = post_dn[k]
+                    else postlab = post_bid[k] " (creationTime=" ka[2] ", localId=" ka[3] ")"
+                    if (post_s[k] == pre_s[k]) verdict = "MATCH"
+                    else verdict = "MISMATCH"
+                    printf "%s\t%s eventcount=%d -> %s eventcount=%d verdict=%s\n", i, prelab, pre_s[k], postlab, post_s[k], verdict
+                }
+            }
+        }
+    ' "$pre_file" "$post_file")
+
     echo "=============================================="
     printf "%-24s %14s %15s  %s\n" "INDEX" "PRE (scoped)" "POST (matched)" "RESULT"
     while IFS=$'\t' read -r idx p q missn legn matn mismn buckets missdetail; do
@@ -1461,6 +1565,13 @@ compare_eventcount_snapshots() {
         fi
         g_pre=$((g_pre + p))
         g_post=$((g_post + q))
+        # PARITY_DETAIL (v1.4.0): this index's per-bucket audit lines — emitted
+        # BEFORE the aggregate PARITY row below (detail then summary). Audit-
+        # only; nothing new on console. PENDING indexes never reach here (the
+        # detail pass skips them too).
+        while IFS=$'\t' read -r didx dline; do
+            [[ "$didx" == "$idx" ]] && audit PARITY_DETAIL "$didx" "$dline"
+        done <<< "$parity_detail"
         if [[ "$missn" -gt 0 ]]; then
             printf "%-24s %14s %15s  ${RED}%s${NC}\n" "$idx" "$p" "$q" "FAIL (missing $missn)"
             echo -e "  ${RED}scoped PRE bucket(s) missing at POST (creationTime/localId):${NC} $missdetail"
@@ -1475,7 +1586,9 @@ compare_eventcount_snapshots() {
             mismatch=1
         fi
         # ONE additive console line per index: the per-bucket pairwise view.
-        # Console-only — no new audit action (shapes stay byte-identical).
+        # Console-only — the per-bucket AUDIT record is the PARITY_DETAIL pass
+        # above (emitted before each index's aggregate row); existing audit
+        # shapes stay byte-identical.
         printf "  legacy=%d matched=%d mismatched=%d missing=%d\n" "$legn" "$matn" "$mismn" "$missn"
     done <<< "$per_index"
 
