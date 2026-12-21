@@ -2013,14 +2013,49 @@ for idx in "${selected_indexes[@]}"; do
 done
 
 echo -e "${CYAN}Shutting down Splunk...${NC}"
-run_splunk "stop"
-audit SPLUNK_STOP - "run_splunk stop"
-
+# v1.4.0 M4(b): the instance GUID is resolved BEFORE the shutdown — reading
+# etc/instance.cfg needs no splunkd, and a failure must never leave Splunk
+# stopped (the old order exited 1 AFTER stop with the rename loop skipped,
+# stranding the server down). Zero mutations have happened to buckets at this
+# point; Splunk keeps running.
 guid=$(get_guid)
 if [[ -z "$guid" ]]; then
-    echo -e "${RED}Could not determine Splunk server GUID.${NC}"
+    echo -e "${RED}Could not determine Splunk server GUID ($SPLUNK_HOME/etc/instance.cfg) — aborting BEFORE the Splunk shutdown: nothing was renamed, Splunk keeps running.${NC}"
+    audit SPLUNK_GUID_ERROR - "instance.cfg guid unreadable/empty ($SPLUNK_HOME/etc/instance.cfg) — aborted before stop, zero mutations"
     exit 1
 fi
+
+# v1.4.0 M4(a)+(c): the stop rc is checked BEFORE ANY bucket mutation — the
+# rename/chown loop runs in the splunkd-down window, and renaming buckets
+# under a RUNNING splunkd is the data-corruption risk this gate exists to
+# kill. Unprivileged runs where RUN_USER != SPLUNK_USER drive Splunk through
+# `su - <user>`, which fails without root; that failure surfaces here as a
+# non-zero rc and aborts BEFORE the rename loop instead of execution
+# continuing into it (the old behavior). On failure: clear error, ONE
+# additive SPLUNK_STOP_ERROR audit row, a best-effort `splunk start` to
+# restore service (harmless "already running" if splunkd never went down),
+# exit 1. SPLUNK_STOP's own shape is unchanged (success-only, as before).
+run_splunk "stop"
+stop_rc=$?
+if [[ $stop_rc -ne 0 ]]; then
+    echo -e "${RED}Splunk stop FAILED (rc=$stop_rc) — aborting BEFORE any bucket mutation: no bucket was renamed, no ownership step ran.${NC}"
+    if [[ $IS_ROOT -eq 0 && "$RUN_USER" != "$SPLUNK_USER" ]]; then
+        echo -e "${RED}This run is unprivileged as $RUN_USER and drives Splunk as $SPLUNK_USER via 'su - $SPLUNK_USER' — that path needs root (or run the tool as $SPLUNK_USER / root).${NC}"
+    fi
+    audit SPLUNK_STOP_ERROR - "run_splunk stop rc=$stop_rc — aborted before rename (zero mutations)"
+    # Best-effort service restore: if splunkd actually went down mid-stop,
+    # start it back up; if it is still running, the start attempt fails
+    # harmlessly and we log that honestly either way.
+    if run_splunk "start"; then
+        log INFO "stop failed (rc=$stop_rc) but the best-effort 'splunk start' succeeded — service restored; migration aborted with zero bucket mutations."
+        audit SPLUNK_START - "run_splunk start (best-effort restore after failed stop)"
+    else
+        log ERROR "stop failed (rc=$stop_rc) AND the best-effort 'splunk start' failed — check splunkd state on this host manually; migration aborted with zero bucket mutations."
+        audit SPLUNK_STOP_ERROR - "best-effort splunk start after failed stop ALSO failed — manual check required"
+    fi
+    exit 1
+fi
+audit SPLUNK_STOP - "run_splunk stop"
 
 for idx in "${selected_indexes[@]}"; do
     # v1.4.0 (item D): detection-only thaweddb disclosure at the enumeration
