@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.5.6 — 2026-12-22
+
+### Added (usability — customer feedback 2026-12-22, live migration)
+- **Search macros for the session-mode pipelines** (`default/macros.conf`):
+  the customer declined to type the long step-1a/step-2 SPL pipelines during
+  a live migration. Shipped short forms, expanding byte-identically to the
+  pipelines the Start Migration view dispatches (`dbinspectPipeline()` +
+  tails in `appserver/static/bucket_roller_start_migration.js`):
+  - ``| `br_capture(<idx>,<run_id>)` `` — PRE capture + `collect` into
+    `index=bucket_roller` (2 args: IDX, RUNID);
+  - ``| `br_verify(<idx>)` `` — POST verify (1 arg: IDX).
+  The rename between them stays `| brstart indexes=<idx> mode=session`.
+  Definitions store the search-bar string verbatim (incl. the `replace()`
+  replacement `"\\1"`): the macros.conf spec defines no backslash-escape
+  layer for conf values (docs.splunk.com Admin/Macrosconf — `definition` is
+  the literal expansion string, `$arg$` substitution is textual).
+- Start Migration view: the session SPL-fallback guidance now names the two
+  short macro forms beside the long fallback pipelines (rendered text;
+  equivalence pinned by br-m4 t9-macros.sh).
+- Version bump 1.5.5 → 1.5.6 everywhere it pins the current version: app.conf
+  [launcher], bin/bucket_roller.sh VERSION= + header, all bin/*.py VERSION
+  consts + headers, all six view footers, README --version line.
+
 ## 1.5.5 — 2026-12-22
 
 ### Fixed (customer incident 2026-12-22, bn747t, Splunk 9.4.17, /u01/splunk)

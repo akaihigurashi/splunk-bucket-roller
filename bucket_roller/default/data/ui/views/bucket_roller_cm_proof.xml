@@ -124,7 +124,7 @@
           <div class="br-muted">The panel above renders any census-style placement rows present in index=bucket_roller (sourcetype bucket_roller:census_placement — the v3.2.x census line's row contract: bucket_new = the CM master-view title verbatim, rec_index survives the collect-collision rename, ok = "true"/"false" string branches). This app does not produce census rows itself — they appear when the census line runs on the CM; until then the panel honestly shows NO DATA and the queries above are the proof path.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.5.5 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.5.6 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

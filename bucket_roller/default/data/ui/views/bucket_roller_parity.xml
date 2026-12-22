@@ -237,7 +237,7 @@
           <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. Parity is SCOPED to LEGACY buckets at PRE: only bucket directories that carried NO GUID suffix at PRE — the ones the run renames — are compared (PRE rows carry the flag in ec_pre_legacy), matched POST by (creationTime, localId) — the pair that survives GUID_RENAME, unlike bucketId. The pairwise panel above lists every legacy bucket individually: PRE vs POST count, verdict MATCH / MISMATCH (delta) / MISSING@POST. Hot-at-PRE buckets are excluded (their counts keep growing until roll-hot) and new POST buckets are excluded (live ingestion lands in fresh buckets), so the comparison is sound while an index is live. A scoped PRE bucket missing at POST is a hard FAIL (detail in the tool's console/audit). PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest snapshot window. A --verify-only run produces no eventcount snapshots, so this view shows NO DATA until the next migration run. No table rows yet? Run bucket_roller/bin/bucket_roller.sh on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.5.5 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.5.6 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>
