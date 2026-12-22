@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.5.4 — 2026-12-22
+
+### Changed (cosmetic — no logic changes)
+- Historical version annotations moved from rendered/description text into
+  XML comments (`<!-- ... -->`) so they no longer surface as page text:
+  Parity view — the "v1.4.0" scoping tag and the "v1.5.0 SESSION MODE"
+  sentence above the footer moved into a comment; Start Migration view —
+  the two "v1.5.0 adds …" history sentences moved out of `<description>`
+  into a comment; CM Proof / Parity `<description>` version prefixes
+  ("v1.5.0", "(v1.4.0)") dropped (history already preserved in existing
+  comments). Rendered guidance elsewhere unchanged; current-version footers
+  kept as-is.
+- Lab IPs/hostnames scrubbed from source comments (comments only — rendered
+  text unchanged): CM Proof comment "CM 172.20.20.91 recon 2026-12-16" →
+  "lab CM recon 2026-12-16"; Start Migration comment "lab finding on p1" →
+  "lab finding".
+- Version bump 1.5.3 → 1.5.4 everywhere it pins the current version: app.conf
+  [launcher], bin/bucket_roller.sh VERSION= + header, all bin/*.py VERSION
+  consts + headers, all six view footers, README --version line.
+
 ## 1.5.3 — 2026-12-22
 
 ### Added

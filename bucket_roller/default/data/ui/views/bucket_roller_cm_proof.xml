@@ -1,6 +1,6 @@
 <form version="1.1" label="bucket_roller — CM Proof">
   <label>bucket_roller — CM Proof</label>
-  <description>v1.5.0 session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (and the peer-side cluster-ack check this node serves), plus any census-style placement rows already present in index=bucket_roller. No credentials are involved anywhere — every query runs in the operator's own logged-in session.</description>
+  <description>Session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (and the peer-side cluster-ack check this node serves), plus any census-style placement rows already present in index=bucket_roller. No credentials are involved anywhere — every query runs in the operator's own logged-in session.</description>
 
   <!--
     WHY THIS VIEW EXISTS (v1.5.0 contract item 4): session mode ships ZERO
@@ -11,7 +11,7 @@
     their OWN session (| rest /services/cluster/master/buckets is served on
     the CM — a legitimate local session; prior art: the v3.2.x census line's
     placement stanza, lab-proved HTTP 200 + per-bucket peers on the manager,
-    CM 172.20.20.91 recon 2026-12-16). The peer-side query mirrors the same
+    lab CM recon 2026-12-16). The peer-side query mirrors the same
     line's placement_ack variant: /services/cluster/peer/buckets IS served
     on a cluster member (peer-local cluster view — cluster-ack semantics;
     per-indexer replica counts are NOT measurable from members, and the
@@ -124,7 +124,7 @@
           <div class="br-muted">The panel above renders any census-style placement rows present in index=bucket_roller (sourcetype bucket_roller:census_placement — the v3.2.x census line's row contract: bucket_new = the CM master-view title verbatim, rec_index survives the collect-collision rename, ok = "true"/"false" string branches). This app does not produce census rows itself — they appear when the census line runs on the CM; until then the panel honestly shows NO DATA and the queries above are the proof path.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.5.3 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.5.4 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

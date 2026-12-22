@@ -1,6 +1,19 @@
 <dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration.js">
   <label>bucket_roller — Start Migration</label>
-  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the brstart custom command, which validates, refuses on lock/prerequisite problems and spawns the run detached. v1.5.0 adds an INGESTION SELF-TEST (zero credentials): a "Test ingestion now" button dispatches the brprobe command (preflight checks on the resolved log dir, local/inputs.conf regeneration for non-default SPLUNK_HOME peers, index definition + effective monitor stanza via btool — no auth), writes one INGEST_PROBE audit line, then confirms it reached index=bucket_roller in the logged-in user's session — proving the audit path before trusting a run. v1.5.0 also adds SESSION MODE (zero credentials): the same selection drives a brcapture PRE capture + session rename + brverify POST verify flow — every search step runs as the logged-in user's session. Live audit timeline of the latest run below. CLI remains the fallback.</description>
+  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the brstart custom command, which validates, refuses on lock/prerequisite problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
+
+  <!-- Historical annotations (moved out of the description text in v1.5.4 —
+       cosmetic; records WHEN features shipped, not current behavior):
+       v1.5.0 added the INGESTION SELF-TEST (zero credentials): a "Test
+       ingestion now" button dispatches the brprobe command (preflight checks
+       on the resolved log dir, local/inputs.conf regeneration for non-default
+       SPLUNK_HOME peers, index definition + effective monitor stanza via btool
+       — no auth), writes one INGEST_PROBE audit line, then confirms it reached
+       index=bucket_roller in the logged-in user's session — proving the audit
+       path before trusting a run. v1.5.0 also added SESSION MODE (zero
+       credentials): the same selection drives a brcapture PRE capture +
+       session rename + brverify POST verify flow — every search step runs as
+       the logged-in user's session. -->
 
   <!--
     WHY THIS VIEW LOOKS THE WAY IT DOES:
@@ -11,8 +24,8 @@
       appserver/static/bucket_roller_start_migration.js for the REST/CSRF
       citations (servicesNS/nobody shared-app namespace, POST search/jobs ->
       sid -> dispatchState -> results).
-    - ROOT IS <dashboard>, NOT <form> (corrected 2026-12-20; lab finding on
-      p1, Splunk 9.4.16): a <form> root WITHOUT a <fieldset> had the JS asset
+    - ROOT IS <dashboard>, NOT <form> (corrected 2026-12-20; lab finding,
+      Splunk 9.4.16): a <form> root WITHOUT a <fieldset> had the JS asset
       XHR-preloaded (HTTP 200, text/javascript) but never executed — no
       <script> tag injected, view JS init never ran. The dashboard root is
       the fix (live re-verification pending). This view has no inputs — the
@@ -192,7 +205,7 @@
           never hidden). Full per-bucket detail lives on the Movements view.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.5.3 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.5.4 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>
