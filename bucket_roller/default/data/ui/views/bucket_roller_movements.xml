@@ -135,7 +135,7 @@
           <div class="br-muted">Scoped to the selected run (v1.6.4 Run dropdown): Latest run uses the newest RUN line in the audit log as the boundary; a concrete run uses its own boundary window; All runs shows the union. An empty table means the selected run recorded no bucket movements — check the Overview for the run summary.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.7.0 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

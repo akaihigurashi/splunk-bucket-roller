@@ -148,14 +148,16 @@
 | eventstats max(hdr_time) as latest_hdr
 | eval keep=if("$run_tok$"=="all",1,if("$run_tok$"!="latest",if(isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300,1,0),case(isnotnull(run_epoch) AND isnotnull(latest_hdr), if(_time &gt;= max(run_epoch - 120, latest_hdr - 300), 1, 0), isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)))
 | where keep=1
-| stats count as rows, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(rp_pending_reason) as pending_reason
+| where isnull(latest_hdr) OR _time &gt;= latest_hdr - 5
+| stats count as rows, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(rp_pending_reason) as pending_reason, max(latest_hdr) as gen
 | eval state=case(rows=0,"NO DATA",isnotnull(checked),if(failed&gt;0,"FAIL","PASS"),isnotnull(pending_reason) AND match(pending_reason,"^no-migration-evidence"),"NO MIGRATION EVIDENCE",isnotnull(pending_reason),"PENDING",true(),"UNKNOWN")
-| eval detail=case(rows=0,"No replication proof ingested yet. Save a CM credential in the app's CM Setup view — the automatic poller fills this view — or run bucket_roller.sh --verify on this indexer.",isnotnull(checked),checked+" GUID buckets checked via the cluster manager (newest proof evidence: shell run or automatic CM poll; scope = audit-evidenced indexes on this node).",isnotnull(pending_reason) AND match(pending_reason,"^no-migration-evidence"),pending_reason,isnotnull(pending_reason),"Cluster manager issue when the proof ran: "+pending_reason,true(),"No summary line in the newest proof window.")
+| eval generation=if(isnotnull(gen),strftime(gen,"%Y-%m-%d %H:%M:%S"),"—")
+| eval detail=case(rows=0,"No replication proof ingested yet. Save a CM credential in the app's CM Setup view — the automatic poller fills this view — or run bucket_roller.sh --verify on this indexer.",isnotnull(checked),checked+" GUID buckets checked via the cluster manager — generation of "+generation+" (the LATEST poll in the selected window; each poll = one generation, older generations are never counted). Scope = audit-evidenced indexes on this node.",isnotnull(pending_reason) AND match(pending_reason,"^no-migration-evidence"),pending_reason,isnotnull(pending_reason),"Cluster manager issue when the proof ran: "+pending_reason,true(),"No summary line in the newest proof window.")
 | eval checked_show=if(isnull(checked),"-",tostring(checked))
 | eval passed_show=if(isnull(passed),"-",tostring(passed))
 | eval failed_show=if(isnull(failed),"-",tostring(failed))
-| table state checked_show passed_show failed_show detail
-| rename state as state, checked_show as checked, passed_show as passed, failed_show as failed</query>
+| table state checked_show passed_show failed_show generation detail
+| rename state as state, checked_show as checked, passed_show as passed, failed_show as failed, generation as generation</query>
           <earliest>$run_earliest$</earliest>
           <latest>$run_latest$</latest>
         </search>
@@ -180,6 +182,7 @@
 | eventstats max(hdr_time) as latest_hdr
 | eval keep=if("$run_tok$"=="all",1,if("$run_tok$"!="latest",if(isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300,1,0),case(isnotnull(run_epoch) AND isnotnull(latest_hdr), if(_time &gt;= max(run_epoch - 120, latest_hdr - 300), 1, 0), isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)))
 | where keep=1
+| where isnull(latest_hdr) OR _time &gt;= latest_hdr - 5
 | eventstats latest(rp_pending_reason) as pend_reason
 | search rp_verdict=*
 | where "$run_tok$"=="latest" OR "$run_tok$"=="all" OR isnull(rp_run) OR rp_run=="-" OR rp_run=="multi" OR rp_run=="$run_tok$"
@@ -210,10 +213,10 @@
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">Scope (v1.6.4): the proof covers ONLY indexes with migration evidence in this node's audit (index=bucket_roller, actions GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY) — the same set the panels derive via SPL and the poller derives from the audit log. Session run files enrich the scope with the frozen PRE bucket identities when present (new buckets excluded, done=100% settles); without run files, buckets renamed HERE are identified by this node's instance GUID. Every proof row carries a scope field (rp_scope=frozen|audit) — pre-1.6.4 all-cluster rows can never render here. Full-cluster census: the CM Proof paste-queries, or br_scope=all on the poller stanza. A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran, NO MIGRATION EVIDENCE = neither audit source names a migrated index on this node. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the NEWEST proof evidence across sources — the window anchors on the latest scope-carrying proof header (shell run or automatic CM poll) and the audit RUN boundary, whichever is newer, so an older shell PENDING can never mask newer poller verdicts. Each automatic poll writes a CM_POLL audit line (ok/fail + counts) as its provenance.</div>
+          <div class="br-muted">Scope (v1.6.4): the proof covers ONLY indexes with migration evidence in this node's audit (index=bucket_roller, actions GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY) — the same set the panels derive via SPL and the poller derives from the audit log. Session run files enrich the scope with the frozen PRE bucket identities when present (new buckets excluded, done=100% settles); without run files, buckets renamed HERE are identified by this node's instance GUID. Every proof row carries a scope field (rp_scope=frozen|audit) — pre-1.6.4 all-cluster rows can never render here. Full-cluster census: the CM Proof paste-queries, or br_scope=all on the poller stanza. A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran, NO MIGRATION EVIDENCE = neither audit source names a migrated index on this node. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the NEWEST proof evidence across sources — the window anchors on the latest scope-carrying proof header (shell run or automatic CM poll) and the audit RUN boundary, whichever is newer, so an older shell PENDING can never mask newer poller verdicts. Each automatic poll writes a CM_POLL audit line (ok/fail + counts) as its provenance. <strong>Generation semantics (v1.7.0):</strong> each poll = one generation (header timestamp); the summary AND the per-bucket table keep ONLY the latest generation in the selected window (belt-and-braces: per-bucket dedup keeps the newest row per identity) — multiple poll generations can never double-count buckets, and an old FAIL generation can never mask a newer PASS. The summary names the generation timestamp ("generation of &lt;ts&gt;").</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.7.0 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

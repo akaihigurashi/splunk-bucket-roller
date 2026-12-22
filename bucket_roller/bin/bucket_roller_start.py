@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# brstart — custom search command (CSC) launcher for v1.6.3.
+# brstart — custom search command (CSC) launcher for v1.7.0.
 #
 # WHAT IT DOES: validates the requested indexes, refuses if another run is in
 # progress or the script is not runnable, then spawns
@@ -65,7 +65,63 @@ import re
 import subprocess
 import sys
 
-VERSION = "1.6.4"
+VERSION = "1.7.0"
+
+# v1.7.0 FULL-MODE PARITY GUARD (owner safety demand, verbatim: "ITS NOT TINY
+# COSMETIC IF WHEN I USE THE BIG RED BUTTON I LOSE THE DATA I NEED = THE
+# PARITY"). Full mode produces parity ONLY via management-credential REST
+# snapshots; in zero-credential posture it would migrate (and roll hot)
+# WITHOUT parity proofs — silent loss of the deliverable. So mode=full is
+# REFUSED before any spawn unless LOCAL management credentials are available:
+# env SPLUNK_MGMT_USER + SPLUNK_MGMT_PASS, or an explicitly stored LOCAL
+# credential file (BUCKET_ROLLER_CONF / /etc/bucket-roller.conf /
+# $SPLUNK_HOME/var/lib/bucket-roller/credentials.conf — the script's own
+# resolution precedence, mirrored here). The app-stored CM credential does
+# NOT count for local parity. mode=session is unchanged; the credentialed
+# v1.4.0 CLI path is unchanged (additive-only). Since v1.7.0 the UI's ONE
+# button is the session flow — full mode stays CLI-only.
+FULL_MODE_REFUSAL = (
+    "full mode parity requires management credentials; in zero-credential "
+    "posture use the session flow (Capture PRE + Verify) for parity proofs — "
+    "full mode would migrate without parity")
+
+
+def _cred_file_value(path, key):
+    """Mirror of bin/bucket_roller.sh's cred_file_value(): KEY=VALUE lines,
+    last match wins, surrounding whitespace/CR stripped, # comments never
+    match. The VALUE is returned but NEVER logged."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return ""
+    pat = re.compile(r"^[ \t]*%s[ \t]*=(.*)$" % re.escape(key))
+    val = ""
+    for line in lines:
+        m = pat.match(line.rstrip("\n"))
+        if m:
+            val = m.group(1).rstrip("\r").strip()
+    return val
+
+
+def parity_creds_available():
+    """True when LOCAL management user+pass are resolvable exactly the way
+    bin/bucket_roller.sh resolves them: env > /etc-style credential file
+    (BUCKET_ROLLER_CONF override) > var-lib credential file. Both keys must
+    be non-empty in ONE precedence chain per key (the script folds per key).
+    CM credentials (env CM_* / app-stored) never count for local parity."""
+    user = os.environ.get("SPLUNK_MGMT_USER") or ""
+    pw = os.environ.get("SPLUNK_MGMT_PASS") or ""
+    etc_path = os.environ.get("BUCKET_ROLLER_CONF") or "/etc/bucket-roller.conf"
+    var_path = os.path.join(_SPLUNK_HOME, "var", "lib", "bucket-roller",
+                            "credentials.conf")
+    if not user:
+        user = (_cred_file_value(etc_path, "SPLUNK_MGMT_USER")
+                or _cred_file_value(var_path, "SPLUNK_MGMT_USER"))
+    if not pw:
+        pw = (_cred_file_value(etc_path, "SPLUNK_MGMT_PASS")
+              or _cred_file_value(var_path, "SPLUNK_MGMT_PASS"))
+    return bool(user and pw)
 
 # Runtime paths (v1.3.2/v1.4.0): all runtime files live under Splunk's own var
 # tree ($SPLUNK_HOME/var/log/bucket_roller by default) — splunk-user accessible
@@ -260,6 +316,13 @@ def main():
     # The script must exist and be executable at the resolved path.
     if not (os.path.isfile(SCRIPT) and os.access(SCRIPT, os.X_OK)):
         refuse("migration script not found or not executable: %s" % SCRIPT)
+
+    # v1.7.0 FULL-MODE PARITY GUARD (owner safety demand): refuse BEFORE any
+    # spawn/log/probe when local management credentials are absent — full
+    # mode would migrate + roll hot WITHOUT parity proofs. mode=session and
+    # the credentialed CLI path are untouched (additive-only).
+    if mode == "full" and not parity_creds_available():
+        refuse(FULL_MODE_REFUSAL)
 
     # Launcher log: OUTSIDE the app dir (house lesson: runtime files under
     # etc/apps are wiped on redeploy) and under Splunk's own var tree

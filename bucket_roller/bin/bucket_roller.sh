@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.6.4 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.7.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -59,10 +59,21 @@
 # byte-identically without --session).
 # See README "Running without root (customer mode)" + "Session mode (zero
 # credentials)".
+# v1.7.0 (owner orders 2026-12-22: "I WANT ONLY ONE BUTTON, AND IT HAS TO DO
+# ALL THE THINGS" + "ITS NOT TINY COSMETIC IF WHEN I USE THE BIG RED BUTTON I
+# LOSE THE DATA I NEED = THE PARITY" + "PARITY DATA HAVE TO LIVE IN THE INDEX
+# SO IT DOESNT MATTER IF THE APP GETS REPLACED"): the UI's ONE button is the
+# session flow (capture -> detached rename -> AUTOMATIC post-restart verify
+# via the bucket_roller_auto_verify saved search + brverify indexes=auto);
+# parity evidence (PRE/POST eventcount rows + per-bucket verdicts) is
+# INDEX-RESIDENT via collect. Full mode is CLI-only from the UI's perspective
+# and REFUSES (MODE_REFUSED audit, exit 1, zero mutations) when local
+# management credentials are absent — full mode would migrate + roll hot
+# WITHOUT parity proofs. Credentialed CLI behaviour is byte-identical.
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.6.4"
+VERSION="1.7.0"
 
 # Color definitions
 RED='\033[0;31m'
@@ -406,9 +417,17 @@ Options:
                       PRE capture happens BEFORE the run as the logged-in user's
                       session (| brcapture ... -> run file under
                       $SPLUNK_HOME/var/lib/bucket-roller/runs/), POST verify
-                      AFTER it (| brverify ...). Pair with --yes/--indexes like
-                      the UI launcher does. All v1.4.0 flags/behaviour are
-                      unchanged when --session is absent.
+                      AFTER it runs AUTOMATICALLY (v1.7.0: saved search
+                      bucket_roller_auto_verify, every 5 min, | brverify
+                      indexes=auto; manual fallback | brverify indexes=<idx>).
+                      Pair with --yes/--indexes like the UI launcher does.
+                      All v1.4.0 flags/behaviour are unchanged when --session
+                      is absent — EXCEPT the v1.7.0 full-mode parity guard:
+                      without --session, local management credentials
+                      (--mgmt-user/--mgmt-pass, SPLUNK_MGMT_* env, or the
+                      credential file) are REQUIRED — full mode without them
+                      refuses (MODE_REFUSED audit, exit 1, zero mutations)
+                      because it would migrate + roll hot WITHOUT parity.
   --mgmt-user USER    Splunk management user for local dbinspect REST (Feature B)
                       (env: SPLUNK_MGMT_USER; host/port: SPLUNK_MGMT_HOST/SPLUNK_MGMT_PORT,
                       default localhost:8089)
@@ -2315,6 +2334,23 @@ if [[ $IS_ROOT -eq 0 ]]; then
     [[ -n "$BR_STARTUP_CHOWN_WARN" ]] && audit CHOWN_WARN - "$BR_STARTUP_CHOWN_WARN"
 fi
 
+# v1.7.0 FULL-MODE PARITY GUARD (owner safety demand: "ITS NOT TINY COSMETIC
+# IF WHEN I USE THE BIG RED BUTTON I LOSE THE DATA I NEED = THE PARITY").
+# Full mode's parity comes ONLY from management-credential REST snapshots;
+# without LOCAL mgmt credentials the run would migrate + roll hot with NO
+# parity proofs — silent loss of the deliverable. REFUSE before any
+# rename/roll/stop (the RUN line above is already audited, so the timeline
+# views render this refusal); audit MODE_REFUSED with the honest reason.
+# Session mode (--session) and --verify-only are out of scope; the app-stored
+# CM credential does NOT count for local parity. With credentials present
+# this block is a no-op — credentialed CLI behaviour byte-identical.
+if [[ $SESSION_MODE -eq 0 && $VERIFY_MODE -eq 0 && ( -z "$MGMT_USER" || -z "$MGMT_PASS" ) ]]; then
+    audit MODE_REFUSED - "full mode parity requires management credentials; in zero-credential posture use the session flow (Capture PRE + Verify) for parity proofs — full mode would migrate without parity"
+    log ERROR "MODE_REFUSED: full mode parity requires management credentials (SPLUNK_MGMT_USER/SPLUNK_MGMT_PASS env, --mgmt-user/--mgmt-pass flags, or the credential file) — in zero-credential posture use the session flow (the UI's one button: capture, rename, automatic verify; or --session + | brcapture / | brverify). Nothing was renamed, no hot bucket was rolled, Splunk was not stopped."
+    echo -e "${RED}${BOLD}MODE_REFUSED:${NC} full mode parity requires management credentials; in zero-credential posture use the session flow (Capture PRE + Verify) for parity proofs — full mode would migrate without parity." >&2
+    exit 1
+fi
+
 print_header
 if [[ $SESSION_MODE -eq 1 ]]; then
     echo -e "${YELLOW}${BOLD}WARNING:${NC} Session mode: this run will ${RED}shut down Splunk${NC} while it renames the legacy bucket directories (no hot roll, no REST, no credentials — see the --session help). The detached run survives the restart by design."
@@ -2579,8 +2615,8 @@ PARITY_PENDING=0
 # the PARITY_DETAIL / PARITY / SESSION_VERIFY audit lines). This run's job
 # ends at "splunkd is back up".
 if [[ $SESSION_MODE -eq 1 ]]; then
-    echo -e "${CYAN}Session mode: splunkd is back up — verify the migration with${NC}"
-    echo -e "${CYAN}  | brverify indexes=$(IFS=,; echo "${selected_indexes[*]}")${NC}  (or the Start Migration view's Verify button — same command, same zero-credential channel)."
+    echo -e "${CYAN}Session mode: splunkd is back up — the POST verify runs AUTOMATICALLY (saved search bucket_roller_auto_verify, every 5 min: | brverify indexes=auto). Watch the Start Migration view / Parity view; manual fallback:${NC}"
+    echo -e "${CYAN}  | dbinspect index=<idx> | eval local=replace(bucketId,\"^[^~]+~([0-9]+)~.*\",\"\\\\1\") | eval rec_index=mvindex(split(bucketId,\"~\"),0) | table rec_index,bucketId,startEpoch,local,eventCount,state,path | brverify indexes=<idx>${NC}  (same zero-credential channel; the canonical tail collects the proofs into index=bucket_roller — see README 'Session mode')."
 else
     if [[ -n "$MGMT_USER" && -n "$MGMT_PASS" ]]; then
         # Wait for splunkd to answer on the management port (any HTTP response = up).

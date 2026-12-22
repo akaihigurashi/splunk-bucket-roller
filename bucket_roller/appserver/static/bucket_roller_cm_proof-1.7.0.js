@@ -1,4 +1,4 @@
-/* calaguard · bucket_roller — "CM Proof" poll-now logic (v1.6.4).
+/* calaguard · bucket_roller — "CM Proof" poll-now logic (v1.7.0).
  *
  * v1.6.4: the proof scope is the AUDIT-EVIDENCED migrated-index set on this
  * node (index=bucket_roller audit actions GUID_RENAME / SESSION_RUN /
@@ -22,7 +22,7 @@
  * Owner order 2026-12-22: "i want a poll cm now button". This view's button
  * triggers ONE detached poller run through the app's br_cm_credentials
  * endpoint (POST action=poll, admin-only capability, same-origin __raw +
- * CSRF — citations as in bucket_roller_cm_setup-1.6.4.js). It does NOT block on
+ * CSRF — citations as in bucket_roller_cm_setup-1.7.0.js). It does NOT block on
  * the CM census (large clusters take tens of seconds): the handler returns
  * {started:true, ts} and this file watches GET status every ~3 s (bounded
  * ~90 s, AbortController) until cm_poll_status.json carries a verdict newer
@@ -31,7 +31,7 @@
  * No credential re-entry, nothing secret in any URL/response/log.
  *
  * LOADING CONTRACT (lab-proven, Splunk 9.4.16): the view root is
- * <dashboard script="bucket_roller_cm_proof-1.6.4.js"> — a <form> root without a
+ * <dashboard script="bucket_roller_cm_proof-1.7.0.js"> — a <form> root without a
  * <fieldset> preloaded but never executed the asset (2026-12-20 finding).
  * The counter panel itself is plain Simple XML SPL (four states via the
  * '# STATE:' marker transform br-extract-cmcounter-state).

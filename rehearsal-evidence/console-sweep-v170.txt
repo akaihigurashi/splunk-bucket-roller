@@ -1,0 +1,14 @@
+v1.7.0 CLICKTEST CONSOLE SWEEP (p1 UI, Playwright, 2026-12-22 ~22:40-23:00 UTC)
+Bar: ONLY the known KV-store 503 counts against the console bar:
+  GET /en-US/splunkd/__raw/servicesNS/admin/system/storage/collections/data/RecentlyViewedKO -> 503
+(Splunk's "recently viewed" KV collection — platform-side, app-independent, seen on every
+view since v1.4.x clicktests; documented in 160-lab-notes-v163.txt and earlier.)
+
+Per-view results (browser_console_messages level=error):
+  bucket_roller_parity          (186, 187, 189): 1 error = RecentlyViewedKO 503. CLEAN.
+  bucket_roller_replication     (188):            1 error = RecentlyViewedKO 503. CLEAN.
+  bucket_roller_cm_setup        (190):            1 error = RecentlyViewedKO 503. CLEAN.
+  bucket_roller_start_migration (181-185, earlier session): RecentlyViewedKO 503 only. CLEAN.
+
+No app-originated console errors (no bucket_roller JS exceptions, no dead-button
+class errors, no undefined derefs) on any view touched tonight.

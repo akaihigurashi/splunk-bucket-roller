@@ -1,5 +1,125 @@
 # Changelog
 
+## 1.7.0 — 2026-12-22
+
+### Added (owner demands 2026-12-22, verbatim — ALL in this one release)
+- **ONE BUTTON** (*"I WANT ONLY ONE BUTTON, AND IT HAS TO DO ALL THE THINGS"*):
+  the Start Migration view has EXACTLY ONE action button — *Migrate selected
+  index — capture, rename, verify*. One click orchestrates the zero-credential
+  session flow: PRE capture as the logged-in user's session (dbinspect →
+  `brcapture` → collect as `bucket_roller:eventcount phase=PRE`) → detached
+  session rename + restart (`| brstart … mode=session`, survives the splunkd
+  window by design) → AUTOMATIC post-restart verify (saved search
+  `bucket_roller_auto_verify`) → verdict + proofs while the page watches with
+  honest window messaging (restarting → server back → verdict; ~30 min budget,
+  named timeout + manual fallback, never a fake PASS; sessionStorage flight
+  survives reload/reconnect in the restart window). The red full-mode CTA, the
+  two session step buttons and the ingestion self-test button are REMOVED from
+  the UI (full mode CLI-only; session steps + `| brprobe` stay as SPL text).
+  Single-select enforced in the DOM (radios) AND server-side. New JS
+  `bucket_roller_start_migration-1.7.0.js` (dual-bind + MutationObserver kept
+  from v1.6.4).
+- **AUTO-VERIFY** (scheduler-owned, ZERO credential): `default/savedsearches.conf`
+  `[bucket_roller_auto_verify]` cron `*/5`, `dispatch.earliest_time=0`:
+  `| makeresults | eval pending=[| brpendingcount | return $pending] | where
+  pending>0 | map maxsearches=1 search="| dbinspect index=* | … | brverify
+  indexes=auto | appendpipe [collect POST] | collect verdicts"`. New generating
+  CSC `brpendingcount` (`bin/bucket_roller_pending.py`): cheap FILE SCAN of the
+  session run files counting RENAMED-unverified runs (no dbinspect, no network,
+  no credential — idle cost one file scan; lab-proven gate+map shape on p1
+  Splunk 9.4.16). `brverify indexes=auto` discovers the latest RENAMED-
+  unverified run, refuses cheaply (before stdin) when nothing is pending, marks
+  the run VERIFIED — **idempotent** (completed runs never re-verified; the gate
+  closes). **WARN if pending**: a RENAMED-unverified run >30 min gets ONE
+  `AUTO_VERIFY_STALE` audit WARN (once per run, `# auto_verify_warned=`
+  marker-guarded — not a phase marker; discovery ignores it). Disable:
+  Settings → Searches, reports and alerts (or `enableSched=0` local override) —
+  README documents it + the manual fallback.
+- **FULL-MODE SAFETY** (*"ITS NOT TINY COSMETIC IF WHEN I USE THE BIG RED BUTTON
+  I LOSE THE DATA I NEED = THE PARITY"*): full mode produces parity ONLY via
+  management-credential REST snapshots, so `mode=full` REFUSES before any
+  spawn/rename/roll/stop when no LOCAL management credential is resolvable
+  (env `SPLUNK_MGMT_USER`/`SPLUNK_MGMT_PASS`, `--mgmt-user/--mgmt-pass`, or the
+  credential file — the script's precedence; the app-stored CM credential does
+  NOT count). Refusal = `MODE_REFUSED` audit + exit 1 + zero mutations + honest
+  reason + session-flow pointer — in BOTH `bin/bucket_roller.sh` (CLI) and
+  `bin/bucket_roller_start.py` (CSC `mode=full`, pre-spawn). Credentialed CLI
+  v1.4.0 behaviour byte-identical (guard no-ops with credentials; `--session`
+  / `--verify` out of scope). UI note explains full mode is CLI-with-
+  credentials only.
+- **INDEX-RESIDENT PARITY** (*"PARITY DATA HAVE TO LIVE IN THE INDEX SO IT
+  DOESNT MATTER IF THE APP GETS REPLACED"*): `brcapture` PRE rows collect as
+  `bucket_roller:eventcount phase=PRE run_id=…` (pre-1.7.0 `session_snapshot`
+  rows keep rendering — read-only back-compat); `brverify` output contract
+  ADDITIVE: verdict rows keep the v1.4.0 8-column shape + trailing `run_id` +
+  `phase=VERDICT`, followed by POST echo rows (`phase=POST`, identity in
+  detail); the canonical tail (auto-verify saved search + `br_verify` macro +
+  manual pipelines) collects POST → `bucket_roller:eventcount` and verdicts →
+  `bucket_roller:parity`. The **Parity view reads the INDEX ONLY** — zero
+  run-file/TSV dependence for rendering (run files = discovery cache, TSVs =
+  CLI-compat); the Run dropdown scopes session rows by `run_id` (selector
+  union branch over eventcount/session_snapshot/parity run_ids). New props
+  stanzas `bucket_roller:parity` + `bucket_roller:peer_eventcount` +
+  transforms extracting phase/run_id/verdict/pre/post from the collect raw
+  format (belt-and-braces; collect preserves result fields natively —
+  lab-proven p1 9.4.16). README: **retention of `index=bucket_roller` IS the
+  evidence horizon**.
+- **GENERATION DEDUP**: Replication summary AND per-bucket table keep ONLY the
+  latest poll generation in the selected window (`_time >= latest_hdr - 5`;
+  belt-and-braces per-bucket dedup keeps the newest `_time` row per identity) —
+  multiple poll generations can never double-count, an old FAIL generation can
+  never mask a newer PASS; verdicts computed on the deduped set only; muted
+  "generation of <ts>" line in the summary. Same latest-generation check on
+  the CM Proof frozen counter panel (5 s window + `dedup cc_idx`).
+- **CROSS-PEER REPLICA PARITY** (*"it should check the event count of the
+  bucket on a DIFFERENT indexer and compare it with the original copy (the
+  eventcount)"*): `default/savedsearches.conf [bucket_roller_peer_eventcount]`
+  cron `*/5`, scheduler-owned, zero credential — `dbinspect index=*` scoped to
+  GUID-carrying buckets (internal indexes excluded), collected as
+  `bucket_roller:peer_eventcount` with `gen_ts` generation; runs on EVERY node
+  with the app (deploy via manager-apps bundle). Parity view cross-peer panel:
+  per migrated-scope bucket, origin POST eventcount (phase=POST host=origin /
+  CLI `_post.tsv`) vs each replica host's LATEST peer generation → `MATCH` /
+  `MISMATCH(delta)` / `REPLICA-MISSING` / `ORIGIN-MISSING` + summary +
+  generation ts; run selector + generation dedup; index-only. ABSENT state
+  (never a fake PASS): *"replica counts unavailable — install the app on the
+  cluster peers"*. README deployment prerequisite: app on the peers + clustered
+  `bucket_roller` index (`repFactor=auto`).
+
+### Changed
+- Cache-bust: view JS renamed to `-1.7.0.js` (start_migration rewritten for the
+  one-button flow; cm_setup/cm_proof comment/filename refs bumped), `script=`
+  pins + no-JS fallback console-404 string updated everywhere; zero stale
+  `-1.6.4.js` refs.
+- `searchbnf.conf`: `brverify indexes=<index>[,…]|auto`; new `[brpendingcount]`
+  syntax; `brcapture`/`brverify` descriptions carry the index-resident contract.
+- `macros.conf`: `br_capture` tail → collect as `bucket_roller:eventcount`;
+  `br_verify` = canonical verify pipeline WITH the index-resident collect tail.
+- Version lockstep 1.7.0: app.conf, bucket_roller.sh (header + VERSION + RUN
+  audit line), all 7 bin/*.py, 7 view footers, JS headers/filenames, README.
+
+### Fixed
+- `bucket_roller_parity.xml`: unescaped `<idx>` in the session-verdict NO DATA
+  appendpipe broke XML well-formedness (caught by the suite's parse gate) —
+  escaped.
+- `bucket_roller_parity.xml` cross-peer panel — Splunk 9.4.16 compatibility
+  (lab-proven p1, clicktest 2026-12-22): this build has NO `mvdifference` /
+  `setdifference` eval function; the missing-host set is now computed with
+  `mvexpand` + `keep_csv` match pattern (same semantics). Also lab-proven:
+  `mvexpand` KEEPS null-MV events, so an explicit `isnotnull(missing_host)`
+  guard drops origin rows when no replica host is missing anything.
+- `bucket_roller_parity.xml` cross-peer panel — same-host guard (lab-proven
+  p1, clicktest 2026-12-22): a node's own peer collector reports ITSELF
+  (`peer_host` == the host that ran the session run), which folded the
+  self-replica into the origin group and produced false ORIGIN-MISSING rows.
+  Stats now group by `(key, ph, grp)` and self rows are dropped BEFORE the
+  stats group-by (a post-stats `mvfind` sees null — stats eats non-group-by
+  fields; `values()`+`mvfind`, not `latest()`, which returns null when the
+  newest event's field is null). A single-node deployment now renders the
+  NAMED absent state ("install the app on the cluster peers"), never a fake
+  MATCH and never self-comparison noise. Pinned in `t14-onebutton.sh` (90
+  pins).
+
 ## 1.6.4 — 2026-12-22
 
 ### Fixed (CRITICAL — owner requirement, live customer still angry: proof panels flooded with `_audit` + all-index/all-bucket rows; dead Setup buttons; false "no-migration-scope" after older-version migrations)

@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.6.4** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback). Since v1.4.0 the tool is **root-optional**: it runs with the full root posture as root, or in unprivileged customer mode as the `splunk` user (no sudoers entry required) — see "Running without root (customer mode)".
+**Version 1.7.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the proofs from that index. Since v1.7.0 the Start Migration view has **ONE button** (owner order: "I WANT ONLY ONE BUTTON, AND IT HAS TO DO ALL THE THINGS"): one click captures PRE as your session, renames (detached, survives the restart), and the POST verify runs **automatically** after the restart — parity evidence is **index-resident** (app replacement loses nothing) and **cross-peer replica parity** compares the origin count with each replica indexer's count. Full mode (hot roll + REST parity) is **CLI-only** and **refuses without management credentials** (parity guard). Since v1.4.0 the tool is **root-optional**: it runs with the full root posture as root, or in unprivileged customer mode as the `splunk` user (no sudoers entry required) — see "Running without root (customer mode)".
 
 ## Purpose
 
@@ -28,12 +28,13 @@ The repository root contains a standard Splunk app directory `bucket_roller/`:
 bucket_roller/
 ├── appserver/
 │   └── static/
-│       ├── bucket_roller_start_migration-1.6.4.js  # Start Migration view logic (v1.3.0)
+│       ├── bucket_roller_start_migration-1.7.0.js  # Start Migration view logic (v1.7.0 one button)
 │       ├── img/    # calaguard-logo-horizontal-on-dark.svg — official logo in the view header bands
 │       └── fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
 │   ├── app.conf          # [launcher] version = 1.4.0 (keep in sync with the script)
-│   ├── commands.conf     # brstart CSC registration (v1.3.0)
+│   ├── commands.conf     # brstart/brcapture/brverify/brprobe/brpendingcount CSC registration
+│   ├── savedsearches.conf # v1.7.0: bucket_roller_auto_verify (automatic post-restart verify) + bucket_roller_peer_eventcount (cross-peer collector)
 │   ├── searchbnf.conf    # Search Assistant syntax for the CSC (v1.3.0)
 │   ├── data/ui/
 │   │   ├── nav/default.xml            # app nav: Overview / Start Migration / Movements / Parity / Replication
@@ -302,28 +303,51 @@ per index is the legacy-bucket directories — `db_*`/`rb_*`/`tb_*` **without** 
 GUID suffix — that is what a run would touch). Stage further indexes
 sequentially by volume — proofs are frozen per-run sets, and the SERVER
 enforces the rule too (`brstart mode=session` / `brcapture` refuse multi-index
-argv; the v1.4.0 CLI `mode=full` path is unchanged), ONE red CTA, and a live audit timeline of the latest run below (auto-refresh
+argv), ONE red CTA, and a live audit timeline of the latest run below (auto-refresh
 30 s; honest empty states: "no run yet" / actions appear as they happen — never a wall
-of zeros). v1.5.0 adds a **Session mode** section below the red CTA (same index
-selection): two aubergine interface buttons — *1 · Capture PRE + start session rename*
-and *2 · Verify after the restart* — driving the zero-credential flow (see "Session
-mode" below). Brand rule kept: the red CTA stays the view's ONE accent.
+of zeros). **v1.7.0 ONE BUTTON** (owner order: *"I WANT ONLY ONE BUTTON, AND IT
+HAS TO DO ALL THE THINGS"*): the view has EXACTLY ONE action button —
+*Migrate selected index — capture, rename, verify*. One click orchestrates the
+whole zero-credential session flow: PRE capture as your session → detached
+session rename (the server restarts ~a minute; the run survives it) → the POST
+verify runs **AUTOMATICALLY** after the restart (saved search
+`bucket_roller_auto_verify`, every 5 min, zero credentials) → verdict + proofs
+render here while the page watches (honest window messaging: "server
+restarting" → "server is back — verify runs on the next scheduler tick" →
+verdict PASS/FAIL with tallies). No second click. The old full-mode dispatch
+and the two session step buttons are GONE from the UI: full mode is CLI-only
+(and refuses without management credentials — see "Full mode is CLI-only"
+below); the session steps are SPL fallback TEXT. Brand rule kept: the red CTA
+stays the view's ONE accent.
 
-How it works:
+How it works (v1.7.0 one-button flow):
 
-- The CTA dispatches the app's custom search command **`brstart`**
-  (`default/commands.conf` → `bin/bucket_roller_start.py`, executed by splunkd as the
-  `splunk` user) over same-origin Splunk REST:
-  `POST /en-US/splunkd/__raw/servicesNS/nobody/bucket_roller/search/jobs`
-  (`nobody` = the documented shared-app namespace; poll `dispatchState`, read `results`).
-- The CSC validates the index names (same allowlist as the script), **refuses** when
-  another run holds the lock or a prerequisite is missing, then spawns the run detached
-  (v1.4.0: DIRECTLY as the current user — no sudo):
-  `setsid + nohup <app>/bin/bucket_roller.sh --yes --indexes <csv>
-  </dev/null >>$SPLUNK_HOME/var/log/bucket_roller/bucket_roller_launcher.log 2>&1 &`
-- The CSC returns ONE honest status line (`launched: …` / `refused: …`), which the view
-  displays. There is no mock data anywhere; if JavaScript cannot run in the view, an SPL
-  fallback anchor performs the exact same action.
+- The ONE CTA dispatches, in the logged-in user's session (same-origin Splunk
+  REST: `POST /en-US/splunkd/__raw/servicesNS/nobody/bucket_roller/search/jobs`
+  — `nobody` = the documented shared-app namespace; poll `dispatchState`, read
+  `results`):
+  1. **capture** — the v1.4.0 dbinspect pipeline → `brcapture indexes=<idx>
+     run_id=<rid>` → `| collect index=bucket_roller sourcetype=bucket_roller:eventcount`
+     (PRE rows are INDEX-RESIDENT: `phase=PRE`, `run_id`); the run file stays as
+     the discovery cache. The page confirms the capture through the index when
+     `collect` consumes the rows.
+  2. **rename** — `| brstart indexes=<idx> mode=session`: the CSC validates,
+     refuses on lock/prerequisite problems and spawns `bucket_roller.sh
+     --session` detached (`setsid + nohup … >>bucket_roller_launcher.log 2>&1 &`),
+     which survives the splunkd restart by design. The status line
+     (`launched: …` / `refused: …`) is displayed; if splunkd is already in the
+     restart window the status may be unavailable — the page says so honestly
+     and keeps watching (the spawn survives it).
+  3. **watch** — the page polls the audit index for THIS run_id's
+     `SPLUNK_START` / `SESSION_VERIFY` / `AUTO_VERIFY_STALE` lines (15 s
+     cadence, ~30 min budget) and renders the verdict when the automatic
+     verify lands. A reload/reconnect during the restart window resumes the
+     watch from sessionStorage — the transaction is never lost. Budget
+     exhausted = an honest named timeout with the manual fallback, never a
+     fake PASS.
+- If JavaScript cannot run in the view, SPL fallback anchors/text below
+  perform the same three steps (capture macro, rename anchor, automatic
+  verify + manual fallback macro).
 
 ### Prerequisites (one-time, per instance)
 
@@ -382,9 +406,11 @@ audit lines are written but **never ingested**. The tool's self-heal regenerates
 is not even guaranteed the `bucket_roller` INDEX definition reached the peer via
 the CM bundle.
 
-The **Test ingestion now** button (Start Migration view) — or `| brprobe` from
-any search — proves and repairs the whole path with ZERO credentials before you
-trust a run. It runs as the splunk user under splunkd (no network call, no
+`| brprobe` from any search proves and repairs the whole path with ZERO
+credentials before you trust a run. (v1.7.0: the old **Test ingestion now**
+button was REMOVED from the Start Migration view — the view has exactly ONE
+action button; the self-test stays available as SPL.) It runs as the splunk
+user under splunkd (no network call, no
 credential, no sudo) and surfaces each preflight check as its own honest result
 row (`check,status,detail`, with the exact fix command on FAIL):
 
@@ -476,12 +502,16 @@ The three commands:
 
 | Step | Command | What it does |
 |---|---|---|
-| PRE capture | `\| brcapture indexes=<idx> [run_id=<id>]` | consumes the dbinspect rows on stdin, writes them to the run file `$SPLUNK_HOME/var/lib/bucket-roller/runs/<run_id>.tsv` (0600, splunk-writable), re-emits them enriched so a trailing `\| collect index=bucket_roller sourcetype=bucket_roller:session_snapshot` indexes them. `run_id` is optional (generated `run_<UTCts>` when absent); the UI passes its own so the status poll can name it. **v1.6.3:** ONE index per run (multi-index argv refused); `maxinputs=0` (unlimited — the old 5000 cap silently truncated the pipeline); a requested index with 0 PRE rows emits a WARN row + `SESSION_CAPTURE_WARN` audit, and the run header records `captured_indexes=` |
-| Rename | `\| brstart indexes=<idx> mode=session` | spawns `bucket_roller.sh --session` detached (v1.6.3: multi-index `mode=session` refused server-side — one index per run; `mode=full` unchanged) — rename-only half: no REST, no credential resolution, no hot roll (`ROLL_HOT_SKIPPED_SESSION` audited), usual audited renames + splunkd stop/restart; discovers/marks the session run files (`# phase=RENAMED`) itself |
-| POST verify | `\| brverify indexes=<csv> [run_id=<id>]` | consumes the POST dbinspect rows, **auto-discovers the latest INCOMPLETE run** for the indexes (no run-id copy-paste by the operator), compares PRE vs POST per bucket and writes `PARITY_DETAIL` lines in v1.4.0's exact format to the audit log (→ index=bucket_roller → the Movements/Parity views render them unchanged), per-index `PARITY` + `PARITY TOTAL` aggregates + a `SESSION_VERIFY` summary; marks the run `# phase=VERIFIED`. Verdict rows also come back on stdout. **v1.6.3:** a run whose requested indexes (header `indexes=`) include an index with ZERO PRE rows verdicts **FAIL with reason partial-capture** (surfaced in the UI verdict line) — never PASS on a captured subset |
+| PRE capture | `\| brcapture indexes=<idx> [run_id=<id>]` | consumes the dbinspect rows on stdin, writes them to the run file `$SPLUNK_HOME/var/lib/bucket-roller/runs/<run_id>.tsv` (0600, splunk-writable — the discovery cache), re-emits them enriched so a trailing `\| collect index=bucket_roller sourcetype=bucket_roller:eventcount` indexes them as **`phase=PRE` with `run_id`** (v1.7.0 index-resident parity; pre-1.7.0 rows used `session_snapshot` and still render — read-only back-compat). `run_id` is optional (generated `run_<UTCts>` when absent); the UI passes its own so the status poll can name it. **v1.6.3:** ONE index per run (multi-index argv refused); `maxinputs=0` (unlimited — the old 5000 cap silently truncated the pipeline); a requested index with 0 PRE rows emits a WARN row + `SESSION_CAPTURE_WARN` audit, and the run header records `captured_indexes=` |
+| Rename | `\| brstart indexes=<idx> mode=session` | spawns `bucket_roller.sh --session` detached (v1.6.3: multi-index `mode=session` refused server-side — one index per run) — rename-only half: no REST, no credential resolution, no hot roll (`ROLL_HOT_SKIPPED_SESSION` audited), usual audited renames + splunkd stop/restart; discovers/marks the session run files (`# phase=RENAMED`) itself. **v1.7.0:** `mode=full` REFUSES before any spawn without local management credentials (parity guard — see "Full mode is CLI-only" below); `mode=session` is unchanged |
+| POST verify | `\| brverify indexes=<csv> [run_id=<id>]` — or **`\| brverify indexes=auto`** (v1.7.0 automatic entry point) | consumes the POST dbinspect rows, auto-discovers the run to verify (`indexes=<csv>`: latest INCOMPLETE run for those indexes; `indexes=auto`: the latest RENAMED-unverified run — refuses cheaply, before reading stdin, when nothing is pending), compares PRE vs POST per bucket and writes `PARITY_DETAIL` lines in v1.4.0's exact format to the audit log (→ index=bucket_roller → the Movements/Parity views render them unchanged), per-index `PARITY` + `PARITY TOTAL` aggregates + a `SESSION_VERIFY` summary; marks the run `# phase=VERIFIED` (idempotent — a verified run is never re-verified). **v1.7.0 output contract (additive):** verdict rows keep the v1.4.0 8-column shape and gain TWO trailing columns — `run_id` + `phase=VERDICT`; AFTER them, the POST dbinspect rows of the run's indexes are re-emitted as `phase=POST` echo rows (identity in detail). The canonical tail collects BOTH into the index (`appendpipe [| where phase="POST" \| collect index=bucket_roller sourcetype=bucket_roller:eventcount] \| where phase="VERDICT" \| collect index=bucket_roller sourcetype=bucket_roller:parity`) — PRE/POST/verdicts are INDEX-RESIDENT. **v1.6.3:** a run whose requested indexes (header `indexes=`) include an index with ZERO PRE rows verdicts **FAIL with reason partial-capture** — never PASS on a captured subset |
 
 Full pipelines (the exact v1.4.0 dbinspect query as a pipeline; `rec_index` rides
-along because `collect` renames a result field named `index` on metadata collision):
+along because `collect` renames a result field named `index` on metadata collision).
+v1.7.0: both tails collect the proofs into the index — PRE as
+`bucket_roller:eventcount phase=PRE`, POST echoes as `phase=POST`, verdicts as
+`bucket_roller:parity` (index-resident; the macros `` `br_capture(<idx>,<run_id>)` ``
+/ `` `br_verify(<idx>)` `` expand to exactly these minus the leading `| `):
 
 ```
 | dbinspect index=web
@@ -489,7 +519,7 @@ along because `collect` renames a result field named `index` on metadata collisi
 | eval rec_index=mvindex(split(bucketId,"~"),0)
 | table rec_index,bucketId,startEpoch,local,eventCount,state,path
 | brcapture indexes=web
-| collect index=bucket_roller sourcetype=bucket_roller:session_snapshot
+| collect index=bucket_roller sourcetype=bucket_roller:eventcount
 ```
 
 ```
@@ -498,7 +528,13 @@ along because `collect` renames a result field named `index` on metadata collisi
 | eval rec_index=mvindex(split(bucketId,"~"),0)
 | table rec_index,bucketId,startEpoch,local,eventCount,state,path
 | brverify indexes=web
+| appendpipe [| where phase="POST" | collect index=bucket_roller sourcetype=bucket_roller:eventcount]
+| where phase="VERDICT" | collect index=bucket_roller sourcetype=bucket_roller:parity
 ```
+
+(The automatic verify dispatches the same shape with `indexes=auto` over
+`dbinspect index=*` — saved search `bucket_roller_auto_verify`, gated by the
+cheap `brpendingcount` file scan.)
 
 **Verdict rules.** Scope = legacy-at-PRE buckets (`pre_legacy=1`), matched POST by
 `(creationTime, localId)` — the identity pair that survives GUID_RENAME. Warm/cold
@@ -524,13 +560,15 @@ lines: `# phase=RENAMED …` (the `--session` run) and `# phase=VERIFIED …`
 (brverify — the run is then COMPLETE; discovery skips it). Override the directory
 with `BUCKET_ROLLER_RUNS_DIR`.
 
-**UI two-step transaction.** Step 1 remembers its single-index selection
-(sessionStorage, surviving the restart-window reconnect/reload); step 2 verifies
-THAT index even when the current candidate list is empty — the legacy list only
-offers indexes carrying GUID-less bucket dirs and the rename consumes exactly
-those, so after step 1 the index legitimately leaves the list (p1 lab truth,
-gate G2). v1.6.3: the list is single-select (radio) — one index per run by
-design, enforced server-side as well.
+**UI one-button transaction (v1.7.0).** The single red CTA remembers its
+single-index selection + run_id (sessionStorage, surviving the restart-window
+reconnect/reload) and then WATCHES for the automatic verdict — the verify that
+used to be a manual step 2 is now the scheduler's job. The rename consumes the
+selected index's legacy bucket dirs, so after the click the index legitimately
+leaves the candidate list (p1 lab truth, gate G2) — expected, not data loss;
+the watch names the run from its stored selection. v1.6.3: the list is
+single-select (radio) — one index per run by design, enforced server-side as
+well.
 
 **CM replication proof.** Session mode ships zero credentials, so the in-run CM
 proof (Feature C, which needs CM_* credentials) is **skipped by design** — the run
@@ -542,9 +580,120 @@ already present in index=bucket_roller. No credentials anywhere.
 
 **CLI parity.** The same flow from the CLI (no UI): run the `brcapture` pipeline in
 any search, then `bucket_roller.sh --session --yes --indexes <csv>`, then the
-`brverify` pipeline. `--session` and `--verify` do NOT combine (session
-verification is `| brverify`); the combination refuses with exit 1. All v1.4.0
-flags/audit shapes/exit codes are byte-identical when `--session` is absent.
+`brverify` pipeline (or nothing at all — the automatic verify runs on its own;
+manual fallback `| br_verify(<idx>)`). `--session` and `--verify` do NOT combine
+(session verification is `| brverify`); the combination refuses with exit 1.
+All v1.4.0 flags/audit shapes/exit codes are byte-identical when `--session` is
+absent — EXCEPT the v1.7.0 full-mode parity guard: without `--session`, local
+management credentials are REQUIRED (full mode without them refuses — see
+"Full mode is CLI-only" below).
+
+## v1.7.0 — one button, automatic verify, index-resident parity
+
+Owner demands 2026-12-22 (verbatim) and what shipped:
+
+### One button (owner: *"I WANT ONLY ONE BUTTON, AND IT HAS TO DO ALL THE THINGS"*)
+
+The Start Migration view has **exactly one action button** — *Migrate selected
+index — capture, rename, verify*. One click = PRE capture (your session) →
+detached session rename + restart → **automatic** post-restart verify →
+verdict + proofs, with the page watching (honest window messaging: restarting →
+server back → verdict; reload/reconnect resumes the watch). The red full-mode
+CTA and the two session step buttons were REMOVED from the UI; the session SPL
+steps remain as fallback TEXT. Single-select is enforced in the DOM (radios)
+AND server-side (`brstart mode=session` / `brcapture` refuse multi-index).
+
+### Automatic verify — saved search `bucket_roller_auto_verify` (owner: the button "has to do ALL the things")
+
+`default/savedsearches.conf [bucket_roller_auto_verify]` — cron `*/5`, runs as
+its owner (the installing admin's session context): **ZERO credentials**, no
+network beyond splunkd's own search plane. Every tick:
+
+1. cheap gate — `| makeresults | eval pending=[| brpendingcount | return $pending] | where pending>0`:
+   `brpendingcount` (`bin/bucket_roller_pending.py`, generating CSC) is a plain
+   FILE SCAN of `$SPLUNK_HOME/var/lib/bucket-roller/runs/*.tsv` counting runs
+   marked RENAMED but NOT VERIFIED. Idle cost = one makeresults + one file
+   scan; the dbinspect pipeline is never dispatched when nothing is pending.
+2. only when pending — `| map maxsearches=1 search="| dbinspect index=* | … |
+   brverify indexes=auto | appendpipe [collect POST rows] | collect verdict rows"`
+   (the canonical index-resident tail). `indexes=auto` discovers the latest
+   RENAMED-unverified run, refuses cheaply (before reading stdin) when nothing
+   is pending, verifies PRE vs POST, marks the run VERIFIED.
+
+**Idempotent:** completed (VERIFIED) runs are never re-verified — the gate
+closes and the map search never runs. **Honest staleness:** a RENAMED-unverified
+run older than 30 minutes gets ONE `AUTO_VERIFY_STALE` audit WARN (once per
+run, marker-guarded in the run file) naming the run + the scheduler to check.
+Lab-proven on p1 (Splunk 9.4.16): the eval-subsearch gate + map shape dispatch
+and gate correctly; idle ticks cost one file scan.
+
+**Disable:** Settings → Searches, reports and alerts → `bucket_roller_auto_verify`
+→ Disable, or set `enableSched = 0` in a `local/savedsearches.conf` override.
+The one-button flow still migrates; verification then needs the manual SPL
+fallback (`` `br_verify(<idx>)` `` — same zero-credential channel).
+
+### Full mode is CLI-only + credential requirement (owner: *"ITS NOT TINY COSMETIC IF WHEN I USE THE BIG RED BUTTON I LOSE THE DATA I NEED = THE PARITY"*)
+
+Full mode (hot roll + REST parity) produces parity ONLY via management-credential
+REST snapshots. Since v1.7.0 it is **CLI-only** and **REFUSES before any spawn /
+rename / roll / stop** when no local management credential is resolvable
+(`SPLUNK_MGMT_USER`+`SPLUNK_MGMT_PASS` env, `--mgmt-user/--mgmt-pass` flags, or
+the credential file — the script's own precedence; the app-stored CM credential
+does NOT count for local parity). Refusal = `MODE_REFUSED` audit line + exit 1 +
+zero mutations, with the honest reason and a pointer to the session flow. The
+Start Migration view explains this in its UI note. **Credentialed CLI
+behaviour is byte-identical to v1.4.0** (the guard is a no-op when credentials
+are present; `--session` and `--verify` are out of scope).
+
+### Index-resident parity (owner: *"PARITY DATA HAVE TO LIVE IN THE INDEX SO IT DOESNT MATTER IF THE APP GETS REPLACED"*)
+
+- `brcapture` PRE rows collect as `bucket_roller:eventcount` **`phase=PRE`**
+  with `run_id` (pre-1.7.0 `session_snapshot` rows keep rendering — read-only
+  back-compat).
+- `brverify` emits per-bucket verdict rows (`phase=VERDICT`, `run_id`, idx,
+  bucket identity, pre, post, verdict, delta, detail) and POST echo rows
+  (`phase=POST`); the canonical tail collects them into
+  `bucket_roller:parity` + `bucket_roller:eventcount`. Auto-verify identical.
+- The **Parity view reads the INDEX ONLY** — zero run-file / on-disk-TSV
+  dependence for rendering; delete or lose the run files and the proof stays.
+  The Run dropdown scopes session rows by `run_id`. props/transforms extract
+  `phase`/`run_id`/`verdict`/`pre`/`post` from the collect raw format too
+  (belt-and-braces).
+- Run files = discovery cache / CLI-compat; TSVs = CLI-compat only.
+- **Retention horizon:** the evidence lives exactly as long as
+  `index=bucket_roller` — retention of that index IS the evidence horizon
+  (operator policy; the app itself can be replaced/upgraded without losing a
+  single proof).
+
+### Generation semantics (proofs never double-count)
+
+Each CM poll (and each shell replication run) writes ONE **generation** (its
+header timestamp). The Replication summary AND the per-bucket table keep ONLY
+the latest generation in the selected window (`_time >= latest_hdr - 5`,
+belt-and-braces: per-bucket dedup keeps the newest `_time` row per bucket
+identity) — multiple poll generations can never double-count buckets, and an
+old FAIL generation can never mask a newer PASS. The summary names the
+generation timestamp ("generation of <ts>"). The CM Proof frozen counter panel
+applies the same latest-generation check.
+
+### Cross-peer replica parity (owner: *"it should check the event count of the bucket on a DIFFERENT indexer and compare it with the original copy (the eventcount)"*)
+
+- `default/savedsearches.conf [bucket_roller_peer_eventcount]` — cron `*/5`,
+  scheduler-owned, ZERO credentials: `dbinspect index=*` scoped to
+  GUID-carrying buckets (the cluster-relevant set; internal indexes excluded),
+  collected as `bucket_roller:peer_eventcount` with a `gen_ts` generation —
+  **runs on EVERY node with the app installed**.
+- The Parity view's cross-peer panel compares, per migrated-scope bucket: the
+  origin POST eventcount (`phase=POST`, host=origin; or CLI `_post.tsv`) vs
+  each replica host's LATEST peer generation → `MATCH` / `MISMATCH(delta)` /
+  `REPLICA-MISSING` (a replica host that reports other buckets but not this
+  one) / `ORIGIN-MISSING`, plus a summary and the generation timestamp. Run
+  selector + generation dedup apply; index-only rendering.
+- **Absent state (never a fake PASS):** with no peer rows the panel names
+  *"replica counts unavailable — install the app on the cluster peers"*.
+- **Deployment prerequisite:** the app must be installed on the cluster peers
+  (manager-apps bundle) and `index=bucket_roller` must be clustered
+  (`repFactor = auto`) so peer-collected events replicate.
 
 ## CM credentials — automatic replication checks (v1.6.2)
 
@@ -680,7 +829,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mod
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
 ./bucket_roller/bin/bucket_roller.sh --session --yes --indexes web   # v1.5.0 session mode: rename-only half, zero credentials
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.6.4
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.7.0
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 

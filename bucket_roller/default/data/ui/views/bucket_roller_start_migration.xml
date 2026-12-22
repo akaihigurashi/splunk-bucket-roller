@@ -1,19 +1,6 @@
-<dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration-1.6.4.js">
+<dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration-1.7.0.js">
   <label>bucket_roller — Start Migration</label>
-  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick ONE index (single-select — one index per run by design since v1.6.3; stage further indexes sequentially by volume), one red CTA dispatches the brstart custom command, which validates, refuses on lock/prerequisite problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
-
-  <!-- Historical annotations (moved out of the description text in v1.5.4 —
-       cosmetic; records WHEN features shipped, not current behavior):
-       v1.5.0 added the INGESTION SELF-TEST (zero credentials): a "Test
-       ingestion now" button dispatches the brprobe command (preflight checks
-       on the resolved log dir, local/inputs.conf regeneration for non-default
-       SPLUNK_HOME peers, index definition + effective monitor stanza via btool
-       — no auth), writes one INGEST_PROBE audit line, then confirms it reached
-       index=bucket_roller in the logged-in user's session — proving the audit
-       path before trusting a run. v1.5.0 also added SESSION MODE (zero
-       credentials): the same selection drives a brcapture PRE capture +
-       session rename + brverify POST verify flow — every search step runs as
-       the logged-in user's session. -->
+  <description>v1.7.0 ONE BUTTON (owner order: "I WANT ONLY ONE BUTTON, AND IT HAS TO DO ALL THE THINGS"): pick ONE index (single-select — one index per run by design since v1.6.3), click the ONE red button — it captures PRE as your session, spawns the detached session rename (server restarts ~a minute, the run survives it), and the POST verify runs AUTOMATICALLY after the restart (saved search bucket_roller_auto_verify, every 5 min, zero credentials). Watch here: the timeline auto-refreshes and the verdict panel renders SESSION_VERIFY when it lands — no second click. Parity evidence is INDEX-RESIDENT (PRE/POST eventcounts + per-bucket verdicts + cross-peer replica counts in index=bucket_roller) — app replacement loses nothing. Full mode (hot roll + REST parity) is CLI-only and requires management credentials — it refuses without them (parity guard).</description>
 
   <!--
     WHY THIS VIEW LOOKS THE WAY IT DOES:
@@ -21,25 +8,23 @@
       loads via the root-element `script=` attribute (Splunk 9.4 Simple XML
       Reference lists `script` for dashboard roots — "comma-separated list of
       custom .js files ... in appserver/static"). See
-      appserver/static/bucket_roller_start_migration-1.6.4.js for the REST/CSRF
+      appserver/static/bucket_roller_start_migration-1.7.0.js for the REST/CSRF
       citations (servicesNS/nobody shared-app namespace, POST search/jobs ->
       sid -> dispatchState -> results).
     - ROOT IS <dashboard>, NOT <form> (corrected 2026-12-20; lab finding,
       Splunk 9.4.16): a <form> root WITHOUT a <fieldset> had the JS asset
-      XHR-preloaded (HTTP 200, text/javascript) but never executed — no
-      <script> tag injected, view JS init never ran. The dashboard root is
-      the fix (live re-verification pending). This view has no inputs — the
-      candidate list is JS-generated DOM, the timeline is a plain table panel
-      — so dashboard semantics are correct. Provenance correction: an earlier
-      note here implied script= loading was legacy-proven; that was false —
-      the legacy archive tree (archive/legacy-app-v3.2.2/source) contains
-      ZERO `script=` usages. The documented mechanism + this lab finding are
-      the true provenance. What IS legacy-proven and stays true: static anchors
-      in <html> panels are clickable (probe evidence), and the run's
-      detached-spawn / restart-survival design (README).
+      XHR-preloaded but never executed. The dashboard root is the fix. This
+      view has no inputs — the candidate list is JS-generated DOM, the
+      timeline/verdict are plain table panels — so dashboard semantics are
+      correct.
     - The CTA is a real <button> driven by that JS; if JS never runs, the list
-      area says so honestly and the SPL fallback anchor below performs the
-      exact same action.
+      area says so honestly and the SPL fallback anchors below perform the
+      same steps.
+    - v1.7.0: EXACTLY ONE action button (the red CTA). The old full-mode
+      dispatch, the two session step buttons and the ingestion self-test
+      button are gone from the UI — full mode is CLI-only (with the parity
+      credential guard), the session steps are the ONE click, and the
+      ingestion self-test stays available as SPL (| brprobe).
     - Brand: ONE accent-red CTA per view (#d8232a); warnings are icon+word,
       never red alone; calm, precise voice.
   -->
@@ -72,11 +57,6 @@
           .br-summary { font-weight: 600; color: #3a1030; margin: 12px 0 8px 0; }
           .br-cta { background: #d8232a; color: #ffffff; border: none; border-radius: 8px; padding: 10px 22px; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 600; font-size: 15px; cursor: pointer; }
           .br-cta:disabled { opacity: 0.45; cursor: default; }
-          /* v1.5.0 session-mode actions: aubergine (interface) fill — the view
-             keeps exactly ONE accent-red CTA (the migration button above);
-             brand rule: red is the accent, aubergine is the interface. */
-          .br-cta2 { background: #3a1030; color: #ffffff; border: none; border-radius: 8px; padding: 10px 22px; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 600; font-size: 15px; cursor: pointer; }
-          .br-cta2:disabled { opacity: 0.45; cursor: default; }
           .br-status { display: flex; gap: 10px; align-items: baseline; border: 1px solid #e3d8e0; border-radius: 8px; background: #ffffff; padding: 10px 14px; margin-top: 12px; font-size: 14px; }
           .br-status .br-icon { font-weight: 700; }
           .br-ok .br-icon { color: #1d7348; }
@@ -84,15 +64,6 @@
           .br-fail .br-icon { color: #d8232a; }
           .br-warn .br-icon { color: #3a1030; }
           .br-info .br-icon { color: #5f5360; }
-          /* v1.5.0 ingestion self-test result rows (brprobe preflight) */
-          .br-probe-row { display: flex; gap: 8px; align-items: baseline; padding: 5px 0; border-bottom: 1px solid #e3d8e0; font-size: 13px; }
-          .br-probe-row:last-child { border-bottom: none; }
-          .br-probe-check { font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace; color: #3a1030; font-weight: 600; min-width: 128px; }
-          .br-probe-st { font-weight: 700; white-space: nowrap; }
-          .br-probe-st.ok { color: #1d7348; }
-          .br-probe-st.fail { color: #d8232a; }
-          .br-probe-st.warn { color: #3a1030; }
-          .br-probe-detail { color: #5f5360; flex: 1; }
           .br-fallback a { color: #3a1030; }
           .br-foot { border-top: 1px solid #e3d8e0; margin-top: 24px; padding-top: 12px; color: #5f5360; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
           .br-foot .br-wordmark { font-size: 14px; color: #3a1030; }
@@ -100,32 +71,18 @@
         <div class="br" id="br-start">
           <div class="br-band">
             <img src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" style="height:34px;display:block;" />
-            <span class="br-band-title">bucket_roller — start migration</span>
+            <span class="br-band-title">bucket_roller — start migration · one button</span>
           </div>
 
           <div class="br-warnstrip" role="alert">
             <span class="br-icon">(!)</span>
-            <span><strong>Potentially disruptive:</strong> a migration run rolls hot buckets,
-            then <strong>stops Splunk</strong> while it renames bucket directories, and starts
-            Splunk again. The detached run is designed to survive that window (lab-rehearsed;
-            see README). One run at a time — the app refuses a second start while one is in
-            progress. Take a backup or snapshot first if this instance holds data you cannot
-            recreate.</span>
+            <span><strong>Potentially disruptive:</strong> the migration <strong>stops Splunk</strong>
+            while it renames bucket directories, and starts Splunk again (~a minute; session mode
+            never rolls hot — hot buckets reopen on restart). The detached run is designed to survive
+            that window (lab-rehearsed; see README), and the verify runs automatically afterwards.
+            One run at a time — the app refuses a second start while one is in progress. Take a
+            backup or snapshot first if this instance holds data you cannot recreate.</span>
           </div>
-
-          <!-- v1.5.0 INGESTION SELF-TEST (zero credentials). Brand: aubergine
-               interface button — the red migration CTA below stays the view's
-               ONE accent. This is the prerequisite proof: the migration's
-               Movements/Parity/Replication verdicts are only as trustworthy as
-               the audit ingestion behind them. -->
-          <div class="br-h2">Ingestion self-test — prove the audit path before you trust a run</div>
-          <div class="br-muted" style="margin-bottom:8px">A migration's proofs (Movements, Parity, Replication) read the tool's <span class="br-mono">bucket_roller_audit.log</span> through <span class="br-mono">index=bucket_roller</span>. This zero-credential self-test walks the whole path — log file → <span class="br-mono">inputs.conf</span> monitor stanza → index → visible in a search <strong>in your logged-in session</strong> — and repairs the classic trap: on a peer whose SPLUNK_HOME is not <span class="br-mono">/opt/splunk</span> the shipped config still monitors the packaged <span class="br-mono">/opt/splunk</span> path (which does not exist there), so audit lines are written but never ingested until the tool's self-heal regenerates <span class="br-mono">local/inputs.conf</span> on a run. It also confirms the <span class="br-mono">bucket_roller</span> index definition actually reached this node (CM bundle). No credential files, no password env vars, no password flags, no sudo.</div>
-          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-            <button type="button" class="br-cta2" id="br-probe-run">Test ingestion now</button>
-          </div>
-          <div class="br-status br-info" id="br-probe-status"><span class="br-icon">(i)</span><span>Click to run the preflight checks + write a probe line, then confirm it reached the index in your session (~240s).</span></div>
-          <div class="br-card" id="br-probe-results" style="display:none;margin-top:12px"></div>
-          <div class="br-muted br-fallback" style="margin-top:8px">SPL fallback (no JavaScript): run <span class="br-mono">| brprobe</span> in the Search app (it prints the preflight rows and writes the probe line), then confirm ingestion with <span class="br-mono">index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE</span>.</div>
 
           <div class="br-h2">1 — Migration candidates (single-select)</div>
           <div class="br-muted" style="margin-bottom:8px">Indexes carrying at least one legacy
@@ -135,53 +92,52 @@
           selection — proofs are frozen per-run sets, and staged runs by volume keep every
           proof complete and auditable. The server enforces the same rule (multi-index
           session dispatches are refused). dbinspect lists loaded buckets; the CLI filesystem
-          scan stays authoritative.</div>
+          scan stays authoritative. <strong>Which path when:</strong> the ONE button below is the
+          zero-credential session flow (recommended — capture, rename, automatic verify, parity
+          proofs in the index); full mode (rolls hot buckets + REST parity) is CLI-only since
+          v1.7.0 and ONLY with management credentials — without them it refuses (parity guard:
+          full mode would migrate without parity).</div>
           <div class="br-card" id="br-start-list">
             <div class="br-muted">Loading migration candidates from dbinspect… If this message
             stays, JavaScript did not run in this view — use the SPL fallback below, which
-            performs the exact same action.</div>
+            performs the exact same steps.</div>
           </div>
 
           <div class="br-summary" id="br-start-summary">0 indexes selected — one index per run by design</div>
-          <button type="button" class="br-cta" id="br-start-cta" disabled="disabled">Start migration for the selected index</button>
-          <div class="br-status br-info" id="br-start-status"><span class="br-icon">(i)</span><span>Pick the index to migrate, then start. One index per run — stage further indexes sequentially.</span></div>
+          <!-- v1.7.0: the ONE action button (owner: "I WANT ONLY ONE BUTTON, AND IT HAS
+               TO DO ALL THE THINGS"). One click = PRE capture (your session) -> detached
+               session rename + restart -> AUTOMATIC post-restart verify (saved search
+               bucket_roller_auto_verify) -> verdict + proofs, watched here. -->
+          <button type="button" class="br-cta" id="br-start-cta" disabled="disabled">Migrate selected index — capture, rename, verify</button>
+          <div class="br-muted" style="margin-top:8px">One click does all three steps: <strong>capture</strong> PRE eventcounts as your logged-in session → <strong>rename</strong> (server restarting; the detached run survives the window) → <strong>verify</strong> runs automatically after the restart (every 5 min, zero credentials) — watch here; no second click. Parity evidence is index-resident: app replacement/upgrade loses nothing (retention of <span class="br-mono">index=bucket_roller</span> is the evidence horizon).</div>
+          <div class="br-status br-info" id="br-start-status"><span class="br-icon">(i)</span><span>Pick the index to migrate, then click the ONE button. One index per run — stage further indexes sequentially.</span></div>
 
-          <!-- v1.5.0 SESSION MODE (zero credentials). The actions use the SAME
-               index selection as above. Brand: aubergine interface buttons —
-               the red CTA above stays the view's ONE accent. -->
-          <div class="br-h2">Session mode — migration verification with zero credentials</div>
-          <div class="br-muted" style="margin-bottom:8px">Uses the SAME single-index selection as above (one index per run by design — capture, rename and verify are a frozen per-run set; a requested index with 0 PRE rows WARNs at capture and FAILs the verify verdict as partial-capture, never a silent PASS). Every search step runs as <strong>your logged-in Splunk user</strong> — no credential files, no password env vars, no password flags anywhere. Flow: <strong>step 1</strong> captures the PRE eventcounts (| dbinspect rows → run file + index), then launches the session rename — it stops Splunk while it renames the legacy bucket directories (no hot roll; hot buckets reopen on restart) and survives the restart by design; <strong>step 2</strong> (after Splunk is back — the timeline below shows SPLUNK_START) verifies PRE vs POST per bucket and writes the PARITY_DETAIL statements the Movements and Parity views render. The rename window drops this browser for ~a minute — reconnect, then verify.</div>
-          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-            <button type="button" class="br-cta2" id="br-session-start" disabled="disabled">1 · Capture PRE + start session rename</button>
-            <button type="button" class="br-cta2" id="br-session-verify" disabled="disabled">2 · Verify after the restart</button>
-          </div>
-          <div class="br-status br-info" id="br-session-status"><span class="br-icon">(i)</span><span>Pick the index above, then run step 1. After the restart completes (timeline shows SPLUNK_START), run step 2 — it verifies <strong>step 1's index</strong> even though the rename consumed its legacy bucket dirs and it no longer appears in the list above.</span></div>
-          <!-- v1.5.6: short macro forms (default/macros.conf) added beside the
-               long fallback pipelines — customer feedback 2026-12-22 (typing the
-               full pipelines during a live migration). v1.6.1: invoke as BARE
-               backtick macros, no leading pipe — definitions expand pipe-less
-               (live-proven p1 2026-12-22; REST dispatch keeps the leading-pipe
-               form). Equivalence contract: br_capture/br_verify expand
-               byte-identically to the JS-dispatched pipelines MINUS the leading
-               "| " (br-m4 t9-macros.sh pins it). -->
-          <div class="br-muted br-fallback" style="margin-top:8px">SPL fallback (no JavaScript): capture —
-            <span class="br-mono">| dbinspect index=&lt;idx&gt; | eval local=replace(bucketId,"^[^~]+~([0-9]+)~.*","\\1") | eval rec_index=mvindex(split(bucketId,"~"),0) | table rec_index,bucketId,startEpoch,local,eventCount,state,path | brcapture indexes=&lt;idx&gt;</span>;
-            rename — <span class="br-mono">| brstart indexes=&lt;idx&gt; mode=session</span>;
-            verify — <span class="br-mono">same dbinspect pipeline as capture, ending in | brverify indexes=&lt;idx&gt;</span>
-            (full pipelines incl. the collect clause: README “Session mode”).
-            Short forms — the app ships search macros for the two long pipelines:
-            capture <span class="br-mono">`br_capture(&lt;idx&gt;,&lt;run_id&gt;)`</span> (pick any unique run_id, e.g. <span class="br-mono">run_20261222a</span>)
-            and verify <span class="br-mono">`br_verify(&lt;idx&gt;)`</span> — bare backtick macros, NO leading pipe; each expands to the full pipeline above minus its leading “|”; the rename stays <span class="br-mono">| brstart indexes=&lt;idx&gt; mode=session</span>.</div>
+          <div class="br-h2">How the automatic verify works (zero credentials)</div>
+          <div class="br-muted" style="margin-bottom:8px">The rename consumes the selected index's legacy bucket dirs — it no longer appears in the list above afterwards; that is expected, not data loss. After the restart, the scheduled search <span class="br-mono">bucket_roller_auto_verify</span> (every 5 min, runs as its owner — no credentials) checks the cheap <span class="br-mono">brpendingcount</span> gate (runs marked RENAMED but not VERIFIED) and only then verifies: <span class="br-mono">brverify indexes=auto</span> compares PRE vs POST per bucket, marks the run VERIFIED (idempotent — completed runs are never re-verified), and collects the POST counts + per-bucket verdicts into <span class="br-mono">index=bucket_roller</span>. The verdict panel below and the Parity view render the proofs; a run pending &gt;30 min gets one honest AUTO_VERIFY_STALE warning. Disable the scheduler (Settings → Searches, reports and alerts) only if you want the manual SPL fallback below. Cross-peer replica parity additionally needs the app installed on the cluster peers (README "Cross-peer replica parity").</div>
 
-          <div class="br-muted br-fallback" style="margin-top:16px">SPL fallback (same action,
+          <!-- v1.7.0 SPL fallbacks (text only — the ONE button above is the UI path).
+               Macros (default/macros.conf) invoke as BARE backticks, NO leading pipe
+               (v1.6.1 live-proven search-bar semantics; REST dispatch keeps the
+               leading-pipe form). -->
+          <div class="br-muted br-fallback" style="margin-top:8px">SPL fallback (no JavaScript) — the same three steps by hand:
+            capture <span class="br-mono">`br_capture(&lt;idx&gt;,&lt;run_id&gt;)`</span> (pick any unique run_id, e.g. <span class="br-mono">run_20261222a</span>; expands to the dbinspect pipeline → brcapture → collect as <span class="br-mono">bucket_roller:eventcount</span> phase=PRE);
+            rename <span class="br-mono">| brstart indexes=&lt;idx&gt; mode=session</span>;
+            verify is AUTOMATIC (saved search <span class="br-mono">bucket_roller_auto_verify</span>) — manual fallback <span class="br-mono">`br_verify(&lt;idx&gt;)`</span> (same pipeline ending in brverify + the index-resident collect tail: POST rows → <span class="br-mono">bucket_roller:eventcount</span> phase=POST, verdicts → <span class="br-mono">bucket_roller:parity</span>).
+            Long forms: README “Session mode”. Ingestion self-test (prerequisite proof of the audit path): <span class="br-mono">| brprobe</span> in the Search app, then confirm <span class="br-mono">index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE</span>.</div>
+
+          <div class="br-muted br-fallback" style="margin-top:16px">SPL fallback (rename step,
           no JavaScript needed): open
-          <a id="br-start-fallback" href="/app/search/search?q=%7C%20brstart%20indexes%3D">| brstart indexes=</a>
+          <a id="br-start-fallback" href="/app/search/search?q=%7C%20brstart%20indexes%3D%20mode%3Dsession">| brstart indexes=… mode=session</a>
           in the Search app, paste ONE index name after <span class="br-mono">indexes=</span>
-          (e.g. <span class="br-mono">web</span>) and press Run. One index per run by design
-          since v1.6.3 — session-mode dispatches with a comma-separated list are refused
-          server-side ("run indexes sequentially"). The command validates the name, refuses
-          when a run is already in progress or a prerequisite is missing, and reports one
-          status line.</div>
+          (e.g. <span class="br-mono">web</span>) and press Run. Capture PRE first
+          (<span class="br-mono">`br_capture(&lt;idx&gt;,&lt;run_id&gt;)`</span>) — the rename
+          discovers it. One index per run by design since v1.6.3 — session-mode dispatches
+          with a comma-separated list are refused server-side ("run indexes sequentially").
+          The command validates the name, refuses when a run is already in progress or a
+          prerequisite is missing, and reports one status line. <strong>Full mode is CLI-only:</strong>
+          <span class="br-mono">bucket_roller.sh --yes --indexes &lt;idx&gt; --mgmt-user &lt;u&gt; --mgmt-pass &lt;p&gt;</span>
+          (or SPLUNK_MGMT_* env / credential file) — without management credentials full mode
+          REFUSES (MODE_REFUSED): it would migrate + roll hot without parity proofs.</div>
         </div>
       </html>
     </panel>
@@ -214,15 +170,43 @@
 
   <row>
     <panel>
+      <title>3 — Automatic verification verdict — index-resident (auto-refreshes every 30 s)</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| where isnotnull(run_epoch) AND epoch&gt;=run_epoch
+| search action=SESSION_VERIFY OR action=AUTO_VERIFY_STALE OR action=MODE_REFUSED
+| eval when=strftime(epoch,"%Y-%m-%d %H:%M:%S")
+| table when action target_index detail
+| sort when
+| appendpipe [ stats count | where count=0 | eval when="NO VERDICT YET", action="-", target_index="-", detail="The automatic verify (saved search bucket_roller_auto_verify, every 5 min, zero credentials) writes a SESSION_VERIFY line after the restart — it appears here with no second click. AUTO_VERIFY_STALE (run pending >30 min) and MODE_REFUSED (full-mode parity guard) lines surface here too." ]</query>
+          <earliest>-30d@d</earliest>
+          <latest>now</latest>
+          <refresh>30</refresh>
+          <refreshType>interval</refreshType>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">20</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
       <html>
         <div class="br">
           <div class="br-muted">Scoped to the most recent run: the newest RUN line in the audit
-          log defines the boundary. A run in progress shows its actions as they happen — a
-          completed run ends with PARITY and REPLICATION lines (error lines are shown too,
-          never hidden). Full per-bucket detail lives on the Movements view.</div>
+          log defines the boundary. A run in progress shows its actions as they happen — the
+          automatic verify ends the story with SESSION_VERIFY (verdict + tallies); PARITY_DETAIL
+          per-bucket statements, PRE/POST eventcounts and cross-peer replica counts live in the
+          Parity view — all index-resident (index=bucket_roller), so an app replacement or upgrade
+          loses no proof. Retention of index=bucket_roller is the evidence horizon (operator policy).</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.7.0 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

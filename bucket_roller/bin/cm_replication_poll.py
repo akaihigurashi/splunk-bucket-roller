@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cm_replication_poll — v1.6.4 opt-in CM replication poller (scripted input).
+"""cm_replication_poll — v1.7.0 opt-in CM replication poller (scripted input).
 
 v1.6.4 AUDIT-EVIDENCED PROOF SCOPE + PROVENANCE MARKERS (owner requirement,
 live customer still seeing pre-1.6.3 all-cluster floods AND a false
@@ -137,7 +137,7 @@ import time
 import urllib.request
 import urllib.error
 
-VERSION = "1.6.4"
+VERSION = "1.7.0"
 
 APP = "bucket_roller"
 REALM = "bucket_roller_cm"

@@ -1,6 +1,6 @@
 <form version="1.1" label="bucket_roller — Parity">
   <label>bucket_roller — Parity</label>
-  <description>Eventcount parity proof, scoped to LEGACY buckets at PRE time: the run renames exactly the bucket directories that carried NO GUID suffix at PRE — parity compares those buckets only, pairwise (each legacy bucket's PRE vs POST count, matched by creationTime + localId — the identity that survives GUID_RENAME) and per-index totals, from the selected run's dbinspect snapshots (bucket_roller:eventcount events in index=bucket_roller). v1.6.4: the Run dropdown selects any recorded run (or All runs); Latest run keeps the newest-run window.</description>
+  <description>Eventcount parity proof, scoped to LEGACY buckets at PRE time: the run renames exactly the bucket directories that carried NO GUID suffix at PRE — parity compares those buckets only, pairwise (each legacy bucket's PRE vs POST count, matched by creationTime + localId — the identity that survives GUID_RENAME) and per-index totals. v1.7.0 INDEX-RESIDENT (owner order: "PARITY DATA HAVE TO LIVE IN THE INDEX SO IT DOESNT MATTER IF THE APP GETS REPLACED"): ALL panels read index=bucket_roller only — session PRE/POST rows collect as bucket_roller:eventcount phase=PRE/POST with run_id, per-bucket verdicts as bucket_roller:parity, CLI full-mode snapshots as the TSV events; ZERO run-file/TSV-on-disk dependence for rendering (run files are only the discovery cache). The Run dropdown selects any recorded run (or All runs) and scopes session rows by run_id; Latest run keeps the newest-run window. v1.7.0 also adds CROSS-PEER replica parity (owner: "it should check the event count of the bucket on a DIFFERENT indexer and compare it with the original copy"): each node's peer_eventcount collector generation vs the origin POST count — MATCH / MISMATCH / REPLICA-MISSING, latest generation per host only.</description>
 
   <fieldset submitButton="false">
     <input type="dropdown" token="run_tok" searchWhenChanged="true">
@@ -10,11 +10,12 @@
 | eval rid=case(action=="SESSION_RUN" AND match(detail,"^run_id="),replace(mvindex(split(detail," "),0),"^run_id=",""),true(),"shell_".audit_epoch)
 | stats min(_time) as e by rid
 | append [ search index=bucket_roller (sourcetype=bucket_roller:replication OR sourcetype=bucket_roller:cm_counter) (rp_run=* OR cc_run=*) earliest=0 | eval rid=coalesce(rp_run,cc_run) | search rid!="-" rid!="multi" | stats min(_time) as e by rid ]
+| append [ search index=bucket_roller (sourcetype=bucket_roller:eventcount OR sourcetype=bucket_roller:session_snapshot OR sourcetype=bucket_roller:parity) run_id=* earliest=0 | stats min(_time) as e by run_id | rename run_id as rid ]
 | stats min(e) as e by rid
 | eval is_shell=if(match(rid,"^shell_"),1,0)
 | sort 0 e
 | streamstats current=f window=1 last(e) as prev_e, last(is_shell) as prev_shell
-| eval e=if(is_shell=0 AND prev_shell=1 AND e-prev_e&lt;=120, prev_e, e)
+| eval e=if(is_shell=0 AND prev_shell=1 AND e-prev_e&lt;=120, prev_e, if(is_shell=1 AND prev_shell=0 AND e-prev_e&lt;=120, prev_e, e))
 | dedup e sortby is_shell
 | sort 0 - e
 | streamstats current=f window=1 last(e) as next_e
@@ -49,17 +50,21 @@
   </init>
 
   <!--
-    RUN BOUNDARY (v1.3.2 fix): the table is scoped to the latest run — rows with
-    _time >= (epoch of the most recent RUN line in sourcetype=bucket_roller:audit)
-    - 120 (TOL). Ordering evidence (bin/bucket_roller.sh): flock is acquired
-    first, then the RUN audit line is written, and only afterwards the PRE / POST
-    snapshots and the replication TSV — so every row of the latest run was
-    written AFTER the RUN line, and TSV _time (ingestion time, pinned by
-    props.conf TIME_PREFIX=^$) is >= write time: all current-run rows pass for
-    any TOL >= 0. TOL=120 absorbs ingestion/clock skew between the audit log and
-    the TSV files (same monitor dir — seconds-scale). Fallback: with no RUN line
-    in range, the previous newest-header lookback (-300 s) applies so data from
-    before this fix still displays.
+    RUN BOUNDARY (v1.3.2 fix): TSV rows are scoped to the latest run — rows
+    with _time >= (epoch of the most recent RUN line in sourcetype=bucket_roller:audit)
+    - 120 (TOL). Ordering evidence (bin/bucket_roller.sh): flock first, then the
+    RUN audit line, then the snapshots — TSV _time (ingestion time, pinned by
+    props.conf TIME_PREFIX=^$) >= write time. Fallback: newest-header lookback
+    (-300 s) when no RUN line is in range.
+
+    v1.7.0 INDEX-RESIDENT SESSION ROWS: collected PRE/POST rows carry run_id +
+    phase natively (collect preserves result fields — lab-proven p1 9.4.16).
+    Concrete run selections filter them by run_id (the selector's window starts
+    at the run's EARLIEST evidence — the PRE capture — via the run_id union
+    branch); Latest run keeps only the newest session run's rows (SESSION_RUN
+    boundary within 120 s of the newest RUN line); All runs keeps everything.
+    PRE capture precedes the rename's RUN line, so session rows are scoped by
+    run_id, NOT by the RUN-epoch window alone.
   -->
 
   <row>
@@ -86,7 +91,7 @@
         <div class="br">
           <div class="br-band">
             <img src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" style="height:34px;display:block;" />
-            <span class="br-band-title">bucket_roller — customer proofs · eventcount parity</span>
+            <span class="br-band-title">bucket_roller — customer proofs · eventcount parity · index-resident</span>
           </div>
         </div>
       </html>
@@ -98,39 +103,50 @@
       <title>Per-index event counts — selected run (PRE vs POST, scoped to legacy buckets at PRE)</title>
       <table>
         <search>
-          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount)
+          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount OR sourcetype=bucket_roller:session_snapshot)
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
-| search sourcetype=bucket_roller:eventcount
-| eval side=if(match(source,"_pre\.tsv$"),"PRE","POST")
+| eventstats max(eval(if(action=="SESSION_RUN",epoch,null()))) as sess_epoch
+| eval latest_rid=if(action=="SESSION_RUN" AND isnotnull(sess_epoch) AND epoch==sess_epoch,replace(mvindex(split(detail," "),0),"^run_id=",""),null())
+| eventstats values(latest_rid) as latest_rids
+| search sourcetype=bucket_roller:eventcount OR sourcetype=bucket_roller:session_snapshot
+| eval sess=if(isnotnull(run_id),1,0)
+| eval side=case(sess=1,phase,match(source,"_pre\.tsv$"),"PRE",true(),"POST")
 | eval hdr_time=if(isnotnull(snapshot_ts),_time,null())
 | eventstats max(eval(if(side=="PRE",hdr_time,null()))) as pre_hdr, max(eval(if(side=="POST",hdr_time,null()))) as post_hdr
-| eval keep=if("$run_tok$"!="latest",1,case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0))
+| eval keep=case("$run_tok$"=="all",1,sess=1 AND "$run_tok$"!="latest",if(run_id=="$run_tok$",1,0),sess=1,if(isnotnull(sess_epoch) AND isnotnull(run_epoch) AND sess_epoch&gt;=run_epoch-120 AND isnotnull(mvfind(latest_rids,run_id)),1,0),"$run_tok$"!="latest",1,isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0)
 | where keep=1
-| where ec_index!="PENDING" AND ec_index!="TOTAL" AND isnotnull(ec_index)
-| eval n=tonumber(ec_eventCount)
-| eval is_hot=if(ec_bucketState=="hot" OR ec_bucketState=="active",1,0)
-| eval key=ec_index."|".coalesce(ec_creationTime,"-")."|".coalesce(ec_localId,"-")
-| stats sum(eval(if(side=="PRE" AND is_hot=0 AND (isnull(ec_pre_legacy) OR ec_pre_legacy=="1"),n,null()))) as pre_n,
+| where side=="PRE" OR side=="POST"
+| eval idx=coalesce(rec_index,ec_index)
+| where idx!="PENDING" AND idx!="TOTAL" AND isnotnull(idx)
+| eval n=tonumber(coalesce(eventCount,post_count,ec_eventCount))
+| rex field=detail "creationTime=(?&lt;d_ct&gt;[0-9]+) localId=(?&lt;d_lc&gt;[0-9]+)"
+| eval ct=coalesce(creationTime,ec_creationTime,d_ct)
+| eval lc=coalesce(localId,ec_localId,d_lc)
+| eval st=coalesce(bucketState,ec_bucketState)
+| eval pl=coalesce(pre_legacy,ec_pre_legacy)
+| eval is_hot=if(st=="hot" OR st=="active",1,0)
+| eval key=idx."|".coalesce(ct,"-")."|".coalesce(lc,"-")
+| stats sum(eval(if(side=="PRE" AND is_hot=0 AND (isnull(pl) OR pl=="1"),n,null()))) as pre_n,
         sum(eval(if(side=="POST",n,null()))) as post_n,
         max(eval(if(isnull(n),1,0))) as has_null,
         max(eval(if(side=="PRE",1,0))) as has_pre,
         max(eval(if(side=="POST",1,0))) as has_post
-  by ec_index, key
+  by idx, key
 | eval scoped=if(isnotnull(pre_n),1,0)
 | eval matched=if(scoped=1 AND isnotnull(post_n),1,0)
 | stats sum(eval(if(scoped=1,pre_n,0))) as pre_total,
         sum(eval(if(matched=1,post_n,0))) as post_total,
         sum(eval(if(scoped=1 AND isnull(post_n),1,0))) as pre_missing,
         max(has_null) as any_null, max(has_pre) as has_pre
-  by ec_index
+  by idx
 | eval verdict=case(any_null=1,"PENDING",has_pre=0,"PENDING",pre_missing&gt;0,"FAIL",pre_total=post_total,"PASS",true(),"FAIL")
 | eval comparable=if(verdict="PASS" OR verdict="FAIL",1,0)
 | eval delta=if(comparable=1 AND pre_missing=0,post_total-pre_total,null())
 | eval pre_show=if(verdict="PENDING","—",tostring(pre_total))
 | eval post_show=if(verdict="PENDING","—",tostring(post_total))
 | eval delta_show=if(isnull(delta),"—",tostring(delta))
-| eval sort_key=1, index_label=ec_index
+| eval sort_key=1, index_label=idx
 | appendpipe [ stats count as c, sum(comparable) as comp_n, sum(eval(if(verdict="FAIL",1,0))) as fail_n, sum(eval(if(comparable=1,pre_total,0))) as comp_pre, sum(eval(if(comparable=1,post_total,0))) as comp_post
               | eval any_pending=if(comp_n&lt;c,"yes","no")
               | eval g_verdict=case(c=0,"NO DATA",comp_n=0,"PENDING",fail_n&gt;0,"FAIL",comp_pre=comp_post,if(any_pending="yes","PASS (partial)","PASS"),true(),"FAIL")
@@ -154,53 +170,60 @@
   </row>
 
   <!--
-    PER-BUCKET PAIRWISE PANEL (v1.4.0): the customer ask — see bucketleg1 ==
-    bucketleg1_guid per bucket, not index totals. Latest run's PRE rows with
-    ec_pre_legacy=1 (the run renames exactly these; is_hot exclusion kept —
-    hot buckets keep ingesting until roll-hot) joined to POST rows on
-    (ec_index, ec_creationTime, ec_localId) — the identity pair that survives
-    GUID_RENAME. One row per legacy bucket: verdict MATCH / MISMATCH (with
-    delta) / MISSING@POST (a scoped PRE bucket gone at POST = the console's
-    hard FAIL, per bucket). PENDING = no numeric count on one side. Rows with
-    ec_pre_legacy null/blank (pre-v1.4.0 snapshots, POST rows) never enter the
-    PRE side; the index-level totals panel above keeps its per-index view
-    (PRE side likewise legacy-scoped).
+    PER-BUCKET PAIRWISE PANEL (v1.4.0; v1.7.0 index-resident session rows):
+    PRE rows with pre_legacy=1 (legacy at PRE — the run renames exactly these;
+    hot excluded from the aggregate) joined to POST rows on (idx, creationTime,
+    localId) — the identity pair that survives GUID_RENAME. Session PRE rows
+    carry the identity natively (collect fields); session POST echo rows carry
+    it in detail (rex above). One row per legacy bucket: MATCH / MISMATCH
+    (delta) / MISSING@POST. PENDING = no numeric count on one side.
   -->
   <row>
     <panel>
       <title>Per-bucket pairwise — legacy buckets at PRE (selected run): PRE vs POST, matched by (creationTime, localId)</title>
       <table>
         <search>
-          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount)
+          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount OR sourcetype=bucket_roller:session_snapshot)
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
-| search sourcetype=bucket_roller:eventcount
-| eval side=if(match(source,"_pre\.tsv$"),"PRE","POST")
+| eventstats max(eval(if(action=="SESSION_RUN",epoch,null()))) as sess_epoch
+| eval latest_rid=if(action=="SESSION_RUN" AND isnotnull(sess_epoch) AND epoch==sess_epoch,replace(mvindex(split(detail," "),0),"^run_id=",""),null())
+| eventstats values(latest_rid) as latest_rids
+| search sourcetype=bucket_roller:eventcount OR sourcetype=bucket_roller:session_snapshot
+| eval sess=if(isnotnull(run_id),1,0)
+| eval side=case(sess=1,phase,match(source,"_pre\.tsv$"),"PRE",true(),"POST")
 | eval hdr_time=if(isnotnull(snapshot_ts),_time,null())
 | eventstats max(eval(if(side=="PRE",hdr_time,null()))) as pre_hdr, max(eval(if(side=="POST",hdr_time,null()))) as post_hdr
-| eval keep=if("$run_tok$"!="latest",1,case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0))
+| eval keep=case("$run_tok$"=="all",1,sess=1 AND "$run_tok$"!="latest",if(run_id=="$run_tok$",1,0),sess=1,if(isnotnull(sess_epoch) AND isnotnull(run_epoch) AND sess_epoch&gt;=run_epoch-120 AND isnotnull(mvfind(latest_rids,run_id)),1,0),"$run_tok$"!="latest",1,isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0)
 | where keep=1
-| where ec_index!="PENDING" AND ec_index!="TOTAL" AND isnotnull(ec_index)
-| eval n=tonumber(ec_eventCount)
-| eval is_hot=if(ec_bucketState=="hot" OR ec_bucketState=="active",1,0)
-| eval pre_keep=if(side=="PRE" AND ec_pre_legacy=="1" AND is_hot=0,1,0)
+| where side=="PRE" OR side=="POST"
+| eval idx=coalesce(rec_index,ec_index)
+| where idx!="PENDING" AND idx!="TOTAL" AND isnotnull(idx)
+| eval n=tonumber(coalesce(eventCount,post_count,ec_eventCount))
+| rex field=detail "creationTime=(?&lt;d_ct&gt;[0-9]+) localId=(?&lt;d_lc&gt;[0-9]+)"
+| eval ct=coalesce(creationTime,ec_creationTime,d_ct)
+| eval lc=coalesce(localId,ec_localId,d_lc)
+| eval st=coalesce(bucketState,ec_bucketState)
+| eval pl=coalesce(pre_legacy,ec_pre_legacy)
+| eval is_hot=if(st=="hot" OR st=="active",1,0)
+| eval pre_keep=if(side=="PRE" AND pl=="1" AND is_hot=0,1,0)
 | eval post_keep=if(side=="POST",1,0)
 | where pre_keep=1 OR post_keep=1
 | stats sum(eval(if(pre_keep=1,n,null()))) as pre_n,
         sum(eval(if(post_keep=1,n,null()))) as post_n,
         max(post_keep) as has_post,
         max(eval(if(isnull(n),1,0))) as any_null
-  by ec_index, ec_creationTime, ec_localId
+  by idx, ct, lc
 | where isnotnull(pre_n)
 | eval verdict=case(any_null=1,"PENDING",has_post=0,"MISSING@POST",isnull(post_n),"PENDING",pre_n=post_n,"MATCH",true(),"MISMATCH")
 | eval delta=if(verdict="MISMATCH",post_n-pre_n,null())
 | eval pre_show=if(verdict="PENDING","—",tostring(pre_n)),
       post_show=if(verdict="PENDING","—",tostring(post_n)),
       delta_show=if(isnull(delta),"—",tostring(delta))
-| sort ec_index, ec_creationTime, ec_localId
-| fields ec_index ec_creationTime ec_localId pre_show post_show delta_show verdict
-| appendpipe [ stats count | where count=0 | eval ec_index="(no legacy buckets in this run)", ec_creationTime="-", ec_localId="-", pre_show="-", post_show="-", delta_show="-", verdict="NO DATA" ]
-| rename ec_index as "Index", ec_creationTime as "creationTime", ec_localId as "localId", pre_show as "PRE count", post_show as "POST count", delta_show as delta, verdict as verdict</query>
+| sort idx, ct, lc
+| fields idx ct lc pre_show post_show delta_show verdict
+| appendpipe [ stats count | where count=0 | eval idx="(no legacy buckets in this run)", ct="-", lc="-", pre_show="-", post_show="-", delta_show="-", verdict="NO DATA" ]
+| rename idx as "Index", ct as "creationTime", lc as "localId", pre_show as "PRE count", post_show as "POST count", delta_show as delta, verdict as verdict</query>
           <earliest>$run_earliest$</earliest>
           <latest>$run_latest$</latest>
         </search>
@@ -215,20 +238,157 @@
   </row>
 
   <!--
+    v1.7.0 SESSION VERDICT PANEL (index-resident): brverify's per-bucket verdict
+    rows, collected as sourcetype=bucket_roller:parity by the canonical verify
+    tail (automatic saved search or `br_verify` macro). Fields: run_id, phase,
+    rec_index, bucket, pre_count, post_bucket, post_count, verdict, delta,
+    detail — collect preserves them natively; transforms extract them from the
+    raw as well. Scoped by run_id for concrete selections; Latest run keeps the
+    newest session run (SESSION_RUN boundary within 120 s of the newest RUN).
+    Renders with ZERO run-file dependence — delete the run files, the proof
+    stays (lab-proven, evidence 18x).
+  -->
+  <row>
+    <panel>
+      <title>Per-bucket session verdicts — index-resident (bucket_roller:parity, written by the automatic verify)</title>
+      <table>
+        <search>
+          <query>index=bucket_roller (sourcetype=bucket_roller:parity OR sourcetype=bucket_roller:audit)
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| eventstats max(eval(if(action=="SESSION_RUN",epoch,null()))) as sess_epoch
+| eval latest_rid=if(action=="SESSION_RUN" AND isnotnull(sess_epoch) AND epoch==sess_epoch,replace(mvindex(split(detail," "),0),"^run_id=",""),null())
+| eventstats values(latest_rid) as latest_rids
+| search sourcetype=bucket_roller:parity
+| eval keep=case("$run_tok$"=="all",1,"$run_tok$"!="latest",if(run_id=="$run_tok$",1,0),isnotnull(sess_epoch) AND isnotnull(run_epoch) AND sess_epoch&gt;=run_epoch-120 AND isnotnull(mvfind(latest_rids,run_id)),1,true(),0)
+| where keep=1
+| eval delta_show=if(isnull(delta) OR delta="","—",delta)
+| eval pre_show=if(isnull(pre_count) OR pre_count="","—",pre_count)
+| eval post_show=if(isnull(post_count) OR post_count="","—",post_count)
+| sort rec_index bucket
+| table run_id rec_index bucket pre_show post_bucket post_show verdict delta_show detail
+| appendpipe [ stats count | where count=0 | eval run_id="-", rec_index="-", bucket="(no session verdicts yet)", pre_show="-", post_bucket="-", post_show="-", verdict="NO DATA", delta_show="-", detail="The automatic verify (saved search bucket_roller_auto_verify, every 5 min) collects these rows after the restart — no second click. Manual fallback: `br_verify(&lt;idx&gt;)`." ]
+| rename run_id as "Run", rec_index as "Index", bucket as "PRE bucket", pre_show as "PRE count", post_bucket as "POST bucket", post_show as "POST count", verdict as "Verdict", delta_show as "delta", detail as "Detail"</query>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">100</option>
+        <option name="wrap">true</option>
+        <format type="color">
+          <field>Verdict</field>
+          <colorPalette type="map">{"MATCH":"#1d7348","MISMATCH":"#d8232a","MISSING":"#d8232a","FAIL":"#d8232a","NOTE":"#3a1030","NO DATA":"#5f5360"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+
+  <!--
+    v1.7.0 CROSS-PEER REPLICA PARITY (owner order: "it should check the event
+    count of the bucket on a DIFFERENT indexer and compare it with the original
+    copy (the eventcount)"). Origin = the run's POST eventcount rows (session
+    phase=POST collect, host=origin; or CLI _post.tsv). Replicas = each peer's
+    bucket_roller_peer_eventcount collector rows (saved search on EVERY node
+    with the app; GUID buckets only), LATEST GENERATION PER HOST only (gen_ts;
+    older generations never counted). Identity = (idx, creationTime, localId).
+    Verdicts: MATCH / MISMATCH(delta) / ORIGIN-MISSING / REPLICA-MISSING (a
+    replica host that reports other buckets but not this one). Named absent
+    state when no other host reports counts: install the app cluster-wide.
+    Index-only rendering; run selector + generation dedup apply.
+    SPL compatibility (lab-proven p1 Splunk 9.4.16, 2026-12-22): this build
+    has NO mvdifference eval function — the missing-host set is computed with
+    mvexpand + mvfind/keep_csv matching instead (same semantics).
+    Same-host guard (lab-proven p1, 2026-12-22): a node's own peer collector
+    reports ITSELF (peer_host == the node that ran the session run). Stats
+    group by (key, ph, grp) so a self-row can never fold into the origin
+    group (that produced false ORIGIN-MISSING), and self rows are dropped
+    BEFORE the stats (a post-stats mvfind sees null — stats eats non-group-by
+    fields) before rep_hosts_all — a single-node deployment therefore shows
+    the NAMED absent state ("install the app on the cluster peers"), never a
+    fake MATCH and never self-comparison noise. Also lab-proven: mvexpand
+    KEEPS null-MV events on 9.4.16 — the isnotnull(missing_host) guard is
+    what drops origin rows when no replica host is missing anything.
+  -->
+  <row>
+    <panel>
+      <title>Cross-peer replica parity — origin POST eventcount vs each replica host's latest generation (index-resident)</title>
+      <table>
+        <search>
+          <query>index=bucket_roller (sourcetype=bucket_roller:peer_eventcount OR sourcetype=bucket_roller:eventcount OR sourcetype=bucket_roller:session_snapshot OR sourcetype=bucket_roller:audit)
+| eval epoch=tonumber(audit_epoch)
+| eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
+| eventstats max(eval(if(action=="SESSION_RUN",epoch,null()))) as sess_epoch
+| eval latest_rid=if(action=="SESSION_RUN" AND isnotnull(sess_epoch) AND epoch==sess_epoch,replace(mvindex(split(detail," "),0),"^run_id=",""),null())
+| eval self_host=if(action=="SESSION_RUN",host,null())
+| eventstats values(self_host) as self_hosts_v
+| eventstats values(latest_rid) as latest_rids
+| eval is_peer=if(sourcetype=="bucket_roller:peer_eventcount",1,0)
+| eval gen=tonumber(gen_ts)
+| eventstats max(eval(if(is_peer=1,gen,null()))) as latest_gen by peer_host
+| where is_peer=0 OR (isnotnull(latest_gen) AND gen&gt;=latest_gen)
+| search sourcetype=bucket_roller:peer_eventcount OR sourcetype=bucket_roller:eventcount OR sourcetype=bucket_roller:session_snapshot
+| eval sess=if(isnotnull(run_id),1,0)
+| eval side=case(is_peer=1,"REPLICA",sess=1 AND phase=="POST","ORIGIN",sess=0 AND match(source,"_post\.tsv$"),"ORIGIN",true(),null())
+| where isnotnull(side)
+| eval idx=coalesce(rec_index,ec_index)
+| eval n=tonumber(coalesce(eventCount,post_count,ec_eventCount))
+| rex field=detail "creationTime=(?&lt;d_ct&gt;[0-9]+) localId=(?&lt;d_lc&gt;[0-9]+)"
+| eval ct=coalesce(creationTime,ec_creationTime,d_ct)
+| eval lc=coalesce(localId,ec_localId,d_lc)
+| where isnotnull(n) AND isnotnull(idx) AND isnotnull(ct) AND isnotnull(lc) AND idx!="TOTAL" AND idx!="PENDING"
+| eval scope_keep=case("$run_tok$"=="all",1,"$run_tok$"!="latest",if(isnull(run_id) OR run_id=="$run_tok$",1,0),is_peer=1,1,sess=1,if(isnotnull(sess_epoch) AND isnotnull(run_epoch) AND sess_epoch&gt;=run_epoch-120 AND isnotnull(mvfind(latest_rids,run_id)),1,0),true(),if(isnotnull(run_epoch) AND _time&gt;=run_epoch-120,1,0))
+| where scope_keep=1
+| search [ search index=bucket_roller sourcetype=bucket_roller:audit (action=GUID_RENAME OR action=SESSION_RUN OR action=SESSION_CAPTURE OR action=SESSION_VERIFY) earliest=0 | search target_index!="-" | stats count by target_index | rename target_index as idx | fields idx ]
+| eval ph=coalesce(peer_host,host)
+| eval self_row=if(is_peer=1 AND isnotnull(mvfind(self_hosts_v, ph)),1,0)
+| where self_row=0
+| eval key=idx."|".ct."|".lc
+| eval grp=if(is_peer=1,"rep","org")
+| stats sum(n) as cnt, max(is_peer) as is_rep, max(eval(if(is_peer=1,gen,null()))) as gen by key, idx, ct, lc, ph, grp
+| eventstats max(eval(if(is_rep=0,cnt,null()))) as origin_n, values(eval(if(is_rep=0,ph,null()))) as origin_host by key
+| eventstats values(eval(if(is_rep=1,ph,null()))) as rep_hosts_all
+| eventstats values(eval(if(is_rep=1,ph,null()))) as rep_hosts by key
+| where is_rep=0 OR isnull(mvfind(origin_host,ph))
+| eval keep_csv=","+mvjoin(mvappend(origin_host,rep_hosts),",")+","
+| eval expand_hosts=if(is_rep=0,rep_hosts_all,null())
+| eval verdict=case(is_rep=1 AND isnull(origin_n),"ORIGIN-MISSING",is_rep=1 AND cnt=origin_n,"MATCH",is_rep=1,"MISMATCH",true(),"ORIGIN")
+| eval delta=if(is_rep=1 AND isnotnull(origin_n),cnt-origin_n,null())
+| eval gen_show=if(isnotnull(gen),strftime(gen,"%Y-%m-%d %H:%M:%S"),"—")
+| eval origin_show=if(isnull(origin_n),"—",tostring(origin_n))
+| eval origin_host_show=if(isnull(origin_host),"-",mvjoin(origin_host,","))
+| eval rep_show=if(is_rep=1,tostring(cnt),"—")
+| eval delta_show=if(isnull(delta),"—",tostring(delta))
+| appendpipe [ stats count as c, max(is_rep) as any_rep, max(gen) as g | where c=0 OR isnull(any_rep) OR any_rep=0
+              | eval idx=if(c=0,"(no parity data)","(replica counts unavailable — install the app on the cluster peers)"), ct="-", lc="-", verdict=if(c=0,"NO DATA","REPLICAS UNAVAILABLE"), origin_host_show="-", origin_show="-", ph="-", rep_show="-", delta_show="-", gen_show=if(isnotnull(g),strftime(g,"%Y-%m-%d %H:%M:%S"),"—"), key="zz-summary" ]
+| eval missing_host=if(is_rep=1,ph,expand_hosts)
+| where isnull(is_rep) OR is_rep=1 OR isnotnull(missing_host)
+| mvexpand missing_host
+| where is_rep=1 OR NOT match(keep_csv, "," + missing_host + ",")
+| eval verdict=if(is_rep=0,"REPLICA-MISSING",verdict), ph=if(isnull(missing_host),ph,missing_host), rep_show=if(is_rep=0,"—",rep_show)
+| eval sort_key=if(key=="zz-summary",0,1)
+| sort sort_key, idx, ct, lc, ph
+| fields idx ct lc origin_host_show origin_show ph rep_show verdict delta_show gen_show
+| rename idx as "Index", ct as "creationTime", lc as "localId", origin_host_show as "Origin host", origin_show as "Origin POST count", ph as "Replica host", rep_show as "Replica count", verdict as "Verdict", delta_show as "delta", gen_show as "Generation"</query>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">100</option>
+        <format type="color">
+          <field>Verdict</field>
+          <colorPalette type="map">{"MATCH":"#1d7348","MISMATCH":"#d8232a","REPLICA-MISSING":"#d8232a","ORIGIN-MISSING":"#d8232a","REPLICAS UNAVAILABLE":"#5f5360","NO DATA":"#5f5360"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+
+  <!--
     PER-BUCKET PARITY AUDIT STATEMENT PANEL (v1.4.0): the pairwise view above,
     as the tool's OWN audit record — rows of sourcetype=bucket_roller:audit,
-    action=PARITY_DETAIL (ONE line per compared legacy bucket, written by
-    bin/bucket_roller.sh right before each index's aggregate PARITY row). The
-    detail string itself carries both directory names — NO eventcount-row /
-    ec_dirName parsing — so already-indexed v1.4.0 data renders without
-    re-ingestion. Two rex attempts + coalesce: the MATCH/MISMATCH shape first,
-    the MISSING shape second (post side "(absent at POST)", count "—").
-    Scoped to the latest run via the AUDIT-side RUN boundary — the same
-    pattern the Movements view uses (audit_epoch >= newest RUN epoch;
-    PARITY_DETAIL rows are written after the RUN line of their own run, so
-    no ingestion-tolerance offset is needed — unlike the TSV panels above).
-    Verdict palette identical to the pairwise panel; NO DATA row like the
-    other panels. Detail renders verbatim (wrap=true).
+    action=PARITY_DETAIL (ONE line per compared legacy bucket). The detail
+    string itself carries both directory names. Scoped to the latest run via
+    the AUDIT-side RUN boundary. Kept UNCHANGED in v1.7.0 (audit is already
+    index-resident; CLI full-mode and session runs both write it).
   -->
   <row>
     <panel>
@@ -271,19 +431,10 @@
     <panel>
       <html>
         <div class="br">
-          <!-- Historical annotations (moved out of rendered text in v1.5.4 —
-               cosmetic): the legacy-bucket scoping of parity shipped in v1.4.0;
-               session mode shipped in v1.5.0. Session-mode parity semantics:
-               the PRE side comes from the brcapture run file and the POST side
-               from brverify (both run as the logged-in user's session — no
-               dbinspect snapshots here); legacy HOT buckets then carry verdict
-               NOTE with pre/post/delta (their counts may legitimately grow
-               until the splunkd stop — never FAIL; session mode never rolls
-               hot). -->
-          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. Parity is SCOPED to LEGACY buckets at PRE: only bucket directories that carried NO GUID suffix at PRE — the ones the run renames — are compared (PRE rows carry the flag in ec_pre_legacy), matched POST by (creationTime, localId) — the pair that survives GUID_RENAME, unlike bucketId. The pairwise panel above lists every legacy bucket individually: PRE vs POST count, verdict MATCH / MISMATCH (delta) / MISSING@POST. Hot-at-PRE buckets are excluded (their counts keep growing until roll-hot) and new POST buckets are excluded (live ingestion lands in fresh buckets), so the comparison is sound while an index is live. A scoped PRE bucket missing at POST is a hard FAIL (detail in the tool's console/audit). PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest snapshot window. A --verify-only run produces no eventcount snapshots, so this view shows NO DATA until the next migration run. No table rows yet? Run bucket_roller/bin/bucket_roller.sh on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
+          <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. Parity is SCOPED to LEGACY buckets at PRE: only bucket directories that carried NO GUID suffix at PRE — the ones the run renames — are compared (PRE rows carry the pre_legacy flag), matched POST by (creationTime, localId) — the pair that survives GUID_RENAME, unlike bucketId. Hot-at-PRE buckets are excluded from the aggregate (their counts keep growing until the stop; session mode never rolls hot — they get verdict NOTE, never FAIL) and new POST buckets are excluded (live ingestion lands in fresh buckets). A scoped PRE bucket missing at POST is a hard FAIL. PENDING means one side has no numeric count. <strong>v1.7.0 index-resident:</strong> every panel reads index=bucket_roller ONLY — session PRE/POST eventcount rows (phase=PRE/POST + run_id), bucket_roller:parity verdict rows, and the audit PARITY_DETAIL statements; run files and on-disk TSVs are cache/CLI-compat, never a rendering dependency. App replacement/upgrade loses nothing; retention of index=bucket_roller is the evidence horizon (operator policy). <strong>Cross-peer replica parity</strong> compares the origin POST count against each replica host's LATEST peer_eventcount generation (each collector dispatch = one generation; older generations never counted) — it needs the app installed on the cluster peers (manager-apps bundle) and a clustered bucket_roller index; without peer rows the panel names the absent state instead of guessing. The replication proof's generation semantics are the same: each poll = one generation; proofs show the latest generation of the selected run (Replication / CM Proof views).</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.7.0 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

@@ -1,5 +1,32 @@
 #!/usr/bin/env python3
-"""brverify — v1.6.3 SESSION-MODE POST verify (custom search command).
+"""brverify — v1.7.0 SESSION-MODE POST verify (custom search command).
+
+v1.7.0 (owner orders 2026-12-22: "I WANT ONLY ONE BUTTON, AND IT HAS TO DO ALL
+THE THINGS" + "PARITY DATA HAVE TO LIVE IN THE INDEX SO IT DOESNT MATTER IF
+THE APP GETS REPLACED"):
+  * indexes=auto — the AUTO-VERIFY entry point (saved search
+    bucket_roller_auto_verify, every 5 min, zero credentials, survives the
+    restart because the scheduler runs it as its owner): discovers the latest
+    run marked RENAMED but NOT VERIFIED, verifies it, marks it VERIFIED
+    (idempotent — completed runs are never re-verified; the brpendingcount
+    gate closes so idle ticks never even dispatch dbinspect). Refuses cheaply
+    (before reading stdin) when nothing is pending. One run per invocation;
+    staged pending runs converge on subsequent ticks.
+  * OUTPUT CONTRACT (additive): the verdict rows keep v1.4.0's exact 8-column
+    shape and gain TWO trailing columns — run_id and phase=VERDICT. AFTER the
+    verdict rows, brverify re-emits the POST dbinspect rows of the run's
+    indexes as phase=POST echo rows (same header; identity in detail as
+    `bucketId=... creationTime=... localId=... state=...`). The canonical
+    pipeline tail collects BOTH into index=bucket_roller:
+        | appendpipe [| where phase="POST"
+                      | collect index=bucket_roller sourcetype=bucket_roller:eventcount]
+        | where phase="VERDICT"
+        | collect index=bucket_roller sourcetype=bucket_roller:parity
+    so PRE (brcapture collect, phase=PRE) + POST + per-bucket verdicts are
+    INDEX-RESIDENT: the Parity view renders the full proof with zero run-file
+    dependence — app replacement/upgrade loses nothing (retention of
+    index=bucket_roller is the evidence horizon). Run files stay as the
+    discovery cache + CLI full-mode compat.
 
 v1.6.3 (live customer truncation incident 2026-12-22): if the PRE run file's
 REQUESTED indexes (header indexes=) include an index with ZERO PRE rows, the
@@ -72,7 +99,7 @@ import re
 import sys
 import time
 
-VERSION = "1.6.4"
+VERSION = "1.7.0"
 
 # Discovery regex for the run-file header — must stay in lockstep with
 # bucket_roller_capture.py's write_run_file() and bucket_roller.sh's
@@ -348,6 +375,41 @@ def discover_run(indexes, run_id=None):
     return cands[-1][1], cands[-1][0]
 
 
+def discover_pending_run():
+    """v1.7.0 indexes=auto: (path, header_dict) of the LATEST run marked
+    RENAMED but NOT VERIFIED, or (None, reason). PRE-only runs (rename not
+    yet happened) are NEVER auto-verified — the comparison needs post-restart
+    buckets. Same (run_id, mtime) ordering as discover_run / brpendingcount,
+    so the gate's named run and this pick agree."""
+    if not os.path.isdir(RUNS_DIR):
+        return None, ("no pending renamed session run — runs dir %s does not "
+                      "exist (nothing to auto-verify)" % RUNS_DIR)
+    cands = []
+    try:
+        entries = sorted(os.listdir(RUNS_DIR))
+    except OSError as exc:
+        return None, "runs dir %s unreadable (%s)" % (RUNS_DIR, exc.strerror)
+    for name in entries:
+        if not name.endswith(".tsv"):
+            continue
+        path = os.path.join(RUNS_DIR, name)
+        hdr = read_run_header(path)
+        if hdr is None:
+            continue
+        ph = phases_of(path)
+        if "RENAMED" not in ph or "VERIFIED" in ph:
+            continue
+        cands.append((hdr, path))
+    if not cands:
+        return None, ("no pending renamed session run in %s — nothing to "
+                      "auto-verify (idle tick; runs are pending only between "
+                      "the RENAMED marker and the VERIFIED marker)" % RUNS_DIR)
+    cands.sort(key=lambda hp: (hp[0]["run_id"],
+                               os.path.getmtime(hp[1])
+                               if os.path.exists(hp[1]) else 0))
+    return cands[-1][1], cands[-1][0]
+
+
 def read_run_header(path):
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -438,19 +500,40 @@ def main():
         emit_csv(["status", "detail"],
                  [["refused", "no indexes selected — usage: | brverify "
                    "indexes=<index>[,<index>...] [run_id=<id>] (pipe the "
-                   "POST dbinspect rows into this command)"]])
+                   "POST dbinspect rows into this command) — or indexes=auto "
+                   "(v1.7.0 automatic verify: latest RENAMED-unverified run)"]])
         sys.exit(0)
-    for n in names:
-        if not NAME_RE.match(n):
-            emit_csv(["status", "detail"],
-                     [["refused", "invalid index name '%s'" % n]])
-            sys.exit(0)
+    # v1.7.0 indexes=auto — the saved-search auto-verify entry point.
+    auto = names == ["auto"]
+    if not auto and "auto" in names:
+        emit_csv(["status", "detail"],
+                 [["refused", "indexes=auto cannot combine with explicit index "
+                   "names — use either auto (latest pending renamed run) or "
+                   "the index csv"]])
+        sys.exit(0)
+    if auto and run_id:
+        emit_csv(["status", "detail"],
+                 [["refused", "indexes=auto discovers the pending run itself — "
+                   "run_id= cannot combine with auto (use indexes=<csv> "
+                   "run_id=<id> for an explicit run)"]])
+        sys.exit(0)
+    if not auto:
+        for n in names:
+            if not NAME_RE.match(n):
+                emit_csv(["status", "detail"],
+                         [["refused", "invalid index name '%s'" % n]])
+                sys.exit(0)
 
-    path, hdr = discover_run(names, run_id)
+    if auto:
+        path, hdr = discover_pending_run()
+    else:
+        path, hdr = discover_run(names, run_id)
     if path is None:
         emit_csv(["status", "detail"], [["refused", hdr]])
         sys.exit(0)
     run_id = hdr["run_id"]
+    if auto:
+        names = [i for i in hdr["indexes"].split(",") if i]
 
     pre_rows = read_pre_rows(path)
     if pre_rows is None:
@@ -571,7 +654,7 @@ def main():
                              ("NOTE" if is_hot else
                               ("MISSING" if post is None else verdict)),
                              delta_str,
-                             detail])
+                             detail, run_id, "VERDICT"])
         if missing_n > 5:
             miss_details = miss_details[:5] + ["...+%d more" % (missing_n - 5)]
 
@@ -623,7 +706,7 @@ def main():
                   "touched it; verdict FAIL, never PASS on a captured subset"
                   % idx)
         out_rows.append([idx, "(no PRE rows)", "0", "-", "-", "FAIL", "—",
-                         detail])
+                         detail, run_id, "VERDICT"])
 
     overall = "FAIL" if any(v == "FAIL" for v in per_index_verdicts.values()) \
         else "PASS"
@@ -663,8 +746,25 @@ def main():
     if not audit("SESSION_VERIFY", "-", summary):
         audit_ok = False
 
+    # v1.7.0 INDEX-RESIDENT PARITY: after the verdict rows, re-emit the POST
+    # dbinspect rows of THIS run's indexes as phase=POST echo rows (same
+    # header; the identity pair travels in detail — the canonical pipeline
+    # tail collects them as bucket_roller:eventcount phase=POST, so the
+    # Parity view's pairwise panel needs NO run file). Order: verdicts first
+    # (the v1.4.0 row contract stays the leading shape), echoes after.
+    run_indexes = set(i for i in hdr["indexes"].split(",") if i)
+    for r in post_rows:
+        if r["rec_index"] not in run_indexes:
+            continue
+        label = r["dirName"] or r["bucketId"]
+        ident = ("bucketId=%s creationTime=%s localId=%s state=%s"
+                 % (r["bucketId"], r["creationTime"], r["localId"],
+                    r["bucketState"]))
+        out_rows.append([r["rec_index"], label, "", label,
+                         str(r["eventCount"]), "", "", ident, run_id, "POST"])
+
     emit_csv(["rec_index", "bucket", "pre_count", "post_bucket", "post_count",
-              "verdict", "delta", "detail"], out_rows)
+              "verdict", "delta", "detail", "run_id", "phase"], out_rows)
     if not audit_ok:
         sys.stderr.write("brverify: one or more audit appends to %s failed — "
                          "verdict rows may be missing from the audit index\n"

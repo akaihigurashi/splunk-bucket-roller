@@ -14,8 +14,11 @@ WHAT IT DOES: consumes the dbinspect rows of a search pipeline and writes
 them to the run file under $SPLUNK_HOME/var/lib/bucket-roller/runs/
 (<run_id>.tsv, 0600, splunk-writable), then emits the SAME rows enriched
 with run_id/phase so the pipeline's trailing `| collect` indexes them as
-sourcetype=bucket_roller:session_snapshot (contract: rows go (a) via collect
-into index=bucket_roller and (b) into the run file).
+sourcetype=bucket_roller:eventcount phase=PRE (v1.7.0 UNIFIED index-resident
+parity contract — owner order: "PARITY DATA HAVE TO LIVE IN THE INDEX SO IT
+DOESNT MATTER IF THE APP GETS REPLACED"; the pre-1.7.0 session_snapshot
+sourcetype is read-only back-compat, the Parity view still renders its rows).
+The run file stays as the discovery cache for the rename + verify halves.
 
 WHY IT EXISTS (customer hard constraint): migration verification with ZERO
 credentials — no credential files, no password env vars, no password CLI
@@ -36,7 +39,7 @@ metadata collision — the census rec_index pattern):
     | eval rec_index=mvindex(split(bucketId,"~"),0)
     | table rec_index,bucketId,startEpoch,local,eventCount,state,path
     | brcapture indexes=<idx> [run_id=<id>]
-    | collect index=bucket_roller sourcetype=bucket_roller:session_snapshot
+    | collect index=bucket_roller sourcetype=bucket_roller:eventcount
 
 RUN FILE FORMAT (tab-delimited; the v1.4.0 eventcount row layout, byte for
 byte — index, bucketId, eventCount, creationTime, localId, bucketState,
@@ -73,7 +76,7 @@ import re
 import sys
 import time
 
-VERSION = "1.6.4"
+VERSION = "1.7.0"
 
 # Must mirror the row contract of bin/bucket_roller.sh's eventcount snapshots
 # (transforms.conf br-extract-eventcount-row tolerates these shapes) and the

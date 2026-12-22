@@ -1,4 +1,4 @@
-/* calaguard · bucket_roller — "CM Setup" view logic (v1.6.4).
+/* calaguard · bucket_roller — "CM Setup" view logic (v1.7.0).
  *
  * v1.6.4 DUAL-BIND + RE-RENDER SURVIVAL (root cause C, lab-proven on p1
  * 9.4.16, evidence 165-form-vs-dashboard-verdict.txt): Simple XML re-renders
@@ -8,7 +8,7 @@
  * DOMContentLoaded (idempotent boot guard), and a MutationObserver re-binds
  * whenever the view wrapper re-materializes (per-node data-br-bound guard).
  * A visible muted no-JS fallback block in the view names the manual paths
- * and the console-404 check for this file (bucket_roller_cm_setup-1.6.4.js).
+ * and the console-404 check for this file (bucket_roller_cm_setup-1.7.0.js).
  *
  * v1.6.3: Test connection / Poll CM now (and Save/Clear) handlers are bound
  * UNCONDITIONALLY at init, each null-guarded — no early return can skip a
@@ -40,17 +40,17 @@
  * warn-fail+reason — plus input-not-loaded(restart) when inputs.conf is
  * newer than splunkd's start. Never an ambiguous silence.
  *
- * LOADING MECHANISM (same contract as bucket_roller_start_migration-1.6.4.js):
+ * LOADING MECHANISM (same contract as bucket_roller_start_migration-1.7.0.js):
  * inline <script> in Simple XML <html> panels is stripped by the sanitizer;
  * the documented way is the root-element `script=` attribute (Simple XML
  * Reference, <dashboard> root: "comma-separated list of custom .js files ...
  * in appserver/static"), and the root must be <dashboard> — a <form> root
  * without a <fieldset> preloaded but never executed the asset (lab finding
  * 2026-12-20, Splunk 9.4.16). Hence bucket_roller_cm_setup.xml carries
- * script="bucket_roller_cm_setup-1.6.4.js" and the form is JS-generated DOM.
+ * script="bucket_roller_cm_setup-1.7.0.js" and the form is JS-generated DOM.
  *
  * DISPATCH MECHANISM (same-origin Splunk REST, lab-proved CSRF contract —
- * citations as in bucket_roller_start_migration-1.6.4.js):
+ * citations as in bucket_roller_start_migration-1.7.0.js):
  *   - Splunk Web exposes REST through /en-US/splunkd/__raw/... (plain
  *     /services/... 404s under the locale prefix).
  *   - The app's custom endpoint: /servicesNS/nobody/bucket_roller/

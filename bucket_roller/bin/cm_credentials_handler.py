@@ -80,7 +80,7 @@ import urllib.request
 from splunk.rest import BaseRestHandler
 import splunk.rest as rest
 
-VERSION = "1.6.4"
+VERSION = "1.7.0"
 
 APP = "bucket_roller"
 REALM = "bucket_roller_cm"

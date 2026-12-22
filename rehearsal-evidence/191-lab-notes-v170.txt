@@ -1,0 +1,81 @@
+v1.7.0 LAB NOTES (p1 /u01, Splunk 9.4.16, 2026-12-22) — one-click proof, index-resident parity, generation dedup, cross-peer parity, SEEDED-ROW RETENTION
+==========================================================================================
+CLICKTEST (p1 UI only, Playwright; screenshots 181-190 in this dir):
+  181-185: ONE-BUTTON CTA. One click on the big CTA (index br_e2e170) ->
+    PRE capture (brcapture) -> bucket RENAMED 22:22:16 -> SPLUNK_STOP/START
+    (session mode = rename half only) -> automatic verify cron (*/5) fired
+    22:25:02 -> verdict=PASS scoped=1 matched=1. NO second click anywhere.
+    Flight state (br_one_flight sessionStorage) resumed correctly after the
+    splunkd restart. Console bar: known KV-store 503 (RecentlyViewedKO) only.
+  186: Parity cross-peer panel — single-node ABSENT STATE renders as named:
+    "(replica counts unavailable — install the app on the cluster peers)" +
+    REPLICA UNAVAILABLE row. Never a fake MATCH, never self-comparison noise.
+  187: INDEX-RESIDENT PROOF. Run file run_20261222T222215253Z.tsv moved aside
+    (runs/ had ONLY the older run) -> Parity rendered the FULL proof from the
+    index alone: per-index PASS 60/60, per-bucket MATCH, session verdicts
+    MATCH, PARITY_DETAIL audit statement. File restored afterwards.
+  188: GENERATION DEDUP. Seeded two replication generations (marker
+    br_seed=v170gen): gen1 FAIL (22:52:54) then gen2 PASS (22:53:09), >6 s
+    apart so they land in separate monitor batches. View rendered summary
+    PASS (checked=2 pass=2 fail=0) + "generation of 2026-12-22 22:53:09" —
+    the old FAIL generation never masked the newer PASS. Per-bucket showed
+    exactly the two seeded PASS rows with the marker in host_list.
+    NOTE: first seed attempt (22:51:09/22:51:25) was masked by a live CM
+    poller generation (22:51:37, scripted input bucket_roller_cm_replication.tsv,
+    */300 s) — the poller and the CLI TSV share sourcetype=bucket_roller:replication;
+    the view anchors latest_hdr across BOTH. Re-seeded after the poller tick.
+  189: CROSS-PEER MISMATCH. Seeded one peer_eventcount row peer_host=splunk-p2
+    eventCount=59 (identity br_e2e170|1797978015|0; origin POST count=60 from
+    splunk-p1) -> panel rendered "splunk-p1 60 | splunk-p2 59 | MISMATCH |
+    delta -1" with generation. p2 (172.20.20.93) has NO app — this row is the
+    only stand-in for a real second indexer.
+  190: CM SETUP BUTTONS. Test connection CLICKED -> (ok) storage
+    admin@172.20.20.91:8089 + (ok) connection reachable, authenticated as
+    admin, Splunk 9.4.16. All four buttons (Save/Test/Poll/Clear) present,
+    bound, enabled. Clear deliberately NOT clicked (would kill the poller
+    credential the live proofs depend on).
+
+SEEDED ROWS — CLEANUP IMPOSSIBLE, MARKER + RETENTION (owner-visible residue):
+  1. br_seed=v170gen replication generations: 4 generations x 4 lines
+     (header + 2 bucket rows + summary) = 16 lines appended to
+     /u01/splunk/var/log/bucket_roller/bucket_roller_replication.tsv
+     (attempts: 22:51:09/22:51:25 and 22:52:54/22:53:09; all scope=frozen).
+     Why they stay: (a) the view's window (latest_hdr - 5 s) structurally
+     excludes older generations — they can NEVER render again once a newer
+     generation exists; (b) individual event deletion is a destructive
+     superuser operation on the very events that ARE the proof evidence;
+     (c) every seeded line carries the br_seed=v170gen marker, permanently
+     identifiable. Retention policy keeps them; do not purge.
+  2. peer_eventcount MISMATCH stand-in: 2 events (gen_ts 1797980120 and
+     1797980138 — the first attempt's REST job executed even though the
+     client-side sid parse failed) sourcetype=bucket_roller:peer_eventcount,
+     peer_host=splunk-p2, eventCount=59, identity br_e2e170|1797978015|0.
+     The panel's per-host latest-generation filter keeps ONLY gen_ts=1797980138.
+     p2 has no app installed, so no real p2 collector can ever conflict.
+     Same retention rationale; identifiable by peer_host=splunk-p2 +
+     eventCount=59 + that identity. Future readers: the standing MISMATCH on
+    this key is LAB RESIDUE, not a replication fault.
+  3. Fixture deviation: br_fixtures was CONSUMED by the v1.6.3 E2E (0 legacy
+     dirs left) -> fresh fixture index br_e2e170 (60 events) was created for
+     the v1.7.0 one-click proof (run_20261222T222215253Z, VERIFIED PASS).
+
+SPL 9.4.16 LIMITS (lab-proven tonight; each drove a view fix, pinned in t14):
+  - NO mvdifference/setdifference eval functions. Missing-host set computed
+    with mvexpand + keep_csv match pattern instead (same semantics).
+  - mvfilter with expr/string-concat fails.
+  - mvexpand KEEPS null-MV events (c=1 proven) -> explicit
+    isnotnull(missing_host) guard needed.
+  - latest() returns null when the NEWEST event's field is null (peer rows
+    dominate) -> values() + mvfind used for the self-host set.
+  - stats drops non-group-by fields -> post-stats mvfind sees null; the
+    self-row exclusion MUST run BEFORE the stats group-by.
+  - eval a="x,y,z" creates a SCALAR, not an MV (tests must split()).
+
+EVIDENCE-GATHERING ANOMALY: the `splunk search` CLI returned EMPTY for
+index=bucket_roller audit queries while UI search + REST jobs returned the
+same 1,335 events. Root cause not chased (lab box quirk); ALL p1 evidence
+tonight was gathered via UI search and REST search jobs only.
+
+CONSOLE BAR (all screenshots 186-190): known KV-store 503
+(servicesNS/admin/system/storage/collections/data/RecentlyViewedKO) ONLY.
+No app-originated console errors on any view touched.

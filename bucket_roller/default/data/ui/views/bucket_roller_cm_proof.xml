@@ -1,4 +1,4 @@
-<form version="1.1" label="bucket_roller — CM Proof" script="bucket_roller_cm_proof-1.6.4.js">
+<form version="1.1" label="bucket_roller — CM Proof" script="bucket_roller_cm_proof-1.7.0.js">
   <label>bucket_roller — CM Proof</label>
   <description>Replication proof, two paths: (1) AUTOMATIC — save a CM credential once in CM Setup (encrypted by Splunk, write-only) and the proof counter panel below fills every 5 minutes. v1.6.4: the proof scope is the AUDIT-EVIDENCED migrated-index set on this node (index=bucket_roller audit actions GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY — older-version runs included); session run files enrich it with the frozen PRE bucket identities when present, otherwise buckets renamed here are identified by this node's instance GUID. Every proof row carries a scope provenance field — pre-1.6.4 all-cluster rows can never render in the proof panels. br_scope=all additionally renders a separate LIVE cluster census panel, clearly labelled, never mixed into the proof. (2) ZERO-CREDENTIAL fallback — the exact user-session FULL-CLUSTER queries to run on the cluster MANAGER (and the peer-side cluster-ack check this node serves), plus any census-style placement rows already present in index=bucket_roller. Without a stored credential every query runs in the operator's own logged-in session.</description>
 
@@ -119,7 +119,7 @@
     dual-binds (splunkjs/ready! + DOMContentLoaded, idempotent) and re-binds
     via MutationObserver (per-node data-br-bound guard).
     v1.6.2 LOADING CONTRACT (same lab-proven pattern as CM Setup / Start
-    Migration): script="bucket_roller_cm_proof-1.6.4.js"
+    Migration): script="bucket_roller_cm_proof-1.7.0.js"
     (v1.6.3 CACHE-BUST: VERSION-SUFFIXED FILENAME — the browser URL is
     unique per app version, so a stale cached JS can never run against new
     markup. Query strings on script= were lab-REJECTED by Splunk 9.4 (the
@@ -160,13 +160,15 @@
 | search cc_scope=frozen OR cc_scope=audit
 | eval hdr_time=if(isnotnull(cc_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
-| where _time &gt;= latest_hdr - 60
+| where _time &gt;= latest_hdr - 5
 | eval warn=if(isnotnull(cc_warn_reason),cc_warn_reason,null())
 | eval state=if(isnotnull(cc_state),cc_state,null())
 | eventstats latest(warn) as run_warn, latest(state) as run_state
 | search cc_idx=*
 | where "$run_tok$"=="latest" OR "$run_tok$"=="all" OR isnull(cc_run) OR cc_run=="-" OR cc_run=="multi" OR cc_run=="$run_tok$"
 | search [ search index=bucket_roller sourcetype=bucket_roller:audit (action=GUID_RENAME OR action=SESSION_RUN OR action=SESSION_CAPTURE OR action=SESSION_VERIFY) earliest=0 | search target_index!="-" | stats count by target_index | rename target_index as cc_idx | fields cc_idx ]
+| sort - _time
+| dedup cc_idx
 | table cc_idx cc_total cc_replicated cc_pct cc_lagging_count cc_lagging_sample
 | sort - cc_total
 | appendpipe [ stats count as c, latest(run_warn) as w, latest(run_state) as s | where c=0
@@ -237,7 +239,7 @@
       <html>
         <div class="br">
           <div class="br-h2">0 — Replication counter (run first during replication)</div>
-          <div class="br-muted" style="margin-bottom:8px">v1.6.0: with a CM credential saved in <a href="bucket_roller_cm_setup" style="color:#3a1030;font-weight:600;text-decoration:underline">CM Setup</a>, the proof panel above fills AUTOMATICALLY every 5 minutes (same X-of-Y semantics, latest poll) — and right after a successful save in CM Setup, which reports the connection verdict immediately. A failed connection surfaces here as a WARN row with its reason code. v1.6.4: the automatic proof covers ONLY audit-evidenced indexes on this node (GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY in index=bucket_roller — older-version runs included; session run files enrich the frozen PRE set, otherwise this node's instance GUID identifies buckets renamed here; no evidence = the named NO MIGRATION EVIDENCE state); the paste queries below remain the zero-credential FULL-CLUSTER fallback — they run in YOUR logged-in session on the cluster manager.</div>
+          <div class="br-muted" style="margin-bottom:8px">v1.6.0: with a CM credential saved in <a href="bucket_roller_cm_setup" style="color:#3a1030;font-weight:600;text-decoration:underline">CM Setup</a>, the proof panel above fills AUTOMATICALLY every 5 minutes (same X-of-Y semantics, latest poll) — and right after a successful save in CM Setup, which reports the connection verdict immediately. A failed connection surfaces here as a WARN row with its reason code. v1.6.4: the automatic proof covers ONLY audit-evidenced indexes on this node (GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY in index=bucket_roller — older-version runs included; session run files enrich the frozen PRE set, otherwise this node's instance GUID identifies buckets renamed here; no evidence = the named NO MIGRATION EVIDENCE state); the paste queries below remain the zero-credential FULL-CLUSTER fallback — they run in YOUR logged-in session on the cluster manager. v1.7.0 generation semantics: each poll = one generation (header timestamp); the counter panel keeps ONLY the latest generation in the selected window (per-index dedup, newest first) — multiple polls can never double-count. v1.7.0 cross-peer replica EVENTCOUNT parity lives in the <a href="bucket_roller_parity" style="color:#3a1030;font-weight:600;text-decoration:underline">Parity view</a> (origin POST count vs each replica host's latest peer_eventcount generation — needs the app on the cluster peers).</div>
           <div class="br-muted">On TB-scale replications (thousands of buckets, multi-TB indexes) the full per-bucket proof table of section 1 is unwieldy to watch — run this counter FIRST for progress at a glance. Same steps as section 1: sign in to the Splunk UI on the cluster MANAGER in YOUR session, paste query (a), set the time range to <strong>All time</strong>, press <strong>Run</strong>. One row per index: <span class="br-mono">total_buckets</span> (the Y of "X of Y"), <span class="br-mono">replicated</span> (the X) and <span class="br-mono">pct</span>. Re-run every ~5 minutes during the replication; <strong>done = replicated == total_buckets (pct 100.0)</strong> on every row. Query (b) is the lagging drilldown — the buckets still below 2 replicas — for diagnosing stuck counts. Same semantics note as section 1: <span class="br-mono">peers_total</span> counts peers carrying a server_name REGARDLESS of status (a replica copy exists there; streaming replicas count) — a peer without server_name is not countable (the census/SPL foreach idiom).</div>
           <div class="br-muted" style="margin-top:12px"><strong>(a) Counter — X of Y replicated per index</strong></div>
           <div class="br-query br-mono">| rest /services/cluster/master/buckets count=-1<br/>| eval m_index=mvindex(split(title,"~"),0)<br/># optional scope — drop the leading "# " and set your migrated index name to filter this query (leave as-is to see EVERY clustered bucket): | search m_index="&lt;migrated_index&gt;"<br/>| eval peers_total=0 | foreach peers.*.server_name [ eval peers_total=peers_total+1 ]<br/>| stats count as total_buckets, count(eval(peers_total&gt;=2)) as replicated by m_index<br/>| eval pct=round(replicated*100.0/total_buckets,1)<br/>| sort -total_buckets</div>
@@ -305,7 +307,7 @@
           <div class="br-muted">The panel above renders any census-style placement rows present in index=bucket_roller (sourcetype bucket_roller:census_placement — the v3.2.x census line's row contract: bucket_new = the CM master-view title verbatim, rec_index survives the collect-collision rename, ok = "true"/"false" string branches). This app does not produce census rows itself — they appear when the census line runs on the CM; until then the panel honestly shows NO DATA and the queries above are the proof path.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.7.0 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>
