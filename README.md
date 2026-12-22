@@ -490,7 +490,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mod
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
 ./bucket_roller/bin/bucket_roller.sh --session --yes --indexes web   # v1.5.0 session mode: rename-only half, zero credentials
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.5.2
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.5.3
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 

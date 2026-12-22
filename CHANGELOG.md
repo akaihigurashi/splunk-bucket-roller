@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.5.3 — 2026-12-22
+
+### Added
+- **CM Proof replication counter** (`bucket_roller_cm_proof.xml`): new section
+  "0 — Replication counter (run first during replication)" ahead of the
+  per-bucket proof query — two paste-ready queries in the operator's own CM
+  session, same `| rest /services/cluster/master/buckets` + foreach peers
+  idiom as section 1: (a) per-index counter — one row per index with
+  `total_buckets` / `replicated` / `pct` ("X of Y buckets replicated",
+  `count(eval(peers_total>=2))`); (b) lagging-buckets drilldown —
+  `| where peers_total<2 | table title, m_index, peers_total` for diagnosing
+  stuck counts. Guidance: run on the CM's Splunk UI in your own session, time
+  range All time, re-run every ~5 minutes during replication; done =
+  `replicated == total_buckets` (pct 100.0). Owner-requested 2026-12-21 for
+  the bn747t-scale migration (~12,847 buckets, multi-TB indexes), where the
+  full per-bucket proof table is unwieldy to watch progress.
+- Version bump 1.5.2 → 1.5.3 everywhere it pins the current version: app.conf
+  [launcher], bin/bucket_roller.sh VERSION= + header, all bin/*.py VERSION
+  consts + headers, all six view footers, README --version line.
+
 ## 1.5.2 — 2026-12-21
 
 Two hardenings of the "Test ingestion now" probe path — lab incident 2026-12-21

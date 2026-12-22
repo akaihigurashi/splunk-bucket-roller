@@ -56,6 +56,21 @@
     <panel>
       <html>
         <div class="br">
+          <div class="br-h2">0 — Replication counter (run first during replication)</div>
+          <div class="br-muted">On TB-scale replications (thousands of buckets, multi-TB indexes) the full per-bucket proof table of section 1 is unwieldy to watch — run this counter FIRST for progress at a glance. Same steps as section 1: sign in to the Splunk UI on the cluster MANAGER in YOUR session, paste query (a), set the time range to <strong>All time</strong>, press <strong>Run</strong>. One row per index: <span class="br-mono">total_buckets</span> (the Y of "X of Y"), <span class="br-mono">replicated</span> (the X) and <span class="br-mono">pct</span>. Re-run every ~5 minutes during the replication; <strong>done = replicated == total_buckets (pct 100.0)</strong> on every row. Query (b) is the lagging drilldown — the buckets still below 2 replicas — for diagnosing stuck counts. Same semantics note as section 1: <span class="br-mono">peers_total</span> counts peers carrying a server_name REGARDLESS of status (a replica copy exists there; streaming replicas count) — a peer without server_name is not countable (the census/SPL foreach idiom).</div>
+          <div class="br-muted" style="margin-top:12px"><strong>(a) Counter — X of Y replicated per index</strong></div>
+          <div class="br-query br-mono">| rest /services/cluster/master/buckets count=-1<br/>| eval m_index=mvindex(split(title,"~"),0)<br/># optional scope — drop the leading "# " and set your migrated index name to filter this query (leave as-is to see EVERY clustered bucket): | search m_index="&lt;migrated_index&gt;"<br/>| eval peers_total=0 | foreach peers.*.server_name [ eval peers_total=peers_total+1 ]<br/>| stats count as total_buckets, count(eval(peers_total&gt;=2)) as replicated by m_index<br/>| eval pct=round(replicated*100.0/total_buckets,1)<br/>| sort -total_buckets</div>
+          <div class="br-muted" style="margin-top:12px"><strong>(b) Lagging buckets — still below 2 replicas (drilldown)</strong></div>
+          <div class="br-query br-mono">| rest /services/cluster/master/buckets count=-1<br/>| eval m_index=mvindex(split(title,"~"),0)<br/># optional scope — drop the leading "# " and set your migrated index name to filter this query (leave as-is to see EVERY clustered bucket): | search m_index="&lt;migrated_index&gt;"<br/>| eval peers_total=0 | foreach peers.*.server_name [ eval peers_total=peers_total+1 ]<br/>| where peers_total&lt;2<br/>| table title, m_index, peers_total</div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
           <div class="br-h2">1 — The replication proof query (run on the CLUSTER MANAGER)</div>
           <div class="br-muted">Sign in to the Splunk UI on the cluster MANAGER node (your cluster manager's Splunk UI — the node serving <span class="br-mono">/services/cluster/master/buckets</span>), open <strong>Search &amp; Analysis</strong>, paste the query below, set the time range to <strong>All time</strong>, and press <strong>Run</strong>. It reads the CM's own master bucket view in your session: one row per clustered bucket with the number of indexer replicas carrying it (<span class="br-mono">peers_total</span>) and the >=2 verdict (<span class="br-mono">ok</span>). The query's optional scope line is COMMENTED OUT: drop the leading <span class="br-mono">#</span> and set <span class="br-mono">migrated_index</span> to your migrated index name to scope it (leave it commented to see every clustered bucket).</div>
           <div class="br-query br-mono">| rest /services/cluster/master/buckets count=-1<br/>| eval m_index=mvindex(split(title,"~"),0), m_guid=upper(mvindex(split(title,"~"),2)), m_gen=mvindex(split(title,"~"),1)<br/># optional scope — drop the leading "# " and set your migrated index name to filter this query (leave as-is to see EVERY clustered bucket): | search m_index="&lt;migrated_index&gt;"<br/>| eval peers_total=0 | foreach peers.*.server_name [ eval peers_total=peers_total+1 ]<br/>| eval ok=if(peers_total&gt;=2,"true","false")<br/>| table title, m_index, m_guid, m_gen, peers_total, ok<br/>| sort m_index, m_gen</div>
@@ -109,7 +124,7 @@
           <div class="br-muted">The panel above renders any census-style placement rows present in index=bucket_roller (sourcetype bucket_roller:census_placement — the v3.2.x census line's row contract: bucket_new = the CM master-view title verbatim, rec_index survives the collect-collision rename, ok = "true"/"false" string branches). This app does not produce census rows itself — they appear when the census line runs on the CM; until then the panel honestly shows NO DATA and the queries above are the proof path.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.5.2 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.5.3 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>
