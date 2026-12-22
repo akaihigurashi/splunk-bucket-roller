@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cm_replication_poll — v1.6.0 opt-in CM replication poller (scripted input).
+"""cm_replication_poll — v1.6.1 opt-in CM replication poller (scripted input).
 
 Runs every 300 s (default/inputs.conf [script://...]). OPT-IN: when no CM
 credential is stored it exits 0 QUIETLY — no output, no files, no network.
@@ -52,7 +52,7 @@ import time
 import urllib.request
 import urllib.error
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 APP = "bucket_roller"
 REALM = "bucket_roller_cm"

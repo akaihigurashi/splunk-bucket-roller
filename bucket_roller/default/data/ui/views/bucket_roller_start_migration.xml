@@ -154,17 +154,20 @@
           <div class="br-status br-info" id="br-session-status"><span class="br-icon">(i)</span><span>Pick the indexes above, then run step 1. After the restart completes (timeline shows SPLUNK_START), run step 2 — it verifies <strong>step 1's indexes</strong> even though the rename consumed their legacy bucket dirs and they no longer appear in the list above.</span></div>
           <!-- v1.5.6: short macro forms (default/macros.conf) added beside the
                long fallback pipelines — customer feedback 2026-12-22 (typing the
-               full pipelines during a live migration). Equivalence contract:
-               br_capture/br_verify expand byte-identically to the JS-dispatched
-               pipelines (br-m4 t9-macros.sh pins it). -->
+               full pipelines during a live migration). v1.6.1: invoke as BARE
+               backtick macros, no leading pipe — definitions expand pipe-less
+               (live-proven p1 2026-12-22; REST dispatch keeps the leading-pipe
+               form). Equivalence contract: br_capture/br_verify expand
+               byte-identically to the JS-dispatched pipelines MINUS the leading
+               "| " (br-m4 t9-macros.sh pins it). -->
           <div class="br-muted br-fallback" style="margin-top:8px">SPL fallback (no JavaScript): capture —
             <span class="br-mono">| dbinspect index=&lt;idx&gt; | eval local=replace(bucketId,"^[^~]+~([0-9]+)~.*","\\1") | eval rec_index=mvindex(split(bucketId,"~"),0) | table rec_index,bucketId,startEpoch,local,eventCount,state,path | brcapture indexes=&lt;idx&gt;</span>;
             rename — <span class="br-mono">| brstart indexes=&lt;idx&gt; mode=session</span>;
             verify — <span class="br-mono">same dbinspect pipeline as capture, ending in | brverify indexes=&lt;idx&gt;</span>
             (full pipelines incl. the collect clause: README “Session mode”).
             Short forms — the app ships search macros for the two long pipelines:
-            capture <span class="br-mono">| `br_capture(&lt;idx&gt;,&lt;run_id&gt;)`</span> (pick any unique run_id, e.g. <span class="br-mono">run_20261222a</span>)
-            and verify <span class="br-mono">| `br_verify(&lt;idx&gt;)`</span> — each expands to exactly the full pipeline above; the rename stays <span class="br-mono">| brstart indexes=&lt;idx&gt; mode=session</span>.</div>
+            capture <span class="br-mono">`br_capture(&lt;idx&gt;,&lt;run_id&gt;)`</span> (pick any unique run_id, e.g. <span class="br-mono">run_20261222a</span>)
+            and verify <span class="br-mono">`br_verify(&lt;idx&gt;)`</span> — bare backtick macros, NO leading pipe; each expands to the full pipeline above minus its leading “|”; the rename stays <span class="br-mono">| brstart indexes=&lt;idx&gt; mode=session</span>.</div>
 
           <div class="br-muted br-fallback" style="margin-top:16px">SPL fallback (same action,
           no JavaScript needed): open
@@ -213,7 +216,7 @@
           never hidden). Full per-bucket detail lives on the Movements view.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.0 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.1 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

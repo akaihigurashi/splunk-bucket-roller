@@ -120,7 +120,7 @@
           <div class="br-muted">A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest proof window.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.0 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.1 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

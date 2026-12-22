@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""br_cm_credentials — v1.6.0 custom REST handler for CM credential setup.
+"""br_cm_credentials — v1.6.1 custom REST handler for CM credential setup.
 
 OWNER ORDER (2026-12-22): store cluster-manager credentials in the app,
 encrypted with Splunk's own method, so the replication checks can run
@@ -47,7 +47,7 @@ import time
 from splunk.rest import BaseRestHandler
 import splunk.rest as rest
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 APP = "bucket_roller"
 REALM = "bucket_roller_cm"

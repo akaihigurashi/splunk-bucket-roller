@@ -491,15 +491,13 @@ flags/audit shapes/exit codes are byte-identical when `--session` is absent.
 (`https://<cm-host>:8089`), username and password → **Save credential**.
 That is all: the poller starts on its next 5-minute tick.
 
-**Encryption (the facts):** the password is stored through Splunk's native
-`storage/passwords` endpoint — splunkd encrypts it itself (`$7$`, AES-GCM)
-and writes ciphertext only to `etc/apps/bucket_roller/local/passwords.conf`.
-The poller decrypts in memory via Splunk's own
-`splunk.clilib.cli_common.decrypt` (lab-proved on Splunk 9.4.16; evidence:
-`cred-proof` logs, 2026-12-22). The password is write-only: never displayed
-after save, never logged, never in a URL. Non-secret connection metadata
-(URL, user, save time) lives in `local/cm_credentials.conf`; save/clear are
-audited as `CM_CREDS_SAVED` / `CM_CREDS_CLEARED` with `user@host` only.
+**Encryption (the facts):** Splunk's native `storage/passwords` encrypts the
+password server-side (`$7$`, AES-GCM) — ciphertext only at rest in
+`local/passwords.conf`, decrypted in memory by the poller via Splunk's own
+`clilib` (lab-proved 9.4.16; `cred-proof` logs, 2026-12-22). The password is
+write-only — never displayed after save, never logged, never in a URL;
+save/clear are audited as `CM_CREDS_SAVED` / `CM_CREDS_CLEARED` with
+`user@host` only.
 
 **Opt-in semantics:** without a stored credential the poller exits quietly
 and EVERYTHING behaves exactly as before — session mode, the CLI credential
@@ -540,7 +538,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mod
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
 ./bucket_roller/bin/bucket_roller.sh --session --yes --indexes web   # v1.5.0 session mode: rename-only half, zero credentials
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.6.0
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.6.1
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 

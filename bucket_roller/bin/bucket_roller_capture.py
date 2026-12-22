@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""brcapture — v1.6.0 SESSION-MODE PRE capture (custom search command).
+"""brcapture — v1.6.1 SESSION-MODE PRE capture (custom search command).
 
 WHAT IT DOES: consumes the dbinspect rows of a search pipeline and writes
 them to the run file under $SPLUNK_HOME/var/lib/bucket-roller/runs/
@@ -64,7 +64,7 @@ import re
 import sys
 import time
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 # Must mirror the row contract of bin/bucket_roller.sh's eventcount snapshots
 # (transforms.conf br-extract-eventcount-row tolerates these shapes) and the

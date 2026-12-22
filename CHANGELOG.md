@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.6.1 — 2026-12-22
+
+### Fixed (live-proven p1 search-bar bug, 2026-12-22)
+- **Macro invocation — pipe-less definitions, bare backtick usage.**
+  `br_capture` / `br_verify` definitions no longer start with `| ` — they
+  expand to `dbinspect index=$IDX$ | …` and are invoked in the search bar as
+  BARE backtick macros: `` `br_capture(<idx>,<run_id>)` `` /
+  `` `br_verify(<idx>)` `` (no leading pipe). Live evidence (p1, 2026-12-22):
+  `| `br_verify(x)`` expanded to `| | dbinspect …` (SearchParser: missing
+  command before '|'), and the leading-pipe definition invoked bare expanded
+  to `| dbinspect …`, which dbinspect rejects ("must be the first command of
+  a search"). The pipe-less bare-macro form is proven working: the full
+  pipeline dispatched in the bar completed and brverify emitted its honest
+  refusal row. REST /search/jobs dispatch tolerates the leading-pipe form —
+  the Start Migration JS postJob keeps it, unchanged (search-bar vs REST
+  pipe-semantics asymmetry, documented in the macros.conf header).
+  Definitions otherwise byte-identical to v1.5.6 (incl. the `"\\1"`
+  replacement); Start Migration rendered fallback + macros.conf header usage
+  now show the bare forms. br-m4 t9 pins updated: definition ≡ JS
+  dbinspectPipeline()+tails MINUS the leading `| `, bare usage-string
+  assertions (+ no-`| ` regression pin), backslash pin unchanged.
+
+### Changed (cosmetic — v1.6.0 verifier review notes)
+- README "Encryption (the facts)" block trimmed to two sentences.
+- CM Setup view `<description>`: dropped the storage sentence already
+  carried by the single muted body note ("stored encrypted by Splunk —
+  never displayed again").
+- Version 1.6.0 → 1.6.1 everywhere current (app.conf, bucket_roller.sh
+  header+VERSION, 6 bin scripts, 7 view footers, README --version).
+
 ## 1.6.0 — 2026-12-22
 
 ### Added (owner order 2026-12-22: CM credentials in the app, Splunk-encrypted, so all checks can run)
