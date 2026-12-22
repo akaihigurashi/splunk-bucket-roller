@@ -123,7 +123,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 
 # Verified truth about whether splunkd picks up a regenerated local/inputs.conf
 # WITHOUT a manual restart — established on the p1 lab (Splunk 9.4.16, gate

@@ -73,7 +73,7 @@ import re
 import sys
 import time
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 
 # Must mirror the row contract of bin/bucket_roller.sh's eventcount snapshots
 # (transforms.conf br-extract-eventcount-row tolerates these shapes) and the

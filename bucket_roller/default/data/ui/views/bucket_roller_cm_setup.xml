@@ -1,4 +1,4 @@
-<dashboard version="1.1" label="bucket_roller — CM Setup" script="bucket_roller_cm_setup-1.6.3.js">
+<dashboard version="1.1" label="bucket_roller — CM Setup" script="bucket_roller_cm_setup-1.6.4.js">
   <label>bucket_roller — CM Setup</label>
   <description>Store the cluster-manager connection (base URL, username, password) so the app can run the replication checks automatically. Saving reports two facts immediately: storage and a live connection test. Optional: without a stored credential every other view keeps working exactly as before in your logged-in session.</description>
 
@@ -19,7 +19,7 @@
     - Save/Clear POST/DELETE same-origin + CSRF to the app's custom REST
       endpoint (default/restmap.conf [script:brcmcreds], admin-only
       capability); Test connection is a GET ?action=test (no CSRF needed,
-      nothing secret in the URL). See appserver/static/bucket_roller_cm_setup-1.6.3.js
+      nothing secret in the URL). See appserver/static/bucket_roller_cm_setup-1.6.4.js
       for the REST/CSRF citations. The password field is type=password and
       WRITE-ONLY: the JS never renders, logs or echoes it after save.
     - v1.6.2: the status line shows TWO facts with icon+word — storage (ok)
@@ -49,6 +49,7 @@
           .br-card { background: #ffffff; border: 1px solid #e3d8e0; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
           .br-card p { margin: 6px 0; }
           .br-mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace; font-size: 13px; }
+          .br-query { background: #faf8f7; border: 1px solid #e3d8e0; border-radius: 8px; padding: 12px 16px; margin: 8px 0 16px 0; overflow-x: auto; }
           .br-foot { border-top: 1px solid #e3d8e0; margin-top: 24px; padding-top: 12px; color: #5f5360; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
           .br-foot .br-wordmark { font-size: 14px; color: #3a1030; }
           .br-field { display: block; margin: 12px 0; }
@@ -103,14 +104,38 @@
     </panel>
   </row>
 
+  <!-- v1.6.4 NO-JS / STALE-FILES FALLBACK (root cause C): always present,
+       JS-independent. Inline <script> is stripped by the sanitizer, so an
+       inline 404-detector cannot run here — instead this muted block names
+       the exact console check (404 of the version-suffixed JS) and the
+       manual poll / REST paths with placeholders (never real secrets). -->
   <row>
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">After saving: the poller reads the CM's master bucket view with the stored credential and writes the same replication proof rows the CLI produces — no further action needed. The save response tells you both facts at once: storage (ok) and the live connection test — a refused credential (http-401/http-403) or an unreachable CM (timeout/dns/tls/conn-refused) is named by code, never by secret. "Test connection" re-runs that test on the stored credential at any time; a failed poll also surfaces as an honest WARN with the reason on <a class="br-link" href="bucket_roller_cm_proof">CM Proof</a>. Clearing the credential returns the app to zero-credential session mode immediately. v1.6.3: the automatic proof covers the FROZEN PRE bucket set of this node's session runs (new buckets from ongoing ingestion are excluded — done=100% settles); br_scope=all on the poller stanza adds the separate live cluster census in CM Proof.</div>
+          <div class="br-card" id="br-cmsetup-nojs">
+            <div class="br-h2">If the buttons above do not react (no-JS / stale-files fallback)</div>
+            <div class="br-muted">Saving via this form requires the view JavaScript. If Save / Test connection / Poll CM now stay dead, or the form keeps showing "Loading form…": open the browser console (F12) and check for a <strong>404 of <span class="br-mono">bucket_roller_cm_setup-1.6.4.js</span></strong> — a 404 means the app files are incomplete or stale: <strong>reinstall the app completely</strong> (replace the whole bucket_roller directory, then restart splunkd); copying single files is not enough. This block is always present on purpose — it does not depend on JavaScript.</div>
+            <div class="br-muted" style="margin-top:8px"><strong>Manual poll — one automatic check, as the splunk user on this node (placeholders, never real secrets):</strong></div>
+            <div class="br-query br-mono">SPLUNK_HOME=/path/to/splunk SPLUNK_DB=/path/to/splunk/var/lib/splunk LD_LIBRARY_PATH=/path/to/splunk/lib /path/to/splunk/bin/python3 /path/to/splunk/etc/apps/bucket_roller/bin/cm_replication_poll.py</div>
+            <div class="br-muted"><strong>Manual REST equivalents of Test connection / Save (this node's management port, your admin session — replace the &lt;placeholders&gt;):</strong></div>
+            <div class="br-query br-mono">curl -k -u &lt;admin_user&gt;:&lt;admin_password&gt; "https://&lt;this_node&gt;:8089/servicesNS/nobody/bucket_roller/br_cm_credentials?output_mode=json&amp;action=test"</div>
+            <div class="br-query br-mono">curl -k -u &lt;admin_user&gt;:&lt;admin_password&gt; "https://&lt;this_node&gt;:8089/servicesNS/nobody/bucket_roller/br_cm_credentials" -d output_mode=json -d cm_url=https://&lt;cm_host&gt;:8089 -d cm_user=&lt;cm_user&gt; --data-urlencode password=&lt;cm_password&gt;</div>
+            <div class="br-muted">The password travels in the POST body only; Splunk encrypts it server-side ($7$ ciphertext) — it is never displayed again. Clear stored credential: same URL with <span class="br-mono">-X DELETE</span>.</div>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-muted">After saving: the poller reads the CM's master bucket view with the stored credential and writes the same replication proof rows the CLI produces — no further action needed. The save response tells you both facts at once: storage (ok) and the live connection test — a refused credential (http-401/http-403) or an unreachable CM (timeout/dns/tls/conn-refused) is named by code, never by secret. "Test connection" re-runs that test on the stored credential at any time; a failed poll also surfaces as an honest WARN with the reason on <a class="br-link" href="bucket_roller_cm_proof">CM Proof</a>. Clearing the credential returns the app to zero-credential session mode immediately. v1.6.4: the automatic proof covers ONLY audit-evidenced indexes on this node (GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY in index=bucket_roller — older-version runs included); session run files enrich the frozen PRE set, otherwise this node's instance GUID identifies buckets renamed here; no evidence = the named NO MIGRATION EVIDENCE state. br_scope=all on the poller stanza adds the separate live cluster census in CM Proof.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.3 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

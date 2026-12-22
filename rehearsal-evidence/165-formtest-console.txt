@@ -1,0 +1,27 @@
+Total messages: 25 (Errors: 1, Warnings: 1)
+
+[ERROR] Failed to load resource: the server responded with a status of 503 (Service Unavailable) @ http://172.20.20.92:8000/en-US/splunkd/__raw/servicesNS/admin/system/storage/collections/data/RecentlyViewedKO?limit=1&query=%7B%22%24and%22%3A%5B%7B%22type%22%3A1%7D%2C%7B%22id%22%3A%22br_formtest%22%7D%2C%7B%22app%22%3A%22bucket_roller%22%7D%5D%7D:1
+[LOG] BRDBG eval rs=complete n=1 @ :9
+[LOG] BRDBG boot @ :30
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG init done @ :14
+[LOG] BRDBG observer attached @ :34
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG init done @ :14
+[LOG] BRDBG scan el=true @ :23
+[WARNING] addInputToLayout has been renamed to addInputToGlobalInputs @ http://172.20.20.92:8000/en-US/static/@2D982D18A940F4ABC0F158750D6C1C7891CA1DAF1EE376CB1F98B908BB607CB5.1/build/pages/enterprise/common.js:175
+[LOG] BRDBG splunkjs ready @ :41
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG init done @ :14
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23
+[LOG] BRDBG scan el=true @ :23

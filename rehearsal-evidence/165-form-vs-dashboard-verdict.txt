@@ -1,0 +1,36 @@
+v1.6.4 FORM-vs-DASHBOARD verdict (lab p1 /u01, Splunk 9.4.16, 2026-12-22)
+=========================================================================
+QUESTION (owner order): does script= JS still execute on a <form> root WITH
+<fieldset submitButton="false"> + dropdown input? (Historic bug was <form>
+WITHOUT fieldset preloaded-but-never-executed.)
+
+VERDICT: YES — <form> root + <fieldset> + dropdown + script= EXECUTES the JS,
+and the dropdown <change> $row.*$ handlers set tokens correctly. BUT only when
+the JS RE-BINDS on DOM re-render (MutationObserver + per-node idempotent guard).
+
+ROOT CAUSE of the "dead Setup button" class (reproduced live):
+  Simple XML re-renders the <html> panel AFTER the script= asset first executes
+  (form-input layout pass). A one-shot ready()/DOMContentLoaded bind writes the
+  DOM / attaches listeners, then the re-render REPLACES those nodes — the button
+  listeners and any status text are silently wiped (console clean). This is why
+  v1.6.3 buttons were dead on some installs even though the JS loaded (HTTP 200).
+
+PROOF (br_formtest.xml = <form>+fieldset+dropdown, br_formtestdbg-1.6.4.js):
+  * one-shot ready() poll, NO MutationObserver  -> #br-formtest stays "JS-NOT-RUN"
+    (init ran, re-render wiped it; data-br-bound=null on the fresh node).
+  * dual-bind (splunkjs/ready! + DOMContentLoaded, idempotent boot) +
+    MutationObserver(childList,subtree) re-scan + per-node data-br-bound guard
+    -> "JS-RAN", data-br-bound="1", button click -> "CLICK-OK".
+  * console trace shows init done TWICE (initial + one re-render), observer
+    re-bound the replaced node. splunkjs/ready! also fired.
+  * dropdown select run_x -> <change> $row.value$/$row.run_earliest$/$row.run_latest$
+    set tokens: "tok=run_x e=1700000000 l=1700003600" (was latest/-30d@d/now).
+
+DECISION: use <form version="1.1"> + <fieldset submitButton="false"> + native
+SimpleXML dropdown (token run_tok, searchWhenChanged=true) on all five proof
+views. Native dropdown + $row.*$ change -> run_earliest/run_latest tokens drive
+panel <earliest>/<latest>. NO splunkjs SearchManager needed. All three view JS
+files get dual-bind + MutationObserver rebind + idempotent guard (root cause C).
+
+Evidence: 165-formtest-form-fieldset-script-works.png, 165-formtest-console.txt.
+Test artifacts (br_formtest*.xml, br_formtest*-1.6.4.js) REMOVED from p1 after proof.

@@ -65,7 +65,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 
 # Runtime paths (v1.3.2/v1.4.0): all runtime files live under Splunk's own var
 # tree ($SPLUNK_HOME/var/log/bucket_roller by default) — splunk-user accessible

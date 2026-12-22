@@ -1,6 +1,52 @@
 <form version="1.1" label="bucket_roller — Overview">
   <label>bucket_roller — Overview</label>
-  <description>Calaguard bucket_roller proof dashboard — landing. Three verdict tiles for the latest run (movements, eventcount parity, replication), all sourced from index=bucket_roller.</description>
+  <description>Calaguard bucket_roller proof dashboard — landing. Three verdict tiles for the selected run (movements, eventcount parity, replication), all sourced from index=bucket_roller. v1.6.4: the Run dropdown selects any recorded run (or All runs — tiles aggregate the union, the run summary lists one row per run, and Displayed run(s) is the run timeline); Latest run keeps the newest RUN boundary.</description>
+
+  <fieldset submitButton="false">
+    <input type="dropdown" token="run_tok" searchWhenChanged="true">
+      <label>Run</label>
+      <search>
+        <query>index=bucket_roller sourcetype=bucket_roller:audit (action=RUN OR action=SESSION_RUN) earliest=0
+| eval rid=case(action=="SESSION_RUN" AND match(detail,"^run_id="),replace(mvindex(split(detail," "),0),"^run_id=",""),true(),"shell_".audit_epoch)
+| stats min(_time) as e by rid
+| append [ search index=bucket_roller (sourcetype=bucket_roller:replication OR sourcetype=bucket_roller:cm_counter) (rp_run=* OR cc_run=*) earliest=0 | eval rid=coalesce(rp_run,cc_run) | search rid!="-" rid!="multi" | stats min(_time) as e by rid ]
+| stats min(e) as e by rid
+| eval is_shell=if(match(rid,"^shell_"),1,0)
+| sort 0 e
+| streamstats current=f window=1 last(e) as prev_e, last(is_shell) as prev_shell
+| eval e=if(is_shell=0 AND prev_shell=1 AND e-prev_e&lt;=120, prev_e, e)
+| dedup e sortby is_shell
+| sort 0 - e
+| streamstats current=f window=1 last(e) as next_e
+| eval run_earliest=e, run_latest=if(isnull(next_e),now(),next_e)
+| eval value=rid, label=rid." · ".strftime(e,"%Y-%m-%d %H:%M"), sort_rank=2
+| append [ | makeresults | eval value="latest", label="Latest run", run_earliest="-30d@d", run_latest="now", sort_rank=0 ]
+| append [ | makeresults | eval value="all", label="All runs", run_earliest="0", run_latest="now", sort_rank=1 ]
+| sort 0 sort_rank, - run_earliest
+| table label value run_earliest run_latest</query>
+        <earliest>0</earliest>
+        <latest>now</latest>
+        <done>
+          <set token="run_opts_ready">1</set>
+        </done>
+      </search>
+      <fieldForLabel>label</fieldForLabel>
+      <fieldForValue>value</fieldForValue>
+      <default>latest</default>
+      <change>
+        <condition match="$run_opts_ready$ == 1">
+          <set token="run_earliest">$row.run_earliest$</set>
+          <set token="run_latest">$row.run_latest$</set>
+        </condition>
+      </change>
+    </input>
+  </fieldset>
+  <init>
+    <set token="run_opts_ready">0</set>
+    <set token="run_tok">latest</set>
+    <set token="run_earliest">-30d@d</set>
+    <set token="run_latest">now</set>
+  </init>
 
   <row>
     <panel>
@@ -35,59 +81,59 @@
 
   <row>
     <panel>
-      <title>Movements (latest run)</title>
+      <title>Movements (selected run)</title>
       <single>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+          <query>index=bucket_roller sourcetype=bucket_roller:audit
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
-| where isnotnull(run_epoch) AND epoch&gt;=run_epoch
+| where "$run_tok$"!="latest" OR (isnotnull(run_epoch) AND epoch&gt;=run_epoch)
 | eval is_mov=if(action=="COLD_TO_WARM" OR action=="GUID_RENAME",1,0)
 | stats sum(is_mov) as movements, latest(run_epoch) as re
 | eval movements=if(isnull(re),"NO DATA",tostring(movements))
 | appendpipe [ stats count | where count=0 | eval movements="NO DATA" ]
 | fields movements</query>
-          <earliest>-30d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
       </single>
     </panel>
     <panel>
-      <title>Parity (latest run)</title>
+      <title>Parity (selected run)</title>
       <single>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+          <query>index=bucket_roller sourcetype=bucket_roller:audit
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
-| where isnotnull(run_epoch) AND epoch&gt;=run_epoch AND action="PARITY"
+| where "$run_tok$"!="latest" OR (isnotnull(run_epoch) AND epoch&gt;=run_epoch AND action="PARITY")
 | eval verdict=case(match(detail,"FAIL"),"FAIL",match(detail,"PENDING"),"PENDING",match(detail,"PASS"),"PASS",true(),"UNKNOWN")
 | stats count as n, min(eval(if(verdict=="FAIL",1,if(verdict=="PENDING",2,if(verdict=="PASS",3,4))))) as worst, latest(run_epoch) as re
 | eval parity=case(isnull(re),"NO DATA",n=0,"NO DATA",worst=1,"FAIL",worst=2,"PENDING",worst=3,"PASS",true(),"UNKNOWN")
 | appendpipe [ stats count | where count=0 | eval parity="NO DATA" ]
 | fields parity</query>
-          <earliest>-30d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
       </single>
     </panel>
     <panel>
-      <title>Replication (latest run)</title>
+      <title>Replication (selected run)</title>
       <single>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+          <query>index=bucket_roller sourcetype=bucket_roller:audit
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
-| where isnotnull(run_epoch) AND epoch&gt;=run_epoch AND action="REPLICATION"
+| where "$run_tok$"!="latest" OR (isnotnull(run_epoch) AND epoch&gt;=run_epoch AND action="REPLICATION")
 | rex field=detail "^checked=(?&lt;rp_checked&gt;\d+)\s+pass=(?&lt;rp_pass&gt;\d+)\s+fail=(?&lt;rp_fail&gt;\d+)"
 | eval rp_skipped=if(match(detail,"^SKIPPED"),detail,null())
 | stats count as n, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(rp_skipped) as skipped, latest(run_epoch) as re
 | eval replication=case(isnull(re),"NO DATA",isnotnull(skipped),"SKIPPED (session mode)",isnull(checked),"PENDING (no summary line)",failed&gt;0,"FAIL "+failed+" of "+checked,passed=checked,"PASS "+passed+"/"+checked,true(),passed+"/"+checked+" pass")
 | appendpipe [ stats count | where count=0 | eval replication="NO DATA" ]
 | fields replication</query>
-          <earliest>-30d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
       </single>
@@ -97,8 +143,8 @@
   <row>
     <panel>
       <html>
-        <div class="br"><div class="br-h2">Run summary (latest run)</div>
-        <div class="br-muted">One row per latest run, straight from the audit log: start/end + duration, mode and privilege posture, indexes touched, buckets moved, parity delta (scoped totals), replication pass/checked, warning+error audit lines, tool version. Run boundary = the most recent RUN line; every branch is guarded (isnotnull) and an empty window renders honest NO DATA rows, never a blank panel.</div></div>
+        <div class="br"><div class="br-h2">Run summary (selected run)</div>
+        <div class="br-muted">One row per selected run (All runs: one row per recorded run), straight from the audit log: start/end + duration, mode and privilege posture, indexes touched, buckets moved, parity delta (scoped totals), replication pass/checked, warning+error audit lines, tool version. Run boundary = the most recent RUN line; every branch is guarded (isnotnull) and an empty window renders honest NO DATA rows, never a blank panel.</div></div>
       </html>
     </panel>
   </row>
@@ -123,11 +169,18 @@
            AFTER a run) are excluded so a post-run probe cannot inflate "run end"
            / duration_s. run_start UNCHANGED: min(epoch) over the window (the RUN
            line is its earliest row). -->
+      <!-- v1.6.4: explicit <table> visualization — a panel carrying only
+           <search> rendered no table (lab finding, All-runs clicktest). -->
+      <table>
       <search>
-        <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+        <query>index=bucket_roller sourcetype=bucket_roller:audit
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
-| where isnotnull(run_epoch) AND epoch&gt;=run_epoch
+| where "$run_tok$"!="latest" OR (isnotnull(run_epoch) AND epoch&gt;=run_epoch)
+| sort 0 epoch
+| streamstats last(eval(if(action=="RUN",epoch,null()))) as grp
+| eval grp=if("$run_tok$"=="all",coalesce(grp,0),coalesce(run_epoch,0))
+| where grp&gt;0
 | eval is_warn_err=if(match(action,"_ERROR$") OR action=="CHOWN_WARN" OR action=="THAWEDDB_NOTE" OR (action=="PARITY" AND target_index!="TOTAL" AND match(detail,"FAIL")),1,0)
 | stats min(epoch) as run_start, max(eval(if(action!="INGEST_PROBE",epoch,null()))) as run_end,
       latest(eval(if(action=="RUN",detail,null()))) as run_detail,
@@ -138,7 +191,7 @@
       latest(eval(if(action=="PARITY" AND target_index=="TOTAL",detail,null()))) as parity_detail,
       latest(eval(if(action=="REPLICATION" AND target_index=="SUMMARY",detail,null()))) as repl_summary,
       latest(eval(if(action=="REPLICATION" AND target_index=="-" AND match(detail,"^SKIPPED"),detail,null()))) as repl_skipped,
-      latest(eval(if(action=="REPLICATION" AND target_index=="-",detail,null()))) as repl_pending
+      latest(eval(if(action=="REPLICATION" AND target_index=="-",detail,null()))) as repl_pending by grp
 | eval run_started=if(isnull(run_start),"NO RUN",strftime(run_start,"%Y-%m-%d %H:%M:%S")),
       run_ended=if(isnull(run_end),"-",strftime(run_end,"%Y-%m-%d %H:%M:%S")),
       duration_s=run_end-run_start,
@@ -156,11 +209,12 @@
 | table run_started run_ended duration mode privilege tool_version idx_count movements parity_delta replication_verdict repl_note warn_err
 | rename run_started as "run start", run_ended as "run end", duration as duration, mode as mode, privilege as "privilege mode", tool_version as "tool version", idx_count as "indexes", movements as "buckets moved", parity_delta as "parity delta (post-pre)", replication_verdict as replication, repl_note as "replication note", warn_err as "WARN+ERROR lines"
 | appendpipe [ stats count | where count=0 | eval "run start"="NO RUN", "run end"="-", duration="-", mode="-", "privilege mode"="-", "tool version"="-", indexes="0", "buckets moved"="0", "parity delta (post-pre)"="NO DATA", replication="NO DATA", "replication note"="-", "WARN+ERROR lines"="0" ]</query>
-        <earliest>-30d@d</earliest>
-        <latest>now</latest>
+        <earliest>$run_earliest$</earliest>
+        <latest>$run_latest$</latest>
       </search>
       <option name="drilldown">none</option>
       <option name="wrap">true</option>
+      </table>
     </panel>
   </row>
 
@@ -168,27 +222,28 @@
     <panel>
       <html>
         <div class="br"><div class="br-h2">Displayed run</div>
-        <div class="br-muted">The three tiles above summarize this run only — run boundary = the most recent RUN line in the audit log. The run identifier below removes any ambiguity about which run is displayed. The tool version comes from the audit data (the version that actually ran), not from this app.</div></div>
+        <div class="br-muted">The three tiles above summarize the selected run (Latest run: boundary = the most recent RUN line in the audit log; All runs: the union). The run identifier(s) below remove any ambiguity about which run is displayed — with All runs this panel is the run timeline. The tool version comes from the audit data (the version that actually ran), not from this app.</div></div>
       </html>
     </panel>
   </row>
 
   <row>
     <panel>
-      <title>Displayed run — latest RUN line</title>
+      <title>Displayed run(s) — RUN lines in the selected window</title>
       <table>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:audit action=RUN earliest=-30d@d
+          <query>index=bucket_roller sourcetype=bucket_roller:audit action=RUN
 | eval epoch=tonumber(audit_epoch)
 | sort - epoch
-| head 1
+| streamstats count as rn
+| where "$run_tok$"!="latest" OR rn=1
 | eval run_started=strftime(epoch,"%Y-%m-%d %H:%M:%S")
 | rex field=detail "version=(?&lt;tool_version&gt;[^ ]+) mode=(?&lt;mode&gt;[^ ]+)"
 | table run_started tool_version mode epoch
 | rename epoch as run_epoch
 | appendpipe [ stats count | where count=0 | eval run_started="NO RUN DATA", tool_version="-", mode="-", run_epoch="-" ]</query>
-          <earliest>-30d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
         <option name="count">5</option>
@@ -208,7 +263,7 @@
           </div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.3 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

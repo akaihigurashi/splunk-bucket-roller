@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.6.3** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback). Since v1.4.0 the tool is **root-optional**: it runs with the full root posture as root, or in unprivileged customer mode as the `splunk` user (no sudoers entry required) — see "Running without root (customer mode)".
+**Version 1.6.4** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback). Since v1.4.0 the tool is **root-optional**: it runs with the full root posture as root, or in unprivileged customer mode as the `splunk` user (no sudoers entry required) — see "Running without root (customer mode)".
 
 ## Purpose
 
@@ -28,7 +28,7 @@ The repository root contains a standard Splunk app directory `bucket_roller/`:
 bucket_roller/
 ├── appserver/
 │   └── static/
-│       ├── bucket_roller_start_migration-1.6.3.js  # Start Migration view logic (v1.3.0)
+│       ├── bucket_roller_start_migration-1.6.4.js  # Start Migration view logic (v1.3.0)
 │       ├── img/    # calaguard-logo-horizontal-on-dark.svg — official logo in the view header bands
 │       └── fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
@@ -237,9 +237,32 @@ proof — user-session queries, no credentials):
 | **Overview** (`bucket_roller_overview`) | Three verdict tiles for the latest run — MOVEMENTS (count of `COLD_TO_WARM` + `GUID_RENAME` audit events), PARITY (worst of the run's `PARITY` audit verdicts: PASS / PENDING / FAIL), REPLICATION (summary line: checked / pass / fail, or PENDING) — every tile row-guaranteed (empty window renders an honest `NO DATA`, never a blank panel), plus a **Run summary** row (start/end + duration, mode, privilege posture, tool version, indexes, buckets moved, parity delta, replication, WARN+ERROR count) and the latest-run table (start time, **tool version from the audit RUN line**, mode). |
 | **Movements** (`bucket_roller_movements`) | Every bucket movement of the latest run (`audit_iso`, action, target_index, detail), filterable by action and index. Since v1.4.0 it also lists the per-bucket `PARITY_DETAIL` audit statement rows (same filters; the Overview MOVEMENTS tile still counts `COLD_TO_WARM` + `GUID_RENAME` only — a movement counter, not a row count). |
 | **Parity** (`bucket_roller_parity`) | Per-index PRE vs POST event counts + delta + verdict from the latest run's `bucket_roller:eventcount` rows (`ec_*` fields; PRE/POST told apart by `source`; `row_type` TOTAL/PENDING handled). **Scoped to legacy buckets at PRE (v1.4.0)**: the run renames exactly the bucket directories that carried NO valid GUID anywhere in the name at PRE (`ec_pre_legacy=1` on the PRE rows) and only those are compared — matched by `(ec_creationTime, ec_localId)`, hot-at-PRE and new POST buckets excluded, so the delta is sound on live indexes; pre-v1.4.0 rows (no `ec_pre_legacy`) fall back to whole-index comparison. A **per-bucket pairwise panel** lists every legacy bucket individually: PRE vs POST count + verdict MATCH / MISMATCH (delta) / MISSING@POST. A **per-bucket parity audit statement panel** (v1.4.0, after the pairwise panel) renders the tool's own `PARITY_DETAIL` audit rows — Time | Index | PRE bucket | PRE count | POST bucket | POST count | Verdict | Detail (verbatim): the detail string itself carries both directory names, so already-indexed data renders without re-ingestion (no `ec_*`/TSV parsing). A pending-aware **GRAND TOTAL** row compares only indexes numeric on both sides — the tool's own semantics. |
-| **Replication** (`bucket_roller_replication`) | Summary (checked / pass / fail from the `# summary` line, or the PENDING reason) + per-bucket `rp_verdict` table (index, guid, bucketId, hosts, host_list). v1.5.0: a session-mode run audits `REPLICATION … SKIPPED session-mode` — the Overview tiles render it as SKIPPED and name this view as the proof path. v1.6.2: rows scope to the NEWEST proof evidence across sources (latest proof header — shell run or automatic CM poll — and the RUN boundary, whichever is newer), so an older shell PENDING can never mask newer poller verdicts. |
-| **CM Proof** (`bucket_roller_cm_proof`, v1.5.0) | The session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (`\| rest /services/cluster/master/buckets …` — one row per clustered bucket with replica count + ≥2 verdict) and on any cluster member (peer-side `\| rest /services/cluster/peer/buckets …` — cluster-ack semantics, honest about what members cannot measure), plus screenshot guidance and a panel rendering any census-style placement rows already present in index=bucket_roller. v1.6.0: a **live counter panel** over `bucket_roller:cm_counter` fills automatically every 5 minutes when a CM credential is stored (CM Setup); the paste queries remain the zero-credential fallback. v1.6.2: a **Poll CM now** button (one detached poll, watched verdict) and four distinct empty/pending states — NOT CONFIGURED / PENDING / WARN(+reason) / RESTART NEEDED — instead of an ambiguous "no automatic poll yet". v1.6.3: the counter is the **frozen PRE proof set** of this node's session runs (new buckets excluded; NO MIGRATION SCOPE state when empty) + a separate **Live cluster census (not a migration proof)** panel filled only with `br_scope=all`. |
+| **Replication** (`bucket_roller_replication`) | Summary (checked / pass / fail from the `# summary` line, or the PENDING reason) + per-bucket `rp_verdict` table (index, guid, bucketId, hosts, host_list). v1.5.0: a session-mode run audits `REPLICATION … SKIPPED session-mode` — the Overview tiles render it as SKIPPED and name this view as the proof path. v1.6.2: rows scope to the NEWEST proof evidence across sources (latest proof header — shell run or automatic CM poll — and the RUN boundary, whichever is newer), so an older shell PENDING can never mask newer poller verdicts. v1.6.4: rows filter on the `rp_scope` provenance field (pre-1.6.4 all-cluster rows can never render) AND intersect the audit-derived migrated-index set; the **Run dropdown** selects any recorded run. |
+| **CM Proof** (`bucket_roller_cm_proof`, v1.5.0) | The session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (`\| rest /services/cluster/master/buckets …` — one row per clustered bucket with replica count + ≥2 verdict) and on any cluster member (peer-side `\| rest /services/cluster/peer/buckets …` — cluster-ack semantics, honest about what members cannot measure), plus screenshot guidance and a panel rendering any census-style placement rows already present in index=bucket_roller. v1.6.0: a **live counter panel** over `bucket_roller:cm_counter` fills automatically every 5 minutes when a CM credential is stored (CM Setup); the paste queries remain the zero-credential fallback. v1.6.2: a **Poll CM now** button (one detached poll, watched verdict) and four distinct empty/pending states — NOT CONFIGURED / PENDING / WARN(+reason) / RESTART NEEDED — instead of an ambiguous "no automatic poll yet". v1.6.3: the counter is the **frozen PRE proof set** of this node's session runs (new buckets excluded; NO MIGRATION SCOPE state when empty) + a separate **Live cluster census (not a migration proof)** panel filled only with `br_scope=all`. v1.6.4: the counter covers the **audit-evidenced indexes** on this node (run files enrich the frozen PRE set; instance-GUID identity without them; NO MIGRATION EVIDENCE state when the audit is empty), filters on `cc_scope`, and carries the **Run dropdown**. |
 | **CM Setup** (`bucket_roller_cm_setup`, v1.6.0) | Opt-in credential form: CM base URL (`https://host:8089`), username, password → saved through Splunk's native `storage/passwords` (encrypted by splunkd itself, `$7$` ciphertext at rest). The password is write-only — never displayed again, never logged, never in a URL. Save / masked status (`user@host`) / Clear; admin-only. Without a stored credential the app behaves exactly as before. v1.6.2: save reports storage AND an immediate live connection verdict; **Test connection** and **Poll CM now** buttons; four-state status (not-configured / pending / ok / warn-fail+reason, plus restart-needed when inputs.conf is newer than splunkd's start). |
+
+**Run selector (v1.6.4, owner order "WHY IS EVERYTHING ONLY THE LATEST RUN?
+GIVE ME THE CHOICE"):** Overview, Movements, Parity, Replication and CM Proof
+carry a **Run dropdown** (`<form>` root + `<fieldset submitButton="false">`,
+`searchWhenChanged=true`; lab-proven that `script=` JS still executes on a
+form root WITH a fieldset — evidence
+`rehearsal-evidence/165-form-vs-dashboard-verdict.txt`). Options: **Latest
+run** (default — the unchanged newest-evidence window), **All runs** (union,
+all time), and one option per run — audit `RUN`/`SESSION_RUN` boundaries
+paired consecutively (the open last run ends at `now`; a shell RUN boundary
+within 120 s before a session `run_id` is absorbed into it) UNION row-level
+run provenance (`rp_run`/`cc_run`). The `<change>` handler sets
+`run_earliest`/`run_latest` from `$row.*$`; `run_tok` is the dropdown's native
+token; panels take their time window from the tokens. A concrete selection additionally filters rows
+carrying `rp_run`/`cc_run` to that id — rows without a run id (old format,
+`multi`, `-`) are scoped by the run's time window alone. A concrete selection
+anchors the NEWEST scope-carrying proof header WITHIN the run's window (one
+poll's report, never duplicate polls); All runs renders the deduped union
+(latest verdict per bucket). The v1.6.4
+scope-field filters stay under EVERY selection: old all-cluster rows never
+render in the proof panels; the live census panel follows only the time
+window. On Overview, All runs renders one run-summary row per run and the
+Displayed run(s) panel becomes the run timeline.
 
 Design rules baked in:
 
@@ -604,13 +627,32 @@ copies count regardless of status) and per-index
 - `bucket_roller_cm_counter.tsv` — sourcetype `bucket_roller:cm_counter`,
   the **CM Proof** proof counter panel (X of Y per index, latest poll).
 
-**v1.6.3 frozen proof scope:** both proof files cover ONLY the **frozen PRE
-bucket set** of this node's session run files (`var/lib/bucket-roller/runs/
-*.tsv`, completed + incomplete, deduped by creationTime+localId) — CM census
-titles are matched to that set, new buckets from ongoing ingestion are
-excluded by construction (done=100% settles), internal indexes unless present
-in the set. No migration yet = the named state **no-migration-scope** (never a
-whole-cluster dump). **`br_scope = migrated|all`** on the poller's inputs
+**v1.6.4 audit-evidenced proof scope (owner requirement: "YOU GOTTE GET THE
+INFOS FROM THE BUCKET_ROLLER INDEX"):** the PRIMARY scope is the
+**migrated-index set derived from THIS NODE'S AUDIT** — `index=bucket_roller`
+`sourcetype=bucket_roller:audit`, actions `GUID_RENAME` / `SESSION_RUN` /
+`SESSION_CAPTURE` / `SESSION_VERIFY`, `target_index` (ERROR/WARN variants are
+not evidence). Two agreeing sources: the UI proof panels derive the set via
+SPL subsearch over the index; the poller (no session) reads the on-disk audit
+log that feeds it (`var/log/bucket-roller/bucket_roller_audit.log`, resolved
+home; `--resolve-migrated-indexes` prints the same set for shell consumers).
+This is durable for **older-version / full-mode runs** that left audit events
+but NO session run files. Session run files are **OPTIONAL enrichment**: when
+present, per-bucket identities are the frozen PRE set intersected with the
+audit set (new buckets excluded by construction, done=100% settles); when
+absent, per-bucket proof = census buckets of audit-evidenced indexes whose CM
+title GUID equals **this node's instance GUID** (`etc/instance.cfg` — renamed
+here), deduped by (index, localId). Empty audit set = the named state
+**no-migration-evidence** (no CM fetch, never a whole-cluster dump).
+
+**v1.6.4 provenance markers:** EVERY line the poller/CLI writes carries a
+scope token — data rows a trailing `rp_scope`/`cc_scope` column
+(`frozen|audit`, live census `live`) plus a run-provenance column
+`rp_run`/`cc_run` (single covered run_id, `multi` for a multi-run union, `-`
+when no run file backs the row); comment lines a trailing ` scope=<s>`.
+The proof panels FILTER on the scope field, so **pre-1.6.4 all-cluster rows
+can never render in them, regardless of poll timing** (the v1.6.2/1.6.3
+all-index flood root cause). **`br_scope = migrated|all`** on the poller's inputs
 stanza (default `migrated`): `all` ADDITIONALLY writes
 `bucket_roller_cm_counter_all.tsv` (sourcetype `bucket_roller:cm_counter_all`),
 rendered in CM Proof under **"Live cluster census (not a migration proof)"** —
@@ -638,7 +680,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mod
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
 ./bucket_roller/bin/bucket_roller.sh --session --yes --indexes web   # v1.5.0 session mode: rename-only half, zero credentials
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.6.3
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.6.4
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 

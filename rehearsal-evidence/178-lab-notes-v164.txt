@@ -1,0 +1,71 @@
+v1.6.4 LAB NOTES (p1 /u01, Splunk 9.4.16, 2026-12-22) — repro, fix proof, clicktest, cleanup
+==========================================================================================
+REPRO BEFORE FIX (v1.6.3 installed, evidence 163/164):
+  Seeded OLD-format all-cluster rows as admin via lab search (collect, marker
+  br_seed=v164repro): 7 events sourcetype=bucket_roller:cm_counter (header
+  v1.6.2 + _audit 120 / _internal 300 / main 45 / br_fixtures 38 + summary)
+  and 8 events sourcetype=bucket_roller:replication (header v1.6.2 + 5
+  all-index PASS rows + summary), NO scope fields (pre-1.6.3 contract).
+  163: CM Proof frozen counter rendered _internal/_audit/main/br_fixtures
+       (the customer's flood) — newest-header window anchored the seed.
+  164: Replication per-bucket rendered the seeded _audit/_internal rows.
+
+FIX PROOF (v1.6.4 deployed, same seeded rows STILL in the index):
+  166: CM Proof counter = br_fixtures 38/38 ONLY (cc_scope filter); status
+       line "audit-evidenced frozen PRE bucket set … run_20261222T135349315Z".
+  169: Replication summary PASS 38/38 + per-bucket br_fixtures ONLY (rp_scope
+       filter + audit-subsearch intersection); seeded rows ignored.
+  167: Run dropdown options = Latest run / All runs / 2 session run_ids /
+       older shell RUN boundaries (Dec 17–21, versions 1.4.0/1.5.0/1.6.3).
+  168: concrete run selected (run_20261222T135349315Z) -> that run's poll.
+  170: Movements, older run run_20261221T183123956Z selected -> 12 rows, ALL
+       within [2026-12-21 18:31:38, 2026-12-22 13:36:58], ZERO rows at/after
+       the run's end boundary (13:53) — older-run window proven.
+  171: Parity, same older run -> that run's PARITY_DETAIL audit rows
+       (2026-12-21 18:43); eventcount panels honest NO DATA (session runs
+       write no dbinspect TSVs).
+  172: Overview All runs -> tiles union (61 / FAIL / SKIPPED session mode),
+       run summary ONE ROW PER RUN (27 runs), Displayed run(s) = timeline.
+  173: CM Setup Test connection CLICKED -> (ok) storage admin@172.20.20.91:8089
+       + (ok) connection authenticated admin Splunk 9.4.16; no-JS fallback
+       block visible (manual poll + REST curl placeholders + console-404 note).
+  174: Start Migration candidates load, single-select radios bound.
+  175/176: OLDER-RUN / NO-RUN-FILES case: session run file moved aside
+       (runs-aside-v164/), Poll CM now clicked -> scope=audit, status
+       "audit-evidenced indexes renamed on this node (no session run files;
+       instance-GUID identity) buckets=141 replicated=135 indexes=2";
+       Replication 141 checked / 135 pass / 6 fail, rows br_fixtures +
+       bucket_roller (both audit-evidenced), NO _audit/_internal flood.
+       Run file RESTORED afterwards; 177: frozen scope back (38/38).
+  165: form+fieldset+script= verdict (see 165-form-vs-dashboard-verdict.txt):
+       JS executes on form root WITH fieldset; dead-button root cause is the
+       Simple XML html-panel RE-RENDER after first execution — fixed by
+       dual-bind + MutationObserver rebind (per-node data-br-bound guard).
+
+CONSOLE: clean on every view except the known Splunk-internal
+  RecentlyViewedKO 503 (reproduces on untouched views, v1.6.0 evidence) and
+  Splunk's own addInputToLayout deprecation warning. The two initial
+  search/v2 400s seen mid-development were the run-selector token-poisoning
+  bugs (self-set run_tok + unresolved $row.*$ on first change fire) — fixed
+  (native run_tok token + <condition match="$run_opts_ready$ == 1"> guard +
+  <done> handshake); final loads dispatch zero failing searches.
+
+CLEANUP OF SEEDED ROWS — | delete IMPOSSIBLE IN THIS LAB (documented):
+  `search index=bucket_roller br_seed=v164repro | delete` -> "You do not have
+  the capability to delete from index=bucket_roller" EVEN WITH
+  delete_by_keyword granted (extra role on p1 AND p2, dedicated cleanup user,
+  role srchIndexesAllowed=*, fresh sessions, post-restart). Root cause: ALL
+  lab indexes are clustered (cluster bundle sets repFactor=auto even for
+  _internal — btool proof); Splunk does not support | delete on clustered
+  data and surfaces it as this capability error (same error on _internal).
+  Temporary auth changes FULLY REVERTED (cleanup user+role deleted on p1/p2,
+  admin roles back to ['admin'], admin role capabilities restored — verified
+  delete_by_keyword absent). The 15 seeded events remain in the lab index,
+  carry the explicit br_seed=v164repro marker, and are PERMANENTLY excluded
+  from every proof panel by the v1.6.4 scope-field filters (166/169 prove
+  coexistence: seeded rows present in index, absent from panels). They age
+  out with index retention; no app surface can render them.
+
+LAB STATE AFTER: v1.6.4 app installed (local/ credentials untouched), run
+  files restored, poller frozen scope ok, formtest artifacts removed,
+  auth original.

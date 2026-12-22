@@ -1,4 +1,4 @@
-/* calaguard · bucket_roller — "Start Migration" view logic (v1.6.3).
+/* calaguard · bucket_roller — "Start Migration" view logic (v1.6.4).
  *
  * v1.6.3 SINGLE-INDEX ENFORCEMENT (owner order post-truncation-incident:
  * "only allow the migration of ONE index at a time"): the candidate list is
@@ -31,8 +31,8 @@
  *   Simple XML Reference (help.splunk.com, <dashboard>/<form> root element):
  *   "script — Comma-separated list of custom .js files to load. The files
  *    must be in a folder or subfolder of the appserver/static directory."
- * Hence: <form ... script="bucket_roller_start_migration-1.6.3.js"> and this file
- * at appserver/static/bucket_roller_start_migration-1.6.3.js.
+ * Hence: <form ... script="bucket_roller_start_migration-1.6.4.js"> and this file
+ * at appserver/static/bucket_roller_start_migration-1.6.4.js.
  *
  * DISPATCH MECHANISM (same-origin Splunk REST, lab-proved CSRF contract):
  *   - Splunk Web exposes REST through /en-US/splunkd/__raw/... (plain
@@ -87,30 +87,21 @@
       .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
-  function ready(fn) {
-    var tries = 0;
-    (function poll() {
-      /* Poll for the view wrapper (same pattern as the legacy app's setup.js:
-         the html panel markup may materialize after this script runs). */
-      var el = document.getElementById("br-start");
-      if (el) { fn(el); return; }
-      if (tries++ > 150) {
-        /* v1.5.5: no silent death — the poll budget expired without the view
-         * wrapper. Say so where the user can see it (if the status node
-         * exists), else warn on the console. */
-        var st = document.getElementById("br-start-status");
-        if (st) {
-          st.className = "br-status br-fail";
-          st.innerHTML = '<span class="br-icon">(x)</span><span>view markup never ' +
-            "materialized — use the SPL fallback anchor on this page</span>";
-        } else if (window.console && window.console.warn) {
-          window.console.warn("bucket_roller: #br-start never materialized after 150 polls — " +
-            "use the SPL fallback anchor on this page");
-        }
-        return;
-      }
-      window.setTimeout(poll, 200);
-    })();
+  /* v1.6.4: scan/bind replace the one-shot ready() poll — Simple XML can
+   * re-render the html panel AFTER this script first runs, replacing the
+   * DOM nodes and silently wiping one-shot binds (the dead-button class,
+   * lab-proven on p1, evidence 165-form-vs-dashboard-verdict.txt). The
+   * MutationObserver in boot() re-binds whenever #br-start re-materializes;
+   * the per-node data-br-bound guard keeps binding idempotent. */
+  function bind(root) {
+    if (root.getAttribute("data-br-bound") === "1") return;
+    root.setAttribute("data-br-bound", "1");
+    init(root);
+  }
+
+  function scan() {
+    var el = document.getElementById("br-start");
+    if (el) bind(el);
   }
 
   function csrfHeaders() {
@@ -907,5 +898,41 @@
     }
   }
 
-  ready(function (root) { init(root); });
+  /* v1.6.4 DUAL-BIND (idempotent): splunkjs/ready! AND plain DOMContentLoaded,
+   * plus a MutationObserver so a Simple XML re-render of the html panel can
+   * never leave the buttons unbound (lab-proven root cause C, evidence 165). */
+  var brBooted = false;
+  function boot() {
+    if (brBooted) return;
+    brBooted = true;
+    scan();
+    if (window.MutationObserver) {
+      new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
+    }
+    window.setTimeout(function () {
+      var el = document.getElementById("br-start");
+      if (el && el.getAttribute("data-br-bound") !== "1") bind(el);
+      if (!el) {
+        var st = document.getElementById("br-start-status");
+        if (st) {
+          st.className = "br-status br-fail";
+          st.innerHTML = '<span class="br-icon">(x)</span><span>view markup never ' +
+            "materialized — use the SPL fallback anchor on this page</span>";
+        } else if (window.console && window.console.warn) {
+          window.console.warn("bucket_roller: #br-start never materialized — " +
+            "use the SPL fallback anchor on this page");
+        }
+      }
+    }, 30000);
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+  if (typeof window.require === "function") {
+    try {
+      window.require(["splunkjs/ready!"], function () { boot(); }, function () { boot(); });
+    } catch (e) { /* the DOMContentLoaded path already covers binding */ }
+  }
 })();

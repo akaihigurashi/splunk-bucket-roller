@@ -1,6 +1,52 @@
-<dashboard version="1.1" label="bucket_roller — CM Proof" script="bucket_roller_cm_proof-1.6.3.js">
+<form version="1.1" label="bucket_roller — CM Proof" script="bucket_roller_cm_proof-1.6.4.js">
   <label>bucket_roller — CM Proof</label>
-  <description>Replication proof, two paths: (1) AUTOMATIC — save a CM credential once in CM Setup (encrypted by Splunk, write-only) and the proof counter panel below fills every 5 minutes. v1.6.3: the proof covers the FROZEN PRE bucket set of this node's session runs (new buckets from ongoing ingestion are excluded by construction — done=100% settles); br_scope=all additionally renders a separate LIVE cluster census panel, clearly labelled, never mixed into the proof. (2) ZERO-CREDENTIAL fallback — the exact user-session FULL-CLUSTER queries to run on the cluster MANAGER (and the peer-side cluster-ack check this node serves), plus any census-style placement rows already present in index=bucket_roller. Without a stored credential every query runs in the operator's own logged-in session.</description>
+  <description>Replication proof, two paths: (1) AUTOMATIC — save a CM credential once in CM Setup (encrypted by Splunk, write-only) and the proof counter panel below fills every 5 minutes. v1.6.4: the proof scope is the AUDIT-EVIDENCED migrated-index set on this node (index=bucket_roller audit actions GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY — older-version runs included); session run files enrich it with the frozen PRE bucket identities when present, otherwise buckets renamed here are identified by this node's instance GUID. Every proof row carries a scope provenance field — pre-1.6.4 all-cluster rows can never render in the proof panels. br_scope=all additionally renders a separate LIVE cluster census panel, clearly labelled, never mixed into the proof. (2) ZERO-CREDENTIAL fallback — the exact user-session FULL-CLUSTER queries to run on the cluster MANAGER (and the peer-side cluster-ack check this node serves), plus any census-style placement rows already present in index=bucket_roller. Without a stored credential every query runs in the operator's own logged-in session.</description>
+
+  <fieldset submitButton="false">
+    <input type="dropdown" token="run_tok" searchWhenChanged="true">
+      <label>Run</label>
+      <search>
+        <query>index=bucket_roller sourcetype=bucket_roller:audit (action=RUN OR action=SESSION_RUN) earliest=0
+| eval rid=case(action=="SESSION_RUN" AND match(detail,"^run_id="),replace(mvindex(split(detail," "),0),"^run_id=",""),true(),"shell_".audit_epoch)
+| stats min(_time) as e by rid
+| append [ search index=bucket_roller (sourcetype=bucket_roller:replication OR sourcetype=bucket_roller:cm_counter) (rp_run=* OR cc_run=*) earliest=0 | eval rid=coalesce(rp_run,cc_run) | search rid!="-" rid!="multi" | stats min(_time) as e by rid ]
+| stats min(e) as e by rid
+| eval is_shell=if(match(rid,"^shell_"),1,0)
+| sort 0 e
+| streamstats current=f window=1 last(e) as prev_e, last(is_shell) as prev_shell
+| eval e=if(is_shell=0 AND prev_shell=1 AND e-prev_e&lt;=120, prev_e, e)
+| dedup e sortby is_shell
+| sort 0 - e
+| streamstats current=f window=1 last(e) as next_e
+| eval run_earliest=e, run_latest=if(isnull(next_e),now(),next_e)
+| eval value=rid, label=rid." · ".strftime(e,"%Y-%m-%d %H:%M"), sort_rank=2
+| append [ | makeresults | eval value="latest", label="Latest run", run_earliest="-1d@d", run_latest="now", sort_rank=0 ]
+| append [ | makeresults | eval value="all", label="All runs", run_earliest="0", run_latest="now", sort_rank=1 ]
+| sort 0 sort_rank, - run_earliest
+| table label value run_earliest run_latest</query>
+        <earliest>0</earliest>
+        <latest>now</latest>
+        <done>
+          <set token="run_opts_ready">1</set>
+        </done>
+      </search>
+      <fieldForLabel>label</fieldForLabel>
+      <fieldForValue>value</fieldForValue>
+      <default>latest</default>
+      <change>
+        <condition match="$run_opts_ready$ == 1">
+          <set token="run_earliest">$row.run_earliest$</set>
+          <set token="run_latest">$row.run_latest$</set>
+        </condition>
+      </change>
+    </input>
+  </fieldset>
+  <init>
+    <set token="run_opts_ready">0</set>
+    <set token="run_tok">latest</set>
+    <set token="run_earliest">-1d@d</set>
+    <set token="run_latest">now</set>
+  </init>
 
   <!--
     WHY THIS VIEW EXISTS (v1.5.0 contract item 4): session mode ships ZERO
@@ -63,8 +109,17 @@
   </row>
 
   <!--
+    v1.6.4 LOADING CONTRACT UPDATE: the root is now <form> WITH
+    <fieldset submitButton="false"> (the run selector) AND script= —
+    lab-proven on p1 9.4.16 (evidence 165-form-vs-dashboard-verdict.txt):
+    script= JS EXECUTES on a form root WITH a fieldset; the historic
+    preloaded-but-never-executed finding was a <form> root WITHOUT a
+    <fieldset>. The surviving dead-button root cause is Simple XML
+    re-rendering the html panel AFTER first execution — the JS now
+    dual-binds (splunkjs/ready! + DOMContentLoaded, idempotent) and re-binds
+    via MutationObserver (per-node data-br-bound guard).
     v1.6.2 LOADING CONTRACT (same lab-proven pattern as CM Setup / Start
-    Migration): the root is <dashboard> with script="bucket_roller_cm_proof-1.6.3.js"
+    Migration): script="bucket_roller_cm_proof-1.6.4.js"
     (v1.6.3 CACHE-BUST: VERSION-SUFFIXED FILENAME — the browser URL is
     unique per app version, so a stale cached JS can never run against new
     markup. Query strings on script= were lab-REJECTED by Splunk 9.4 (the
@@ -98,10 +153,11 @@
 
   <row>
     <panel>
-      <title>Migration proof counter — frozen PRE set (latest automatic poll)</title>
+      <title>Migration proof counter — audit-evidenced indexes (latest automatic poll)</title>
       <table>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:cm_counter earliest=-1d@d
+          <query>index=bucket_roller sourcetype=bucket_roller:cm_counter
+| search cc_scope=frozen OR cc_scope=audit
 | eval hdr_time=if(isnotnull(cc_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
 | where _time &gt;= latest_hdr - 60
@@ -109,22 +165,25 @@
 | eval state=if(isnotnull(cc_state),cc_state,null())
 | eventstats latest(warn) as run_warn, latest(state) as run_state
 | search cc_idx=*
+| where "$run_tok$"=="latest" OR "$run_tok$"=="all" OR isnull(cc_run) OR cc_run=="-" OR cc_run=="multi" OR cc_run=="$run_tok$"
+| search [ search index=bucket_roller sourcetype=bucket_roller:audit (action=GUID_RENAME OR action=SESSION_RUN OR action=SESSION_CAPTURE OR action=SESSION_VERIFY) earliest=0 | search target_index!="-" | stats count by target_index | rename target_index as cc_idx | fields cc_idx ]
 | table cc_idx cc_total cc_replicated cc_pct cc_lagging_count cc_lagging_sample
 | sort - cc_total
 | appendpipe [ stats count as c, latest(run_warn) as w, latest(run_state) as s | where c=0
-              | eval cc_idx=case(isnotnull(w),"WARN", s=="not-configured","NOT CONFIGURED", s=="pending","PENDING", s=="input-not-loaded","RESTART NEEDED", s=="wrong-home","HOME MISMATCH", s=="no-migration-scope","NO MIGRATION SCOPE", true(),"NO DATA"),
+              | eval cc_idx=case(isnotnull(w),"WARN", s=="not-configured","NOT CONFIGURED", s=="pending","PENDING", s=="input-not-loaded","RESTART NEEDED", s=="wrong-home","HOME MISMATCH", s=="no-migration-evidence","NO MIGRATION EVIDENCE", s=="no-migration-scope","NO MIGRATION SCOPE", true(),"NO DATA"),
                      cc_total="-", cc_replicated="-",
                      cc_pct=case(isnotnull(w),if(match(w,"refused the stored credential"),"(fail) ","(warn) ")+w,
                                  s=="not-configured","(i) not configured — save a credential in CM Setup on this node (the checks are per-node).",
                                  s=="pending","(i) stored — first check running/pending (≤1 min with the immediate poll).",
                                  s=="input-not-loaded","(warn) automatic poller not loaded — restart splunkd (inputs.conf changed after splunkd started).",
                                  s=="wrong-home","(warn) SPLUNK_HOME mismatch — the poller resolved a different home; check the service environment / restart splunkd.",
-                                  s=="no-migration-scope","(i) no migration scope on this node yet — the proof covers the frozen PRE bucket set of session runs. Run a session migration (Start Migration), or set br_scope=all on the poller stanza for the live cluster census.",
+                                 s=="no-migration-evidence","(i) no migration evidence on this node — index=bucket_roller carries no GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY audit rows. Run a migration (Start Migration) first; for the live cluster census set br_scope=all on the poller stanza.",
+                                 s=="no-migration-scope","(i) no migration scope on this node yet — the proof covers the audit-evidenced indexes (session run files enrich the frozen PRE set). Run a session migration (Start Migration), or set br_scope=all on the poller stanza for the live cluster census.",
                                  true(),"No automatic poll yet — save a CM credential in CM Setup, press Poll CM now, or use the paste queries below."),
                      cc_lagging_count="-", cc_lagging_sample="-" ]
 | rename cc_idx as index, cc_total as total_buckets, cc_replicated as replicated, cc_pct as pct, cc_lagging_count as lagging, cc_lagging_sample as lagging_sample</query>
-          <earliest>-1d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
         <option name="count">50</option>
@@ -132,7 +191,7 @@
       </table>
       <html>
         <div class="br">
-          <div class="br-muted">Frozen set: buckets captured at PRE by this node's session run(s) — the run_ids are named in the poll status line above and in the counter file's <span class="br-mono"># runs:</span> line. New buckets from ongoing ingestion are NOT part of this proof; the denominator never moves, so done = 100% settles. Full-cluster census: the paste queries below, or br_scope=all (separate live panel).</div>
+          <div class="br-muted">Scope (v1.6.4): ONLY indexes with migration evidence in this node's audit (index=bucket_roller, actions GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY). Session run files enrich the scope with the frozen PRE bucket set — the run_ids are named in the poll status line above and in the counter file's <span class="br-mono"># runs:</span> line; new buckets from ongoing ingestion are NOT part of that proof, so done = 100% settles. Without run files, buckets renamed HERE are identified by this node's instance GUID. Every row carries a scope field (cc_scope) — pre-1.6.4 all-cluster rows can never render here. Full-cluster census: the paste queries below, or br_scope=all (separate live panel).</div>
         </div>
       </html>
     </panel>
@@ -146,7 +205,7 @@
       <title>Live cluster census (not a migration proof) — br_scope=all</title>
       <table>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:cm_counter_all earliest=-1d@d
+          <query>index=bucket_roller sourcetype=bucket_roller:cm_counter_all
 | eval hdr_time=if(isnotnull(cc_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
 | where _time &gt;= latest_hdr - 60 AND latest_hdr &gt;= relative_time(now(), "-10m")
@@ -158,8 +217,8 @@
                      cc_pct="(i) live census off — set br_scope=all on the poller's inputs stanza (and restart splunkd) to fill this panel; it is a LIVE meter, not a migration proof.",
                      cc_lagging_count="-", cc_lagging_sample="-" ]
 | rename cc_idx as index, cc_total as total_buckets, cc_replicated as replicated, cc_pct as pct, cc_lagging_count as lagging, cc_lagging_sample as lagging_sample</query>
-          <earliest>-1d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
         <option name="count">50</option>
@@ -178,7 +237,7 @@
       <html>
         <div class="br">
           <div class="br-h2">0 — Replication counter (run first during replication)</div>
-          <div class="br-muted" style="margin-bottom:8px">v1.6.0: with a CM credential saved in <a href="bucket_roller_cm_setup" style="color:#3a1030;font-weight:600;text-decoration:underline">CM Setup</a>, the proof panel above fills AUTOMATICALLY every 5 minutes (same X-of-Y semantics, latest poll) — and right after a successful save in CM Setup, which reports the connection verdict immediately. A failed connection surfaces here as a WARN row with its reason code. v1.6.3: the automatic proof covers the FROZEN PRE bucket set of this node's session runs (new buckets excluded; no migration yet = the named NO MIGRATION SCOPE state); the paste queries below remain the zero-credential FULL-CLUSTER fallback — they run in YOUR logged-in session on the cluster manager.</div>
+          <div class="br-muted" style="margin-bottom:8px">v1.6.0: with a CM credential saved in <a href="bucket_roller_cm_setup" style="color:#3a1030;font-weight:600;text-decoration:underline">CM Setup</a>, the proof panel above fills AUTOMATICALLY every 5 minutes (same X-of-Y semantics, latest poll) — and right after a successful save in CM Setup, which reports the connection verdict immediately. A failed connection surfaces here as a WARN row with its reason code. v1.6.4: the automatic proof covers ONLY audit-evidenced indexes on this node (GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY in index=bucket_roller — older-version runs included; session run files enrich the frozen PRE set, otherwise this node's instance GUID identifies buckets renamed here; no evidence = the named NO MIGRATION EVIDENCE state); the paste queries below remain the zero-credential FULL-CLUSTER fallback — they run in YOUR logged-in session on the cluster manager.</div>
           <div class="br-muted">On TB-scale replications (thousands of buckets, multi-TB indexes) the full per-bucket proof table of section 1 is unwieldy to watch — run this counter FIRST for progress at a glance. Same steps as section 1: sign in to the Splunk UI on the cluster MANAGER in YOUR session, paste query (a), set the time range to <strong>All time</strong>, press <strong>Run</strong>. One row per index: <span class="br-mono">total_buckets</span> (the Y of "X of Y"), <span class="br-mono">replicated</span> (the X) and <span class="br-mono">pct</span>. Re-run every ~5 minutes during the replication; <strong>done = replicated == total_buckets (pct 100.0)</strong> on every row. Query (b) is the lagging drilldown — the buckets still below 2 replicas — for diagnosing stuck counts. Same semantics note as section 1: <span class="br-mono">peers_total</span> counts peers carrying a server_name REGARDLESS of status (a replica copy exists there; streaming replicas count) — a peer without server_name is not countable (the census/SPL foreach idiom).</div>
           <div class="br-muted" style="margin-top:12px"><strong>(a) Counter — X of Y replicated per index</strong></div>
           <div class="br-query br-mono">| rest /services/cluster/master/buckets count=-1<br/>| eval m_index=mvindex(split(title,"~"),0)<br/># optional scope — drop the leading "# " and set your migrated index name to filter this query (leave as-is to see EVERY clustered bucket): | search m_index="&lt;migrated_index&gt;"<br/>| eval peers_total=0 | foreach peers.*.server_name [ eval peers_total=peers_total+1 ]<br/>| stats count as total_buckets, count(eval(peers_total&gt;=2)) as replicated by m_index<br/>| eval pct=round(replicated*100.0/total_buckets,1)<br/>| sort -total_buckets</div>
@@ -246,10 +305,10 @@
           <div class="br-muted">The panel above renders any census-style placement rows present in index=bucket_roller (sourcetype bucket_roller:census_placement — the v3.2.x census line's row contract: bucket_new = the CM master-view title verbatim, rec_index survives the collect-collision rename, ok = "true"/"false" string branches). This app does not produce census rows itself — they appear when the census line runs on the CM; until then the panel honestly shows NO DATA and the queries above are the proof path.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.3 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>
     </panel>
   </row>
-</dashboard>
+</form>

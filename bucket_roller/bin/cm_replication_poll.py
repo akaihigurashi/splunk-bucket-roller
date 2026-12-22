@@ -1,5 +1,34 @@
 #!/usr/bin/env python3
-"""cm_replication_poll — v1.6.3 opt-in CM replication poller (scripted input).
+"""cm_replication_poll — v1.6.4 opt-in CM replication poller (scripted input).
+
+v1.6.4 AUDIT-EVIDENCED PROOF SCOPE + PROVENANCE MARKERS (owner requirement,
+live customer still seeing pre-1.6.3 all-cluster floods AND a false
+no-migration-scope state after older-version migrations — "YOU GOTTE GET
+THE INFOS FROM THE BUCKET_ROLLER INDEX"):
+  * PRIMARY scope = the audit-derived migrated-index set on THIS node:
+    action GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY,
+    target_index field (GUID_RENAME_ERROR / *_WARN are NOT evidence).
+    Two agreeing sources: the UI panels derive it via SPL over
+    index=bucket_roller sourcetype=bucket_roller:audit; the poller (no
+    session) reads the on-disk audit log that feeds that index
+    ($SPLUNK_HOME/var/log/bucket-roller/bucket_roller_audit.log, resolved
+    home). Durable for older-version / full-mode runs that left audit
+    events but NO session run files. Empty audit set -> named state
+    "no-migration-evidence" — NO CM fetch, no whole-cluster dump.
+  * Session run files are OPTIONAL ENRICHMENT: when present, per-bucket
+    identities are the frozen PRE set intersected with the audit set
+    (scope=frozen). When absent (or nothing intersects), per-bucket proof
+    = census buckets of audit-evidenced indexes whose CM title GUID equals
+    THIS node's instance GUID (etc/instance.cfg — renamed here), deduped
+    by (index, localId); new buckets without the node GUID are excluded,
+    internals only when audit-evidenced (scope=audit).
+  * EVERY line the poller writes now carries a scope provenance token —
+    data rows a trailing TAB column (rp_scope / cc_scope = frozen|audit,
+    live census = live), comment lines a trailing " scope=<s>" (headers,
+    summary, PENDING, WARN, STATE). Pre-1.6.4 rows carry NO scope field, so
+    the proof panels (which filter on it) can NEVER render them, regardless
+    of poll timing. --resolve-migrated-indexes prints the audit-derived set
+    (one index per line) for shell consumers — same helper the poller uses.
 
 v1.6.3 FROZEN-SET PROOF SCOPING (owner live reports 2026-12-22: the Replication
 view flooded with ALL cluster indexes (_audit etc.), and the CM Proof counter
@@ -108,7 +137,7 @@ import time
 import urllib.request
 import urllib.error
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 
 APP = "bucket_roller"
 REALM = "bucket_roller_cm"
@@ -204,6 +233,64 @@ RUN_HEADER_RE = re.compile(
     r"phase=(\S+)\s+indexes=(\S+)\s+created=(\S+)")
 # bucket dir name -> CM title generation (<latest>_<earliest>_<localId>).
 DIR_GEN_RE = re.compile(r"^(?:db|rb|tb)_(\d+_\d+_\d+)$")
+
+# v1.6.4 audit-evidenced migration scope: the audit actions that PROVE a
+# migration touched an index on THIS node (GUID_RENAME per renamed bucket,
+# SESSION_CAPTURE per captured index, SESSION_RUN per marked run,
+# SESSION_VERIFY per verified run — older-version/full-mode runs leave
+# GUID_RENAME even without session run files). The target_index field
+# (audit schema position 4) names the index; "-" (node-level lines like
+# CM_POLL) never enters the set. WARN/ERROR variants (SESSION_CAPTURE_WARN,
+# GUID_RENAME_ERROR) are NOT evidence of a completed migration step and are
+# excluded by exact action match. The UI panels derive the SAME set via SPL
+# over index=bucket_roller sourcetype=bucket_roller:audit — index and file
+# agree (the file is what the monitor ingests).
+MIGRATION_ACTIONS = ("GUID_RENAME", "SESSION_RUN", "SESSION_CAPTURE", "SESSION_VERIFY")
+
+
+def _migrated_indexes():
+    """The audit-derived migrated-index set on this node — file truth of the
+    audit log that feeds index=bucket_roller (sourcetype bucket_roller:audit,
+    epoch|ISO|ACTION|index|detail). Durable even when run files are deleted.
+    Shared by the poller's scope resolution and --resolve-migrated-indexes."""
+    idxs = set()
+    try:
+        with open(AUDIT_LOG, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("|", 4)
+                if len(parts) >= 4 and parts[2] in MIGRATION_ACTIONS:
+                    ti = parts[3].strip()
+                    if ti and ti != "-":
+                        idxs.add(ti)
+    except OSError:
+        pass
+    return sorted(idxs)
+
+
+GUID_CFG_RE = re.compile(r"^\s*guid\s*=\s*([0-9A-Fa-f-]{36})\s*$")
+
+
+def _instance_guid():
+    """This node's instance GUID ($SPLUNK_HOME/etc/instance.cfg) — the
+    identity the rename appends to bucket dirs. v1.6.4 audit-scope fallback:
+    with no (matching) session run files, a census bucket was renamed HERE
+    iff its CM title GUID equals this GUID. Uppercased like the CLI's."""
+    try:
+        with open(os.path.join(SPLUNK_HOME, "etc", "instance.cfg")) as f:
+            for line in f:
+                m = GUID_CFG_RE.match(line)
+                if m:
+                    return m.group(1).upper()
+    except OSError:
+        pass
+    return ""
+
+
+def _title_localid(gen):
+    """CM title middle token -> localId: the bare localId (9.4.16 lab shape)
+    or the third component of a dirName generation triple."""
+    parts = gen.split("_")
+    return parts[2] if len(parts) == 3 else gen
 
 
 def _conf_value(path, stanza, key):
@@ -352,7 +439,7 @@ def _audit(action, detail):
 
 
 def _counter_header():
-    return "# bucket_roller CM counter v%s %s\n" % (
+    return "# bucket_roller CM counter v%s %s scope=frozen\n" % (
         VERSION, time.strftime("%Y-%m-%dT%H:%M:%S%z"))
 
 
@@ -369,7 +456,7 @@ def _warn(reason, hostport, code):
     except OSError:
         pass
     _atomic_write(COUNTER_TSV,
-                  _counter_header() + "# WARN: %s\n# STATE: failed\n" % reason)
+                  _counter_header() + "# WARN: %s scope=frozen\n# STATE: failed scope=frozen\n" % reason)
     _write_status(True, False, code)
     _audit("CM_POLL", "fail %s — %s" % (code, hostport))
 
@@ -501,15 +588,23 @@ def _match_proof(idx, gen, by_gen, by_identity, by_localid):
     return by_localid.get((idx, gen))
 
 
-def _counter_text(per_index, run_ids=None):
+def _counter_text(per_index, run_ids=None, scope="frozen", audit_indexes=None):
     """Counter file text (header + columns + per-index rows + summary) — the
-    v1.6.0 row contract, shared by the frozen proof counter and the live
-    full-cluster meter. run_ids (proof only) names the covered runs."""
+    v1.6.4 row contract: EVERY line carries the scope provenance token
+    (header/summary trailing ' scope=<s>' / '\\tscope=<s>', data rows a
+    trailing TAB scope column -> cc_scope) AND a run-provenance column
+    (cc_run: the single covered run_id, 'multi' for a multi-run union, '-'
+    when no session run files back the scope). Pre-1.6.4 rows have neither
+    field and can never pass the proof panels' filter. run_ids (frozen proof
+    only) names the covered runs; audit_indexes names the audit evidence."""
     iso = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    runv = run_ids[0] if run_ids and len(run_ids) == 1 else ("multi" if run_ids else "-")
     lines = [
-        "# bucket_roller CM counter v%s %s" % (VERSION, iso),
-        "# idx\ttotal_buckets\treplicated\tpct\tlagging_count\tlagging_sample",
+        "# bucket_roller CM counter v%s %s scope=%s" % (VERSION, iso, scope),
+        "# idx\ttotal_buckets\treplicated\tpct\tlagging_count\tlagging_sample\tscope\trun_id",
     ]
+    if audit_indexes:
+        lines.append("# audit: %s" % ",".join(audit_indexes))
     if run_ids:
         lines.append("# runs: %s" % ",".join(run_ids))
     tot_buckets = tot_replicated = 0
@@ -517,35 +612,67 @@ def _counter_text(per_index, run_ids=None):
         agg = per_index[idx]
         pct = round(agg["replicated"] * 100.0 / agg["total"], 1) if agg["total"] else 0.0
         sample = ",".join(agg["lagging"][:LAG_SAMPLE_CAP])
-        lines.append("%s\t%d\t%d\t%.1f\t%d\t%s"
+        lines.append("%s\t%d\t%d\t%.1f\t%d\t%s\t%s\t%s"
                      % (idx, agg["total"], agg["replicated"], pct,
-                        len(agg["lagging"]), sample))
+                        len(agg["lagging"]), sample, scope, runv))
         tot_buckets += agg["total"]
         tot_replicated += agg["replicated"]
-    lines.append("# summary\tindexes=%d\tbuckets=%d\treplicated=%d"
-                 % (len(per_index), tot_buckets, tot_replicated))
+    lines.append("# summary\tindexes=%d\tbuckets=%d\treplicated=%d\tscope=%s"
+                 % (len(per_index), tot_buckets, tot_replicated, scope))
     return "\n".join(lines) + "\n", tot_buckets, tot_replicated
 
 
-def _no_migration_scope(hostport):
-    """v1.6.3 named state when the frozen proof set is EMPTY (no migration on
-    this node yet): status + counter marker + a PENDING replication file —
-    never a whole-cluster dump in the proof panels. No CM fetch needed."""
-    _write_status(True, None, "no-migration-scope",
-                  extra={"scope": "frozen", "run_ids": []})
+def _named_proof_state(hostport, state, pending_reason, audit_detail, audit_indexes=None):
+    """Shared writer for the named proof states (no CM fetch needed): status
+    + counter STATE marker + PENDING replication file + one CM_POLL audit
+    line. v1.6.4: every line carries the scope provenance token so the
+    proof panels render the state (and never pre-1.6.4 rows)."""
+    _write_status(True, None, state,
+                  extra={"scope": "frozen", "run_ids": [],
+                         "audit_indexes": audit_indexes or []})
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
         _atomic_write(COUNTER_TSV,
-                      _counter_header() + "# STATE: no-migration-scope\n")
+                      _counter_header() + "# STATE: %s scope=frozen\n" % state)
         iso = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         _atomic_write(REPL_TSV,
-                      "# bucket_roller replication proof v%s %s\n"
-                      "# PENDING: no-migration-scope — no session PRE capture on this node yet; the proof panels cover the frozen PRE bucket set of session runs. Run a session migration (Start Migration view) first, or set br_scope=all on the poller stanza for the live cluster census (CM Proof view).\n"
-                      % (VERSION, iso))
+                      "# bucket_roller replication proof v%s %s scope=frozen\n"
+                      "# PENDING: %s scope=frozen\n"
+                      % (VERSION, iso, pending_reason))
     except OSError:
         pass
-    _audit("CM_POLL", "no-migration-scope — no session PRE run files on this node")
+    _audit("CM_POLL", audit_detail)
     return 0
+
+
+def _no_migration_evidence(hostport):
+    """v1.6.4 named state: the audit on this node carries NO migration
+    evidence (no GUID_RENAME / SESSION_RUN / SESSION_CAPTURE target_index).
+    No fetch, no flood — the proof panels show the named state only."""
+    return _named_proof_state(
+        hostport, "no-migration-evidence",
+        "no-migration-evidence — no migration evidence in this node's audit "
+        "(index=bucket_roller action=GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY). "
+        "Run a migration (Start Migration view) first; the proof panels cover only "
+        "audit-evidenced indexes. For the live cluster census set br_scope=all on "
+        "the poller stanza (CM Proof view).",
+        "no-migration-evidence — no GUID_RENAME/SESSION_RUN/SESSION_CAPTURE/SESSION_VERIFY audit rows on this node")
+
+
+def _no_migration_scope(hostport, audit_indexes=None):
+    """LEGACY named state (v1.6.3 vocabulary, kept for the transforms/JS
+    back-compat pins). v1.6.4: the poller itself emits no-migration-evidence
+    when the audit sources yield nothing; run files are optional enrichment,
+    so an empty PRE set is never an empty state on its own."""
+    return _named_proof_state(
+        hostport, "no-migration-scope",
+        "no-migration-scope — no session PRE capture on this node yet; the proof "
+        "panels cover the frozen PRE bucket set of session runs, intersected with "
+        "the audit-evidenced indexes. Run a session migration (Start Migration view) "
+        "first, or set br_scope=all on the poller stanza for the live cluster census "
+        "(CM Proof view).",
+        "no-migration-scope — no session PRE run files on this node",
+        audit_indexes=audit_indexes)
 
 
 def _fetch_buckets(cm_url, cm_user, cm_pass, verify):
@@ -608,7 +735,7 @@ def _quiet_exit():
     _write_status(False, None, reason)
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
-        _atomic_write(COUNTER_TSV, _counter_header() + "# STATE: %s\n" % reason)
+        _atomic_write(COUNTER_TSV, _counter_header() + "# STATE: %s scope=frozen\n" % reason)
     except OSError:
         pass
     _audit("CM_POLL", reason)
@@ -648,14 +775,27 @@ def main():
               hostport, "decrypt-failed")
         return 0
 
-    # ---- v1.6.3 scope resolution BEFORE the fetch -------------------------
-    # migrated (default): proof = the FROZEN PRE set only; an empty set is a
-    # named state, never a whole-cluster dump (and needs no CM fetch at all).
-    # all: additionally write the SEPARATE live full-cluster counter.
+    # ---- v1.6.4 scope resolution BEFORE the fetch -------------------------
+    # PRIMARY: the audit-derived migrated-index set on this node (older-
+    # version/full-mode runs leave audit events without run files). Empty
+    # audit set -> named no-migration-evidence state, no fetch. Run files
+    # are OPTIONAL enrichment: frozen PRE buckets intersected with the
+    # audit set (scope=frozen); absent/no intersection -> census buckets of
+    # audit-evidenced indexes carrying THIS node's instance GUID (scope=audit).
+    # br_scope=all: additionally write the SEPARATE live full-cluster counter.
     scope = _br_scope()
+    audit_indexes = _migrated_indexes()
+    if not audit_indexes and scope != "all":
+        return _no_migration_evidence(hostport)
     proof_buckets, run_ids = _frozen_proof_set()
-    if not proof_buckets and scope != "all":
-        return _no_migration_scope(hostport)
+    if proof_buckets:
+        audset = set(audit_indexes)
+        proof_buckets = [b for b in proof_buckets if b["idx"] in audset]
+    if proof_buckets:
+        proof_scope = "frozen"
+    else:
+        proof_scope = "audit"  # node-GUID census identity (run files optional)
+        run_ids = []
 
     try:
         data = _fetch_buckets(cm_url, cm_user, cm_pass, _tls_verify())
@@ -691,7 +831,7 @@ def main():
                 agg["replicated"] += 1
             else:
                 agg["lagging"].append(title)
-        all_text, all_buckets, all_replicated = _counter_text(all_per_index)
+        all_text, all_buckets, all_replicated = _counter_text(all_per_index, scope="live")
         try:
             os.makedirs(LOG_DIR, exist_ok=True)
             _atomic_write(COUNTER_ALL_TSV, all_text)
@@ -702,77 +842,128 @@ def main():
         live_counts = {"indexes": len(all_per_index), "buckets": all_buckets,
                        "replicated": all_replicated}
 
-    if not proof_buckets:
-        # br_scope=all with no migration yet: the live meter is written; the
-        # PROOF surfaces still carry the named no-migration-scope state.
-        return _no_migration_scope(hostport)
+    if not audit_indexes:
+        # br_scope=all with no migration evidence: the live meter is written;
+        # the PROOF surfaces carry the named no-migration-evidence state.
+        return _no_migration_evidence(hostport)
 
-    # ---- frozen proof: match census titles to the PRE set ------------------
-    by_gen, by_identity, by_localid = _proof_maps(proof_buckets)
-    proof_indexes = {b["idx"] for b in proof_buckets}
-    per_index = {}
-    for b in proof_buckets:
-        agg = per_index.setdefault(b["idx"], {"total": 0, "replicated": 0,
-                                              "lagging": []})
-        agg["total"] += 1  # FROZEN denominator — new buckets never enter
+    runv = run_ids[0] if len(run_ids) == 1 else ("multi" if run_ids else "-")
     repl_lines = [
-        "# bucket_roller replication proof v%s %s" % (VERSION, iso),
-        "# index\tguid\tbucketId\thosts\thost_list\tverdict",
+        "# bucket_roller replication proof v%s %s scope=%s" % (VERSION, iso, proof_scope),
+        "# index\tguid\tbucketId\thosts\thost_list\tverdict\tscope\trun_id",
+        "# audit: %s" % ",".join(audit_indexes),
     ]
-    matched = {}   # (idx, ct, lc) -> (cnt, hosts, title, guid)
-    for e in entries:
-        content = e.get("content", {})
-        # Live CM JSON shape (p1 lab, 9.4.16): the bucket title travels in
-        # entry["name"] (content carries index/peers/etc, no title key).
-        title = content.get("title") or e.get("title") or e.get("name") or ""
-        if "~" not in title:
-            continue
-        parts = title.split("~")
-        idx = parts[0]
-        gen = parts[1] if len(parts) > 1 else ""
-        guid = parts[2].upper() if len(parts) > 2 else "-"
-        if idx.startswith("_") and idx not in proof_indexes:
-            continue  # internal indexes excluded unless present in the set
-        b = _match_proof(idx, gen, by_gen, by_identity, by_localid)
-        if b is None:
-            continue  # NEW bucket — in no PRE set, excluded by construction
-        key = (b["idx"], b["ct"], b["lc"])
-        cnt, hosts = _peers_of(content)
-        prev = matched.get(key)
-        if prev is None or (cnt >= 2 and prev[0] < 2):
-            matched[key] = (cnt, hosts, title, guid)
+    if run_ids:
+        repl_lines.append("# runs: %s" % ",".join(run_ids))
+    per_index = {}
     checked = npass = nfail = 0
-    for b in proof_buckets:
-        key = (b["idx"], b["ct"], b["lc"])
-        agg = per_index[b["idx"]]
-        m = matched.get(key)
-        if m is not None:
-            cnt, hosts, title, guid = m
+
+    if proof_scope == "audit":
+        # ---- audit scope, no (matching) run files: node-GUID identity ------
+        # A census bucket was renamed HERE iff its title GUID == this node's
+        # instance GUID; only audit-evidenced indexes; replica copies deduped
+        # by (index, localId). New buckets without the node GUID never enter.
+        node_guid = _instance_guid()
+        if not node_guid:
+            _warn("cannot read this node's instance GUID (etc/instance.cfg) — "
+                  "the audit-scope proof needs it to identify buckets renamed here",
+                  hostport, "instance-guid-unreadable")
+            return 0
+        audset = set(audit_indexes)
+        matched = {}   # (idx, localId) -> (cnt, hosts, title, guid)
+        for e in entries:
+            content = e.get("content", {})
+            title = content.get("title") or e.get("title") or e.get("name") or ""
+            if "~" not in title:
+                continue
+            parts = title.split("~")
+            idx = parts[0]
+            gen = parts[1] if len(parts) > 1 else ""
+            guid = parts[2].upper() if len(parts) > 2 else "-"
+            if idx not in audset or guid != node_guid:
+                continue  # not audit-evidenced / not renamed on this node
+            key = (idx, _title_localid(gen))
+            cnt, hosts = _peers_of(content)
+            prev = matched.get(key)
+            if prev is None or (cnt >= 2 and prev[0] < 2):
+                matched[key] = (cnt, hosts, title, guid)
+        for (idx, _lc), (cnt, hosts, title, guid) in sorted(matched.items()):
+            agg = per_index.setdefault(idx, {"total": 0, "replicated": 0,
+                                             "lagging": []})
             verdict = "PASS" if cnt >= 2 else "FAIL"
-            repl_lines.append("%s\t%s\t%s\t%d\t%s\t%s"
-                              % (b["idx"], guid, title, cnt, " ".join(hosts),
-                                 verdict))
+            repl_lines.append("%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s"
+                              % (idx, guid, title, cnt, " ".join(hosts),
+                                 verdict, proof_scope, runv))
             checked += 1
+            agg["total"] += 1
             if verdict == "PASS":
                 npass += 1
                 agg["replicated"] += 1
             else:
                 nfail += 1
                 agg["lagging"].append(title)
-        else:
-            # Frozen bucket absent from the CM census: honest FAIL (not yet
-            # visible/replicated) — the proof denominator never shrinks.
-            bid_parts = b["bucketId"].split("~")
-            guid = bid_parts[2].upper() if len(bid_parts) > 2 else "-"
-            repl_lines.append("%s\t%s\t%s\t0\t-\tFAIL"
-                              % (b["idx"], guid, b["bucketId"]))
-            checked += 1
-            nfail += 1
-            agg["lagging"].append(b["bucketId"] + " (absent from CM census)")
-    repl_lines.append("# summary\tchecked=%d\tpass=%d\tfail=%d"
-                      % (checked, npass, nfail))
+    else:
+        # ---- frozen proof: match census titles to the PRE set --------------
+        by_gen, by_identity, by_localid = _proof_maps(proof_buckets)
+        proof_indexes = {b["idx"] for b in proof_buckets}
+        for b in proof_buckets:
+            agg = per_index.setdefault(b["idx"], {"total": 0, "replicated": 0,
+                                                  "lagging": []})
+            agg["total"] += 1  # FROZEN denominator — new buckets never enter
+        matched = {}   # (idx, ct, lc) -> (cnt, hosts, title, guid)
+        for e in entries:
+            content = e.get("content", {})
+            # Live CM JSON shape (p1 lab, 9.4.16): the bucket title travels in
+            # entry["name"] (content carries index/peers/etc, no title key).
+            title = content.get("title") or e.get("title") or e.get("name") or ""
+            if "~" not in title:
+                continue
+            parts = title.split("~")
+            idx = parts[0]
+            gen = parts[1] if len(parts) > 1 else ""
+            guid = parts[2].upper() if len(parts) > 2 else "-"
+            if idx.startswith("_") and idx not in proof_indexes:
+                continue  # internal indexes excluded unless present in the set
+            b = _match_proof(idx, gen, by_gen, by_identity, by_localid)
+            if b is None:
+                continue  # NEW bucket — in no PRE set, excluded by construction
+            key = (b["idx"], b["ct"], b["lc"])
+            cnt, hosts = _peers_of(content)
+            prev = matched.get(key)
+            if prev is None or (cnt >= 2 and prev[0] < 2):
+                matched[key] = (cnt, hosts, title, guid)
+        for b in proof_buckets:
+            key = (b["idx"], b["ct"], b["lc"])
+            agg = per_index[b["idx"]]
+            m = matched.get(key)
+            if m is not None:
+                cnt, hosts, title, guid = m
+                verdict = "PASS" if cnt >= 2 else "FAIL"
+                repl_lines.append("%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s"
+                                  % (b["idx"], guid, title, cnt, " ".join(hosts),
+                                     verdict, proof_scope, runv))
+                checked += 1
+                if verdict == "PASS":
+                    npass += 1
+                    agg["replicated"] += 1
+                else:
+                    nfail += 1
+                    agg["lagging"].append(title)
+            else:
+                # Frozen bucket absent from the CM census: honest FAIL (not yet
+                # visible/replicated) — the proof denominator never shrinks.
+                bid_parts = b["bucketId"].split("~")
+                guid = bid_parts[2].upper() if len(bid_parts) > 2 else "-"
+                repl_lines.append("%s\t%s\t%s\t0\t-\tFAIL\t%s\t%s"
+                                  % (b["idx"], guid, b["bucketId"], proof_scope, runv))
+                checked += 1
+                nfail += 1
+                agg["lagging"].append(b["bucketId"] + " (absent from CM census)")
+    repl_lines.append("# summary\tchecked=%d\tpass=%d\tfail=%d\tscope=%s"
+                      % (checked, npass, nfail, proof_scope))
 
-    counter_text, tot_buckets, tot_replicated = _counter_text(per_index, run_ids)
+    counter_text, tot_buckets, tot_replicated = _counter_text(
+        per_index, run_ids, scope=proof_scope, audit_indexes=audit_indexes)
 
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -787,13 +978,19 @@ def main():
     # br_scope=all wrote the separate live meter).
     counts = {"indexes": len(per_index), "buckets": tot_buckets,
               "replicated": tot_replicated}
-    extra = {"scope": "frozen", "run_ids": run_ids}
+    extra = {"scope": proof_scope, "run_ids": run_ids,
+             "audit_indexes": audit_indexes}
     if live_counts is not None:
         extra["live_counts"] = live_counts
     _write_status(True, True, "", counts, extra=extra)
-    _audit("CM_POLL", "ok indexes=%d buckets=%d replicated=%d scope=frozen runs=%s — %s"
-           % (len(per_index), tot_buckets, tot_replicated,
-              ",".join(run_ids), hostport))
+    if proof_scope == "frozen":
+        _audit("CM_POLL", "ok indexes=%d buckets=%d replicated=%d scope=frozen runs=%s — %s"
+               % (len(per_index), tot_buckets, tot_replicated,
+                  ",".join(run_ids), hostport))
+    else:
+        _audit("CM_POLL", "ok indexes=%d buckets=%d replicated=%d scope=audit evidence=%s — %s"
+               % (len(per_index), tot_buckets, tot_replicated,
+                  ",".join(audit_indexes), hostport))
     return 0
 
 
@@ -832,6 +1029,14 @@ def _resolve_for_shell():
 if __name__ == "__main__":
     if "--resolve-for-shell" in sys.argv[1:]:
         sys.exit(_resolve_for_shell())
+    if "--resolve-migrated-indexes" in sys.argv[1:]:
+        # v1.6.4 shell-consumer helper (same --resolve-for-shell style): the
+        # audit-derived migrated-index set, one index per line. Exit 1 when
+        # the set is empty. No network, no status/audit side effects.
+        _idxs = _migrated_indexes()
+        if _idxs:
+            sys.stdout.write("\n".join(_idxs) + "\n")
+        sys.exit(0 if _idxs else 1)
     try:
         sys.exit(main())
     except Exception as exc:

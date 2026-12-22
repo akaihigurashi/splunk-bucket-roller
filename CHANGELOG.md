@@ -1,5 +1,91 @@
 # Changelog
 
+## 1.6.4 — 2026-12-22
+
+### Fixed (CRITICAL — owner requirement, live customer still angry: proof panels flooded with `_audit` + all-index/all-bucket rows; dead Setup buttons; false "no-migration-scope" after older-version migrations)
+- **Root cause A: old-format rows persisted in `index=bucket_roller`.** The
+  v1.6.2 poller wrote all-cluster rows; the proof panels anchored on the
+  newest header/window, so pre-1.6.3 rows kept rendering until a new scoped
+  poll landed. **Fix: provenance/scope fields on EVERY line** — the poller
+  (and the CLI replication writers) now emit a scope token on every
+  row/header/summary/PENDING/WARN/STATE line (`rp_scope`/`cc_scope` =
+  `frozen|audit`, live census `live`; TSV contract + props/transforms
+  extraction, optional trailing groups keep old rows parseable). The
+  Replication per-bucket + summary panels and the CM Proof frozen counter
+  panel FILTER on the scope field — pre-1.6.4 rows can NEVER render there,
+  regardless of poll timing. The live census panel stays separate
+  (`cm_counter_all`) with its 10-minute age guard. Lab repro on p1: seeded
+  old-format all-cluster rows rendered on v1.6.3 (evidence 163/164), ignored
+  after the fix (evidence 166+).
+- **Root cause B: scope source (owner verbatim: "YOU GOTTE GET THE INFOS FROM
+  THE BUCKET_ROLLER INDEX").** The migrated-index set is now derived from
+  THIS NODE'S AUDIT — actions `GUID_RENAME` / `SESSION_RUN` /
+  `SESSION_CAPTURE` / `SESSION_VERIFY`, `target_index` (ERROR/WARN variants
+  excluded). UI panels derive it via SPL subsearch over
+  `index=bucket_roller sourcetype=bucket_roller:audit` (all time); the
+  poller reads the on-disk audit log that feeds the index (same derivation,
+  shared helper, `--resolve-migrated-indexes` shell-style output). Run files
+  are OPTIONAL enrichment: present → frozen PRE identities intersected with
+  the audit set; absent (older-version/full-mode runs) → census buckets of
+  audit-evidenced indexes whose CM title GUID == this node's instance GUID
+  (`etc/instance.cfg`), deduped by (index, localId). Empty audit set → named
+  state **no-migration-evidence** (no fetch, no flood) — the false
+  no-migration-scope state after older runs is gone.
+- **Root cause C: dead Setup buttons even on 1.6.3.** Lab-proven on p1
+  (evidence 165-form-vs-dashboard-verdict.txt): Simple XML RE-RENDERS the
+  `<html>` panel after the `script=` asset first executes, replacing the DOM
+  nodes and silently wiping one-shot binds (clean console). **Fix:
+  dual-bind** — `splunkjs/ready!` AND plain `DOMContentLoaded` (idempotent
+  boot guard) — plus a MutationObserver that re-binds whenever the wrapper
+  re-materializes (per-node `data-br-bound` guard), in all three view JS
+  files. A visible muted **no-JS fallback block** on CM Setup (always
+  present, JS-independent) names the console-404 check for
+  `bucket_roller_cm_setup-1.6.4.js` + complete reinstall, the exact manual
+  poll invocation (`SPLUNK_HOME=… SPLUNK_DB=… LD_LIBRARY_PATH=…
+  $SPLUNK_HOME/bin/python3 <app>/bin/cm_replication_poll.py`) and the
+  handler REST curl equivalents for test/save with placeholders (never real
+  secrets).
+- **Root cause D: stale cached JS.** Cache-bust filenames bumped to
+  `-1.6.4.js` everywhere (views + files + suite pins + README refs).
+
+### Added (owner order: "WHY IS EVERYTHING ONLY THE LATEST RUN? GIVE ME THE FUCKING CHOICE")
+- **Run selector on all five proof views** (Overview, Movements, Parity,
+  Replication, CM Proof): `<form version="1.1">` root +
+  `<fieldset submitButton="false">` + dropdown `run_tok`
+  (`searchWhenChanged=true`). LAB-PROVEN FIRST on p1 that `script=` JS still
+  executes on a form root WITH a fieldset (the historic bug was form WITHOUT
+  fieldset) — verdict + evidence 165; native SimpleXML dropdown chosen over
+  a JS/SearchManager selector. Options: **Latest run** (default, unchanged
+  newest-evidence window), **All runs** (union, all time), one option per run
+  from audit `RUN`/`SESSION_RUN` boundaries (consecutive boundaries paired,
+  open last run → `now`, shell RUN absorbed into a session run_id within
+  120 s) UNION row-level run provenance. `<change>` sets
+  `run_earliest`/`run_latest` from `$row.*$` (lab-proven); `run_tok` is the
+  dropdown's native token (self-setting it in change poisoned initial
+  dispatches with literal `$row.value$` — live-rejected); panels window on
+  the tokens. Concrete selections additionally filter rows
+  carrying `rp_run`/`cc_run` to that id; rows without a run id (old format,
+  `multi`, `-`) are scoped by the time window alone (documented). Concrete
+  selections anchor the newest scope-carrying header WITHIN the run window
+  (no duplicate polls); All runs = deduped union (latest verdict per bucket). Scope-field
+  filters stay under every selection; the live census panel follows only the
+  time window. Overview All runs: one run-summary row per run + Displayed
+  run(s) as the run timeline.
+- **Row-level run provenance:** poller replication + counter rows carry
+  `rp_run`/`cc_run` (single covered run_id, `multi` for a multi-run union,
+  `-` when no run file backs the scope); `# runs:` provenance line now in
+  both proof files; transforms extraction + t13 pins.
+- Suite: NEW `t13-provenance.sh` (scope-field pins, old-row exclusion SPL
+  pins, audit-first derivation pins — file + SPL, run-files-optional
+  enrichment, node-GUID fallback identity, empty-only-when-both-empty,
+  dual-bind + MutationObserver pins, run-selector/token pins, filename pins
+  1.6.4); pins t3/t5/t7/t8/t10/t12 → 1.6.4; rerun-all honest.
+
+### Changed
+- Version 1.6.4 everywhere current (app.conf, sh header+VERSION, 6 py, 7 view
+  footers, README `--version`); README proof-scope section rewritten
+  (audit-evidenced indexes, run files enrich only) + run-selector section.
+
 ## 1.6.3 — 2026-12-22
 
 ### Fixed (CRITICAL — live customer multi-index session run: one index entirely absent from proofs/logs)

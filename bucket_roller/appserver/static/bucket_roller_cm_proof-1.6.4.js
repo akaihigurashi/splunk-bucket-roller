@@ -1,4 +1,15 @@
-/* calaguard · bucket_roller — "CM Proof" poll-now logic (v1.6.3).
+/* calaguard · bucket_roller — "CM Proof" poll-now logic (v1.6.4).
+ *
+ * v1.6.4: the proof scope is the AUDIT-EVIDENCED migrated-index set on this
+ * node (index=bucket_roller audit actions GUID_RENAME / SESSION_RUN /
+ * SESSION_CAPTURE / SESSION_VERIFY); session run files enrich it with the
+ * frozen PRE identities, otherwise this node's instance GUID identifies
+ * buckets renamed here. The counter panel filters on the cc_scope
+ * provenance field — pre-1.6.4 all-cluster rows can never render. Named
+ * no-migration-evidence state when the audit sources yield nothing.
+ * DUAL-BIND + MutationObserver rebind (root cause C, evidence 165): the
+ * button binds via splunkjs/ready! AND DOMContentLoaded (idempotent), and
+ * re-binds when Simple XML re-renders the html panel.
  *
  * v1.6.3: the status watch renders EVERY terminal state — ok+counts (frozen
  * PRE proof set + run_ids), warn+reason, fail+reason, no-migration-scope,
@@ -11,7 +22,7 @@
  * Owner order 2026-12-22: "i want a poll cm now button". This view's button
  * triggers ONE detached poller run through the app's br_cm_credentials
  * endpoint (POST action=poll, admin-only capability, same-origin __raw +
- * CSRF — citations as in bucket_roller_cm_setup-1.6.3.js). It does NOT block on
+ * CSRF — citations as in bucket_roller_cm_setup-1.6.4.js). It does NOT block on
  * the CM census (large clusters take tens of seconds): the handler returns
  * {started:true, ts} and this file watches GET status every ~3 s (bounded
  * ~90 s, AbortController) until cm_poll_status.json carries a verdict newer
@@ -20,7 +31,7 @@
  * No credential re-entry, nothing secret in any URL/response/log.
  *
  * LOADING CONTRACT (lab-proven, Splunk 9.4.16): the view root is
- * <dashboard script="bucket_roller_cm_proof-1.6.3.js"> — a <form> root without a
+ * <dashboard script="bucket_roller_cm_proof-1.6.4.js"> — a <form> root without a
  * <fieldset> preloaded but never executed the asset (2026-12-20 finding).
  * The counter panel itself is plain Simple XML SPL (four states via the
  * '# STATE:' marker transform br-extract-cmcounter-state).
@@ -39,25 +50,17 @@
       .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
-  function ready(fn) {
-    var tries = 0;
-    (function poll() {
-      var el = document.getElementById("br-cmpoll");
-      if (el) { fn(el); return; }
-      if (tries++ > 150) {
-        var st = document.getElementById("br-cmpoll-status");
-        if (st) {
-          st.style.display = "flex";
-          st.className = "br-status br-fail";
-          st.innerHTML = '<span class="br-icon">(x)</span><span>view markup never ' +
-            "materialized — reload the page; the paste queries below remain available</span>";
-        } else if (window.console && window.console.warn) {
-          window.console.warn("bucket_roller: #br-cmpoll never materialized after 150 polls");
-        }
-        return;
-      }
-      window.setTimeout(poll, 200);
-    })();
+  /* v1.6.4: scan/bind replace the one-shot ready() poll (re-render survival,
+   * root cause C — see the header / evidence 165). */
+  function bind(root) {
+    if (root.getAttribute("data-br-bound") === "1") return;
+    root.setAttribute("data-br-bound", "1");
+    init(root);
+  }
+
+  function scan() {
+    var el = document.getElementById("br-cmpoll");
+    if (el) bind(el);
   }
 
   function csrfHeaders() {
@@ -97,8 +100,12 @@
     }
     var lp = j.last_poll;
     var noVerdict = !lp || lp.ok === null || lp.ok === undefined;
+    if (lp && lp.reason === "no-migration-evidence") {
+      setStatus(root, "ok", "(i)", "no migration evidence on this node — index=bucket_roller carries no GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY audit rows. Run a migration (Start Migration) first; for the live cluster census set br_scope=all on the poller stanza.");
+      return;
+    }
     if (lp && lp.reason === "no-migration-scope") {
-      setStatus(root, "ok", "(i)", "no migration scope on this node yet — the proof panels cover the frozen PRE bucket set of session runs. Run a session migration (Start Migration) first, or set br_scope=all on the poller stanza for the live cluster census.");
+      setStatus(root, "ok", "(i)", "no migration scope on this node yet — the proof panels cover the audit-evidenced indexes (session run files enrich the frozen PRE set). Run a session migration (Start Migration) first, or set br_scope=all on the poller stanza for the live cluster census.");
       return;
     }
     if (j.inputs_restart_needed && noVerdict) {
@@ -117,9 +124,13 @@
       var c = lp.counts || {};
       var counts = (c.buckets !== undefined)
         ? " — buckets=" + c.buckets + " replicated=" + c.replicated + " indexes=" + c.indexes : "";
-      var runs = (lp.run_ids && lp.run_ids.length)
-        ? " · frozen PRE set of run(s) " + lp.run_ids.join(", ") : "";
-      setStatus(root, "ok", "(ok)", "connection ok — the proof counter covers the frozen PRE bucket set" + counts + runs + ". New buckets from ongoing ingestion are not part of this proof.");
+      if (lp.scope === "audit") {
+        setStatus(root, "ok", "(ok)", "connection ok — the proof covers the audit-evidenced indexes renamed on this node (no session run files; instance-GUID identity)" + counts + ". New buckets without this node's GUID are not part of this proof.");
+      } else {
+        var runs = (lp.run_ids && lp.run_ids.length)
+          ? " · frozen PRE set of run(s) " + lp.run_ids.join(", ") : "";
+        setStatus(root, "ok", "(ok)", "connection ok — the proof counter covers the audit-evidenced frozen PRE bucket set" + counts + runs + ". New buckets from ongoing ingestion are not part of this proof.");
+      }
       if (j.inputs_restart_needed) {
         addFact(root, "(warn)", "automatic checks: inputs.conf changed after splunkd started — restart splunkd to load the poller.");
       }
@@ -221,9 +232,41 @@
     xhr.send();
   }
 
+  /* v1.6.4 DUAL-BIND (idempotent): splunkjs/ready! AND plain DOMContentLoaded,
+   * plus a MutationObserver so a Simple XML re-render of the html panel can
+   * never leave the button unbound (lab-proven root cause C, evidence 165). */
+  var brBooted = false;
+  function boot() {
+    if (brBooted) return;
+    brBooted = true;
+    scan();
+    if (window.MutationObserver) {
+      new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
+    }
+    window.setTimeout(function () {
+      var el = document.getElementById("br-cmpoll");
+      if (el && el.getAttribute("data-br-bound") !== "1") bind(el);
+      if (!el) {
+        var st = document.getElementById("br-cmpoll-status");
+        if (st) {
+          st.style.display = "flex";
+          st.className = "br-status br-fail";
+          st.innerHTML = '<span class="br-icon">(x)</span><span>view markup never ' +
+            "materialized — reload the page; the paste queries below remain available</span>";
+        } else if (window.console && window.console.warn) {
+          window.console.warn("bucket_roller: #br-cmpoll never materialized");
+        }
+      }
+    }, 30000);
+  }
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", function () { ready(init); });
+    document.addEventListener("DOMContentLoaded", boot);
   } else {
-    ready(init);
+    boot();
+  }
+  if (typeof window.require === "function") {
+    try {
+      window.require(["splunkjs/ready!"], function () { boot(); }, function () { boot(); });
+    } catch (e) { /* the DOMContentLoaded path already covers binding */ }
   }
 })();

@@ -1,4 +1,14 @@
-/* calaguard · bucket_roller — "CM Setup" view logic (v1.6.3).
+/* calaguard · bucket_roller — "CM Setup" view logic (v1.6.4).
+ *
+ * v1.6.4 DUAL-BIND + RE-RENDER SURVIVAL (root cause C, lab-proven on p1
+ * 9.4.16, evidence 165-form-vs-dashboard-verdict.txt): Simple XML re-renders
+ * the <html> panel AFTER the script= asset first executes, REPLACING the DOM
+ * nodes — a one-shot bind silently loses every listener (the dead-button
+ * class, clean console). Handlers now bind via BOTH splunkjs/ready! AND plain
+ * DOMContentLoaded (idempotent boot guard), and a MutationObserver re-binds
+ * whenever the view wrapper re-materializes (per-node data-br-bound guard).
+ * A visible muted no-JS fallback block in the view names the manual paths
+ * and the console-404 check for this file (bucket_roller_cm_setup-1.6.4.js).
  *
  * v1.6.3: Test connection / Poll CM now (and Save/Clear) handlers are bound
  * UNCONDITIONALLY at init, each null-guarded — no early return can skip a
@@ -30,17 +40,17 @@
  * warn-fail+reason — plus input-not-loaded(restart) when inputs.conf is
  * newer than splunkd's start. Never an ambiguous silence.
  *
- * LOADING MECHANISM (same contract as bucket_roller_start_migration-1.6.3.js):
+ * LOADING MECHANISM (same contract as bucket_roller_start_migration-1.6.4.js):
  * inline <script> in Simple XML <html> panels is stripped by the sanitizer;
  * the documented way is the root-element `script=` attribute (Simple XML
  * Reference, <dashboard> root: "comma-separated list of custom .js files ...
  * in appserver/static"), and the root must be <dashboard> — a <form> root
  * without a <fieldset> preloaded but never executed the asset (lab finding
  * 2026-12-20, Splunk 9.4.16). Hence bucket_roller_cm_setup.xml carries
- * script="bucket_roller_cm_setup-1.6.3.js" and the form is JS-generated DOM.
+ * script="bucket_roller_cm_setup-1.6.4.js" and the form is JS-generated DOM.
  *
  * DISPATCH MECHANISM (same-origin Splunk REST, lab-proved CSRF contract —
- * citations as in bucket_roller_start_migration-1.6.3.js):
+ * citations as in bucket_roller_start_migration-1.6.4.js):
  *   - Splunk Web exposes REST through /en-US/splunkd/__raw/... (plain
  *     /services/... 404s under the locale prefix).
  *   - The app's custom endpoint: /servicesNS/nobody/bucket_roller/
@@ -74,26 +84,18 @@
       .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
-  function ready(fn) {
-    var tries = 0;
-    (function poll() {
-      var el = document.getElementById("br-cmsetup");
-      if (el) { fn(el); return; }
-      if (tries++ > 150) {
-        /* No silent death (v1.5.5 lesson): say so where the user can see it. */
-        var st = document.getElementById("br-cmsetup-status");
-        if (st) {
-          st.style.display = "flex";
-          st.className = "br-status br-fail";
-          st.innerHTML = '<span class="br-icon">(x)</span><span>view markup never ' +
-            "materialized — reload the page; the CLI credential paths remain available (README)</span>";
-        } else if (window.console && window.console.warn) {
-          window.console.warn("bucket_roller: #br-cmsetup never materialized after 150 polls");
-        }
-        return;
-      }
-      window.setTimeout(poll, 200);
-    })();
+  /* v1.6.4: scan/bind replace the one-shot ready() poll — see the header
+   * (re-render survival). The bounded failure message survives: if the
+   * wrapper never materializes, say so where the user can see it. */
+  function bind(root) {
+    if (root.getAttribute("data-br-bound") === "1") return;
+    root.setAttribute("data-br-bound", "1");
+    init(root);
+  }
+
+  function scan() {
+    var el = document.getElementById("br-cmsetup");
+    if (el) bind(el);
   }
 
   function csrfHeaders() {
@@ -178,9 +180,13 @@
     if (j.connection) return connFact(j.connection, j.poll_started);
     var lp = j.last_poll;
     var noVerdict = !lp || lp.ok === null || lp.ok === undefined;
+    if (lp && lp.reason === "no-migration-evidence") {
+      return { kind: "ok", icon: "(i)",
+        text: "connection: no migration evidence on this node — index=bucket_roller carries no GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY audit rows. Run a migration (Start Migration) first; for the live cluster census set br_scope=all on the poller stanza." };
+    }
     if (lp && lp.reason === "no-migration-scope") {
       return { kind: "ok", icon: "(i)",
-        text: "connection: no migration scope on this node yet — the proof panels cover the frozen PRE bucket set of session runs. Run a session migration (Start Migration) first, or set br_scope=all on the poller stanza for the live cluster census." };
+        text: "connection: no migration scope on this node yet — the proof panels cover the audit-evidenced indexes (session run files enrich the frozen PRE set). Run a session migration (Start Migration) first, or set br_scope=all on the poller stanza for the live cluster census." };
     }
     if (j.inputs_restart_needed && noVerdict) {
       return { kind: "warn", icon: "(warn)", isRestart: true,
@@ -198,10 +204,14 @@
       var c = lp.counts || {};
       var counts = (c.buckets !== undefined)
         ? " — buckets=" + c.buckets + " replicated=" + c.replicated + " indexes=" + c.indexes : "";
+      if (lp.scope === "audit") {
+        return { kind: "ok", icon: "(ok)",
+          text: "connection: ok — the proof covers the audit-evidenced indexes renamed on this node (no session run files; instance-GUID identity)" + counts + ". Checks run every 5 minutes." };
+      }
       var runs = (lp.run_ids && lp.run_ids.length)
         ? " Frozen PRE set of run(s) " + lp.run_ids.join(", ") + "; new buckets are not part of this proof." : "";
       return { kind: "ok", icon: "(ok)",
-        text: "connection: ok — the proof counter covers the frozen PRE bucket set" + counts + "." + runs + " Checks run every 5 minutes." };
+        text: "connection: ok — the proof counter covers the audit-evidenced frozen PRE bucket set" + counts + "." + runs + " Checks run every 5 minutes." };
     }
     return connFact({ ok: false, reason: lp.reason || "unknown" }, false);
   }
@@ -450,9 +460,41 @@
     refresh(root, f);
   }
 
+  /* v1.6.4 DUAL-BIND (idempotent): splunkjs/ready! AND plain DOMContentLoaded,
+   * plus a MutationObserver so a Simple XML re-render of the html panel can
+   * never leave the buttons unbound (lab-proven root cause C, evidence 165). */
+  var brBooted = false;
+  function boot() {
+    if (brBooted) return;
+    brBooted = true;
+    scan();
+    if (window.MutationObserver) {
+      new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
+    }
+    window.setTimeout(function () {
+      var el = document.getElementById("br-cmsetup");
+      if (el && el.getAttribute("data-br-bound") !== "1") bind(el);
+      if (!el) {
+        var st = document.getElementById("br-cmsetup-status");
+        if (st) {
+          st.style.display = "flex";
+          st.className = "br-status br-fail";
+          st.innerHTML = '<span class="br-icon">(x)</span><span>view markup never ' +
+            "materialized — reload the page; the manual paths below remain available</span>";
+        } else if (window.console && window.console.warn) {
+          window.console.warn("bucket_roller: #br-cmsetup never materialized");
+        }
+      }
+    }, 30000);
+  }
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", function () { ready(init); });
+    document.addEventListener("DOMContentLoaded", boot);
   } else {
-    ready(init);
+    boot();
+  }
+  if (typeof window.require === "function") {
+    try {
+      window.require(["splunkjs/ready!"], function () { boot(); }, function () { boot(); });
+    } catch (e) { /* the DOMContentLoaded path already covers binding */ }
   }
 })();

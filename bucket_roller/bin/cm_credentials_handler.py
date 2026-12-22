@@ -80,7 +80,7 @@ import urllib.request
 from splunk.rest import BaseRestHandler
 import splunk.rest as rest
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 
 APP = "bucket_roller"
 REALM = "bucket_roller_cm"
@@ -295,15 +295,17 @@ def _write_poll_status(stored, ok, reason, counts=None):
 
 
 def _write_counter_state(state):
-    """Counter-TSV state marker (header + '# STATE: <state>') so the CM Proof
-    panel can distinguish not-configured / pending from a failed poll. The
-    poller overwrites it with real rows / WARN on its next run."""
+    """Counter-TSV state marker (header + '# STATE: <state> scope=frozen')
+    so the CM Proof panel can distinguish not-configured / pending from a
+    failed poll. v1.6.4: the scope provenance token is on EVERY line — the
+    proof panels filter on cc_scope, so pre-1.6.4 rows can never render.
+    The poller overwrites it with real rows / WARN on its next run."""
     path = os.path.join(LOG_DIR, COUNTER_TSV_NAME)
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
-            f.write("# bucket_roller CM counter v%s %s\n# STATE: %s\n"
+            f.write("# bucket_roller CM counter v%s %s scope=frozen\n# STATE: %s scope=frozen\n"
                     % (VERSION, time.strftime("%Y-%m-%dT%H:%M:%S%z"), state))
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
@@ -663,7 +665,8 @@ class CmCredentialsHandler(BaseRestHandler):
             stale = (not status or float(status.get("ts", 0)) < saved_epoch
                      or status.get("ok") is None)
             explained = (status or {}).get("reason") in (
-                "input-not-loaded", "wrong-home", "no-migration-scope")
+                "input-not-loaded", "wrong-home", "no-migration-scope",
+                "no-migration-evidence")
             if stale and restart and not explained:
                 # The silence is EXPLAINED: splunkd never loaded the poller.
                 # Make it explicit in the status file + counter marker too

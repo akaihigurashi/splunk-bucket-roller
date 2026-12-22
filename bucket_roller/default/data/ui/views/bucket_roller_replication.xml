@@ -1,6 +1,67 @@
 <form version="1.1" label="bucket_roller — Replication">
   <label>bucket_roller — Replication</label>
-  <description>Replication proof: the buckets of this node's migration runs checked against the cluster manager — present on at least two indexers? (bucket_roller:replication events in index=bucket_roller). v1.6.3: the automatic poller's proof covers the FROZEN PRE bucket set of the session run files on this node — new buckets from ongoing ingestion are excluded by construction, so done=100% settles; full-cluster census: CM Proof paste-queries or br_scope=all.</description>
+  <description>Replication proof: the buckets of this node's migration runs checked against the cluster manager — present on at least two indexers? (bucket_roller:replication events in index=bucket_roller). v1.6.4: the proof scope is the AUDIT-EVIDENCED migrated-index set on this node (index=bucket_roller audit actions GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY — durable for older-version runs without session run files); session run files enrich it with the frozen PRE bucket identities when present, otherwise buckets renamed here are identified by this node's instance GUID. Every proof row carries a scope provenance field (rp_scope) — pre-1.6.4 all-cluster rows can never render here.</description>
+
+  <fieldset submitButton="false">
+    <input type="dropdown" token="run_tok" searchWhenChanged="true">
+      <label>Run</label>
+      <search>
+        <query>index=bucket_roller sourcetype=bucket_roller:audit (action=RUN OR action=SESSION_RUN) earliest=0
+| eval rid=case(action=="SESSION_RUN" AND match(detail,"^run_id="),replace(mvindex(split(detail," "),0),"^run_id=",""),true(),"shell_".audit_epoch)
+| stats min(_time) as e by rid
+| append [ search index=bucket_roller (sourcetype=bucket_roller:replication OR sourcetype=bucket_roller:cm_counter) (rp_run=* OR cc_run=*) earliest=0 | eval rid=coalesce(rp_run,cc_run) | search rid!="-" rid!="multi" | stats min(_time) as e by rid ]
+| stats min(e) as e by rid
+| eval is_shell=if(match(rid,"^shell_"),1,0)
+| sort 0 e
+| streamstats current=f window=1 last(e) as prev_e, last(is_shell) as prev_shell
+| eval e=if(is_shell=0 AND prev_shell=1 AND e-prev_e&lt;=120, prev_e, e)
+| dedup e sortby is_shell
+| sort 0 - e
+| streamstats current=f window=1 last(e) as next_e
+| eval run_earliest=e, run_latest=if(isnull(next_e),now(),next_e)
+| eval value=rid, label=rid." · ".strftime(e,"%Y-%m-%d %H:%M"), sort_rank=2
+| append [ | makeresults | eval value="latest", label="Latest run", run_earliest="-30d@d", run_latest="now", sort_rank=0 ]
+| append [ | makeresults | eval value="all", label="All runs", run_earliest="0", run_latest="now", sort_rank=1 ]
+| sort 0 sort_rank, - run_earliest
+| table label value run_earliest run_latest</query>
+        <earliest>0</earliest>
+        <latest>now</latest>
+        <done>
+          <set token="run_opts_ready">1</set>
+        </done>
+      </search>
+      <fieldForLabel>label</fieldForLabel>
+      <fieldForValue>value</fieldForValue>
+      <default>latest</default>
+      <change>
+        <condition match="$run_opts_ready$ == 1">
+          <set token="run_earliest">$row.run_earliest$</set>
+          <set token="run_latest">$row.run_latest$</set>
+        </condition>
+      </change>
+    </input>
+  </fieldset>
+  <init>
+    <set token="run_opts_ready">0</set>
+    <set token="run_tok">latest</set>
+    <set token="run_earliest">-30d@d</set>
+    <set token="run_latest">now</set>
+  </init>
+
+  <!--
+    RUN SELECTOR (v1.6.4, owner order "WHY IS EVERYTHING ONLY THE LATEST RUN?
+    GIVE ME THE CHOICE"): the dropdown lists Latest run (default — the
+    newest-proof-evidence window below, unchanged), All runs (union, all
+    time), and one option per run boundary (audit RUN / SESSION_RUN lines,
+    consecutive boundaries paired; the open last run ends at now; a shell RUN
+    boundary absorbed into a session run_id within 120 s) UNION row-level run
+    provenance (rp_run/cc_run on new-format rows). A concrete selection scopes
+    panels by the run's time window AND filters rows carrying rp_run to that
+    id ('multi'/'-'/absent rows are scoped by the window alone — old-format
+    rows carry no run id). The v1.6.4 scope-field filters stay: old
+    all-cluster rows never render in the proof panels under ANY selection.
+    Lab-proven form+fieldset+script= verdict: evidence 165.
+  -->
 
   <!--
     RUN BOUNDARY (v1.3.2 fix): rows with _time >= (epoch of the most recent
@@ -26,6 +87,20 @@
     the window and can never mask it. The summary detail prefers checked
     counts over a stale pending reason for the same reason. Poller
     provenance: every automatic poll also audits one CM_POLL line.
+
+    v1.6.4 PROVENANCE/SCOPE FIX (owner requirement: the customer still saw
+    _audit + all-index floods from pre-1.6.3 poller rows, and a false
+    no-migration-scope state after older-version migrations): both panels
+    filter on rp_scope (frozen|audit) — a field ONLY v1.6.4+ writers emit
+    (poller + CLI, on every row/header/summary/pending line; transforms
+    extract it, old rows parse but carry no scope). Old all-cluster rows can
+    therefore NEVER render here regardless of poll timing. The per-bucket
+    panel additionally intersects with the audit-derived migrated-index set
+    (subsearch over index=bucket_roller sourcetype=bucket_roller:audit,
+    actions GUID_RENAME/SESSION_RUN/SESSION_CAPTURE/SESSION_VERIFY, all
+    time) — the SAME derivation the poller uses from the on-disk audit log
+    ("YOU GOTTE GET THE INFOS FROM THE BUCKET_ROLLER INDEX"). The newest-
+    header anchor only considers scope-carrying headers.
   -->
 
   <row>
@@ -61,27 +136,28 @@
 
   <row>
     <panel>
-      <title>Summary — latest run</title>
+      <title>Summary — selected run</title>
       <table>
         <search>
-          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:replication) earliest=-30d@d
+          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:replication)
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
 | search sourcetype=bucket_roller:replication
+| search rp_scope=frozen OR rp_scope=audit
 | eval hdr_time=if(isnotnull(proof_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
-| eval keep=case(isnotnull(run_epoch) AND isnotnull(latest_hdr), if(_time &gt;= max(run_epoch - 120, latest_hdr - 300), 1, 0), isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)
+| eval keep=if("$run_tok$"=="all",1,if("$run_tok$"!="latest",if(isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300,1,0),case(isnotnull(run_epoch) AND isnotnull(latest_hdr), if(_time &gt;= max(run_epoch - 120, latest_hdr - 300), 1, 0), isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)))
 | where keep=1
 | stats count as rows, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(rp_pending_reason) as pending_reason
-| eval state=case(rows=0,"NO DATA",isnotnull(checked),if(failed&gt;0,"FAIL","PASS"),isnotnull(pending_reason),"PENDING",true(),"UNKNOWN")
-| eval detail=case(rows=0,"No replication proof ingested yet. Save a CM credential in the app's CM Setup view — the automatic poller fills this view — or run bucket_roller.sh --verify on this indexer.",isnotnull(checked),checked+" GUID buckets checked via the cluster manager (newest proof evidence: shell run or automatic CM poll).",isnotnull(pending_reason),"Cluster manager issue when the proof ran: "+pending_reason,true(),"No summary line in the newest proof window.")
+| eval state=case(rows=0,"NO DATA",isnotnull(checked),if(failed&gt;0,"FAIL","PASS"),isnotnull(pending_reason) AND match(pending_reason,"^no-migration-evidence"),"NO MIGRATION EVIDENCE",isnotnull(pending_reason),"PENDING",true(),"UNKNOWN")
+| eval detail=case(rows=0,"No replication proof ingested yet. Save a CM credential in the app's CM Setup view — the automatic poller fills this view — or run bucket_roller.sh --verify on this indexer.",isnotnull(checked),checked+" GUID buckets checked via the cluster manager (newest proof evidence: shell run or automatic CM poll; scope = audit-evidenced indexes on this node).",isnotnull(pending_reason) AND match(pending_reason,"^no-migration-evidence"),pending_reason,isnotnull(pending_reason),"Cluster manager issue when the proof ran: "+pending_reason,true(),"No summary line in the newest proof window.")
 | eval checked_show=if(isnull(checked),"-",tostring(checked))
 | eval passed_show=if(isnull(passed),"-",tostring(passed))
 | eval failed_show=if(isnull(failed),"-",tostring(failed))
 | table state checked_show passed_show failed_show detail
 | rename state as state, checked_show as checked, passed_show as passed, failed_show as failed</query>
-          <earliest>-30d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
         <option name="count">5</option>
@@ -92,34 +168,39 @@
 
   <row>
     <panel>
-      <title>Per-bucket verdicts — latest run</title>
+      <title>Per-bucket verdicts — selected run</title>
       <table>
         <search>
-          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:replication) earliest=-30d@d
+          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:replication)
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
 | search sourcetype=bucket_roller:replication
+| search rp_scope=frozen OR rp_scope=audit
 | eval hdr_time=if(isnotnull(proof_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
-| eval keep=case(isnotnull(run_epoch) AND isnotnull(latest_hdr), if(_time &gt;= max(run_epoch - 120, latest_hdr - 300), 1, 0), isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)
+| eval keep=if("$run_tok$"=="all",1,if("$run_tok$"!="latest",if(isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300,1,0),case(isnotnull(run_epoch) AND isnotnull(latest_hdr), if(_time &gt;= max(run_epoch - 120, latest_hdr - 300), 1, 0), isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)))
 | where keep=1
 | eventstats latest(rp_pending_reason) as pend_reason
 | search rp_verdict=*
+| where "$run_tok$"=="latest" OR "$run_tok$"=="all" OR isnull(rp_run) OR rp_run=="-" OR rp_run=="multi" OR rp_run=="$run_tok$"
+| search [ search index=bucket_roller sourcetype=bucket_roller:audit (action=GUID_RENAME OR action=SESSION_RUN OR action=SESSION_CAPTURE OR action=SESSION_VERIFY) earliest=0 | search target_index!="-" | stats count by target_index | rename target_index as rp_index | fields rp_index ]
+| sort - _time
+| dedup rp_index rp_bucketId
 | table rp_index rp_guid rp_bucketId rp_hosts rp_host_list rp_verdict
 | sort rp_index rp_bucketId
 | appendpipe [ stats count as c, latest(pend_reason) as pr | where c=0
               | eval rp_index="-", rp_guid="-", rp_bucketId="-", rp_hosts="-", rp_host_list="-",
-                     rp_verdict=if(isnotnull(pr),"PENDING","NO DATA") ]
+                     rp_verdict=case(isnotnull(pr) AND match(pr,"^no-migration-evidence"),"NO MIGRATION EVIDENCE",isnotnull(pr),"PENDING",true(),"NO DATA") ]
 | fields rp_index rp_guid rp_bucketId rp_hosts rp_host_list rp_verdict
 | rename rp_index as index, rp_guid as guid, rp_bucketId as bucketId, rp_hosts as hosts, rp_host_list as host_list, rp_verdict as verdict</query>
-          <earliest>-30d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
         <option name="count">50</option>
         <format type="color">
           <field>verdict</field>
-          <colorPalette type="map">{"PASS":"#1d7348","FAIL":"#d8232a","PENDING":"#5f5360","NO DATA":"#5f5360"}</colorPalette>
+          <colorPalette type="map">{"PASS":"#1d7348","FAIL":"#d8232a","PENDING":"#5f5360","NO DATA":"#5f5360","NO MIGRATION EVIDENCE":"#5f5360"}</colorPalette>
         </format>
       </table>
     </panel>
@@ -129,10 +210,10 @@
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">Frozen set: the automatic CM proof covers the buckets captured at PRE by this node's session run(s) — new buckets from ongoing ingestion are not part of this proof (full-cluster census: the CM Proof paste-queries, or br_scope=all on the poller stanza). A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran (or no-migration-scope: no session PRE capture on this node yet). Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the NEWEST proof evidence across sources — the window anchors on the latest proof header (shell run or automatic CM poll) and the audit RUN boundary, whichever is newer, so an older shell PENDING can never mask newer poller verdicts. Each automatic poll writes a CM_POLL audit line (ok/fail + counts) as its provenance.</div>
+          <div class="br-muted">Scope (v1.6.4): the proof covers ONLY indexes with migration evidence in this node's audit (index=bucket_roller, actions GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY) — the same set the panels derive via SPL and the poller derives from the audit log. Session run files enrich the scope with the frozen PRE bucket identities when present (new buckets excluded, done=100% settles); without run files, buckets renamed HERE are identified by this node's instance GUID. Every proof row carries a scope field (rp_scope=frozen|audit) — pre-1.6.4 all-cluster rows can never render here. Full-cluster census: the CM Proof paste-queries, or br_scope=all on the poller stanza. A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran, NO MIGRATION EVIDENCE = neither audit source names a migrated index on this node. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the NEWEST proof evidence across sources — the window anchors on the latest scope-carrying proof header (shell run or automatic CM poll) and the audit RUN boundary, whichever is newer, so an older shell PENDING can never mask newer poller verdicts. Each automatic poll writes a CM_POLL audit line (ok/fail + counts) as its provenance.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.3 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

@@ -1,6 +1,52 @@
 <form version="1.1" label="bucket_roller — Parity">
   <label>bucket_roller — Parity</label>
-  <description>Eventcount parity proof, scoped to LEGACY buckets at PRE time: the run renames exactly the bucket directories that carried NO GUID suffix at PRE — parity compares those buckets only, pairwise (each legacy bucket's PRE vs POST count, matched by creationTime + localId — the identity that survives GUID_RENAME) and per-index totals, from the latest run's dbinspect snapshots (bucket_roller:eventcount events in index=bucket_roller).</description>
+  <description>Eventcount parity proof, scoped to LEGACY buckets at PRE time: the run renames exactly the bucket directories that carried NO GUID suffix at PRE — parity compares those buckets only, pairwise (each legacy bucket's PRE vs POST count, matched by creationTime + localId — the identity that survives GUID_RENAME) and per-index totals, from the selected run's dbinspect snapshots (bucket_roller:eventcount events in index=bucket_roller). v1.6.4: the Run dropdown selects any recorded run (or All runs); Latest run keeps the newest-run window.</description>
+
+  <fieldset submitButton="false">
+    <input type="dropdown" token="run_tok" searchWhenChanged="true">
+      <label>Run</label>
+      <search>
+        <query>index=bucket_roller sourcetype=bucket_roller:audit (action=RUN OR action=SESSION_RUN) earliest=0
+| eval rid=case(action=="SESSION_RUN" AND match(detail,"^run_id="),replace(mvindex(split(detail," "),0),"^run_id=",""),true(),"shell_".audit_epoch)
+| stats min(_time) as e by rid
+| append [ search index=bucket_roller (sourcetype=bucket_roller:replication OR sourcetype=bucket_roller:cm_counter) (rp_run=* OR cc_run=*) earliest=0 | eval rid=coalesce(rp_run,cc_run) | search rid!="-" rid!="multi" | stats min(_time) as e by rid ]
+| stats min(e) as e by rid
+| eval is_shell=if(match(rid,"^shell_"),1,0)
+| sort 0 e
+| streamstats current=f window=1 last(e) as prev_e, last(is_shell) as prev_shell
+| eval e=if(is_shell=0 AND prev_shell=1 AND e-prev_e&lt;=120, prev_e, e)
+| dedup e sortby is_shell
+| sort 0 - e
+| streamstats current=f window=1 last(e) as next_e
+| eval run_earliest=e, run_latest=if(isnull(next_e),now(),next_e)
+| eval value=rid, label=rid." · ".strftime(e,"%Y-%m-%d %H:%M"), sort_rank=2
+| append [ | makeresults | eval value="latest", label="Latest run", run_earliest="-30d@d", run_latest="now", sort_rank=0 ]
+| append [ | makeresults | eval value="all", label="All runs", run_earliest="0", run_latest="now", sort_rank=1 ]
+| sort 0 sort_rank, - run_earliest
+| table label value run_earliest run_latest</query>
+        <earliest>0</earliest>
+        <latest>now</latest>
+        <done>
+          <set token="run_opts_ready">1</set>
+        </done>
+      </search>
+      <fieldForLabel>label</fieldForLabel>
+      <fieldForValue>value</fieldForValue>
+      <default>latest</default>
+      <change>
+        <condition match="$run_opts_ready$ == 1">
+          <set token="run_earliest">$row.run_earliest$</set>
+          <set token="run_latest">$row.run_latest$</set>
+        </condition>
+      </change>
+    </input>
+  </fieldset>
+  <init>
+    <set token="run_opts_ready">0</set>
+    <set token="run_tok">latest</set>
+    <set token="run_earliest">-30d@d</set>
+    <set token="run_latest">now</set>
+  </init>
 
   <!--
     RUN BOUNDARY (v1.3.2 fix): the table is scoped to the latest run — rows with
@@ -49,17 +95,17 @@
 
   <row>
     <panel>
-      <title>Per-index event counts — latest run (PRE vs POST, scoped to legacy buckets at PRE)</title>
+      <title>Per-index event counts — selected run (PRE vs POST, scoped to legacy buckets at PRE)</title>
       <table>
         <search>
-          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount) earliest=-30d@d
+          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount)
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
 | search sourcetype=bucket_roller:eventcount
 | eval side=if(match(source,"_pre\.tsv$"),"PRE","POST")
 | eval hdr_time=if(isnotnull(snapshot_ts),_time,null())
 | eventstats max(eval(if(side=="PRE",hdr_time,null()))) as pre_hdr, max(eval(if(side=="POST",hdr_time,null()))) as post_hdr
-| eval keep=case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0)
+| eval keep=if("$run_tok$"!="latest",1,case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0))
 | where keep=1
 | where ec_index!="PENDING" AND ec_index!="TOTAL" AND isnotnull(ec_index)
 | eval n=tonumber(ec_eventCount)
@@ -94,8 +140,8 @@
 | sort sort_key, index_label
 | fields index_label pre_show post_show delta_show verdict
 | rename index_label as "Index"</query>
-          <earliest>-30d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
         <option name="count">50</option>
@@ -122,17 +168,17 @@
   -->
   <row>
     <panel>
-      <title>Per-bucket pairwise — legacy buckets at PRE (latest run): PRE vs POST, matched by (creationTime, localId)</title>
+      <title>Per-bucket pairwise — legacy buckets at PRE (selected run): PRE vs POST, matched by (creationTime, localId)</title>
       <table>
         <search>
-          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount) earliest=-30d@d
+          <query>index=bucket_roller (sourcetype=bucket_roller:audit OR sourcetype=bucket_roller:eventcount)
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
 | search sourcetype=bucket_roller:eventcount
 | eval side=if(match(source,"_pre\.tsv$"),"PRE","POST")
 | eval hdr_time=if(isnotnull(snapshot_ts),_time,null())
 | eventstats max(eval(if(side=="PRE",hdr_time,null()))) as pre_hdr, max(eval(if(side=="POST",hdr_time,null()))) as post_hdr
-| eval keep=case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0)
+| eval keep=if("$run_tok$"!="latest",1,case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), side=="PRE" AND isnotnull(pre_hdr) AND _time &gt;= pre_hdr - 300, 1, side=="POST" AND isnotnull(post_hdr) AND _time &gt;= post_hdr - 300, 1, true(), 0))
 | where keep=1
 | where ec_index!="PENDING" AND ec_index!="TOTAL" AND isnotnull(ec_index)
 | eval n=tonumber(ec_eventCount)
@@ -155,8 +201,8 @@
 | fields ec_index ec_creationTime ec_localId pre_show post_show delta_show verdict
 | appendpipe [ stats count | where count=0 | eval ec_index="(no legacy buckets in this run)", ec_creationTime="-", ec_localId="-", pre_show="-", post_show="-", delta_show="-", verdict="NO DATA" ]
 | rename ec_index as "Index", ec_creationTime as "creationTime", ec_localId as "localId", pre_show as "PRE count", post_show as "POST count", delta_show as delta, verdict as verdict</query>
-          <earliest>-30d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
         <option name="count">100</option>
@@ -186,13 +232,13 @@
   -->
   <row>
     <panel>
-      <title>Per-bucket parity audit statement (latest run) — from audit log action=PARITY_DETAIL</title>
+      <title>Per-bucket parity audit statement (selected run) — from audit log action=PARITY_DETAIL</title>
       <table>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+          <query>index=bucket_roller sourcetype=bucket_roller:audit
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
-| where isnotnull(run_epoch) AND epoch&gt;=run_epoch
+| where "$run_tok$"!="latest" OR (isnotnull(run_epoch) AND epoch&gt;=run_epoch)
 | search action="PARITY_DETAIL"
 | rex field=detail "^(?&lt;pd_pre_bucket&gt;.+) eventcount=(?&lt;pd_pre_count&gt;\d+) -&gt; (?&lt;pd_post_bucket&gt;.+) eventcount=(?&lt;pd_post_count&gt;\d+) verdict=(?&lt;pd_verdict&gt;MATCH|MISMATCH)$"
 | rex field=detail "^(?&lt;pd_pre_bucket2&gt;.+) eventcount=(?&lt;pd_pre_count2&gt;\d+) -&gt; \(absent at POST\) verdict=(?&lt;pd_verdict2&gt;MISSING)$"
@@ -207,8 +253,8 @@
 | sort when
 | appendpipe [ stats count | where count=0 | eval when="-", target_index="-", pd_pre="-", pd_pre_n="-", pd_post="-", pd_post_n="-", pd_verdict="NO DATA", detail="No PARITY_DETAIL audit statement for the latest run — the run predates v1.4.0, recorded no compared legacy bucket, or no run is recorded yet." ]
 | rename when as "Time", target_index as "Index", pd_pre as "PRE bucket", pd_pre_n as "PRE count", pd_post as "POST bucket", pd_post_n as "POST count", pd_verdict as "Verdict", detail as "Detail"</query>
-          <earliest>-30d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
         <option name="count">100</option>
@@ -237,7 +283,7 @@
           <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. Parity is SCOPED to LEGACY buckets at PRE: only bucket directories that carried NO GUID suffix at PRE — the ones the run renames — are compared (PRE rows carry the flag in ec_pre_legacy), matched POST by (creationTime, localId) — the pair that survives GUID_RENAME, unlike bucketId. The pairwise panel above lists every legacy bucket individually: PRE vs POST count, verdict MATCH / MISMATCH (delta) / MISSING@POST. Hot-at-PRE buckets are excluded (their counts keep growing until roll-hot) and new POST buckets are excluded (live ingestion lands in fresh buckets), so the comparison is sound while an index is live. A scoped PRE bucket missing at POST is a hard FAIL (detail in the tool's console/audit). PENDING means one side has no numeric count for that index (failed dbinspect query or missing management credentials); the grand total then compares only indexes numeric on both sides — exactly like the tool's own pending-aware comparison. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest snapshot window. A --verify-only run produces no eventcount snapshots, so this view shows NO DATA until the next migration run. No table rows yet? Run bucket_roller/bin/bucket_roller.sh on this indexer with --mgmt-user/--mgmt-pass so both snapshots are captured.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.3 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

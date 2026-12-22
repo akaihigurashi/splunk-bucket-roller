@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.6.3 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.6.4 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -62,7 +62,7 @@
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.6.3"
+VERSION="1.6.4"
 
 # Color definitions
 RED='\033[0;31m'
@@ -1924,10 +1924,12 @@ resolve_stored_cm() {
 
 write_pending_replication() {
     # $1 = reason detail
+    # v1.6.4: scope provenance token on every line (rp_scope=frozen) — the
+    # proof panels filter on it; pre-1.6.4 rows can never render there.
     {
-        printf '# bucket_roller replication proof v%s %s\n' "$VERSION" "$(date -Iseconds)"
-        printf '# index\tguid\tbucketId\thosts\thost_list\tverdict\n'
-        printf '# PENDING: %s\n' "$1"
+        printf '# bucket_roller replication proof v%s %s scope=frozen\n' "$VERSION" "$(date -Iseconds)"
+        printf '# index\tguid\tbucketId\thosts\thost_list\tverdict\tscope\trun_id\n'
+        printf '# PENDING: %s scope=frozen\n' "$1"
     } > "$REPLICATION_TSV"
     make_readable "$REPLICATION_TSV"
     audit REPLICATION - "PENDING $1"
@@ -1999,8 +2001,8 @@ write_replication_report() {
     RC_REPORT_FAIL=0
 
     {
-        printf '# bucket_roller replication proof v%s %s\n' "$VERSION" "$(date -Iseconds)"
-        printf '# index\tguid\tbucketId\thosts\thost_list\tverdict\n'
+        printf '# bucket_roller replication proof v%s %s scope=frozen\n' "$VERSION" "$(date -Iseconds)"
+        printf '# index\tguid\tbucketId\thosts\thost_list\tverdict\tscope\trun_id\n'
     } > "$REPLICATION_TSV"
     make_readable "$REPLICATION_TSV"
 
@@ -2009,7 +2011,7 @@ write_replication_report() {
         guid="${RC_ROWS_GUID[$i]}"
         case "${RC_ROWS_STATUS[$i]}" in
             error)
-                printf '%s\t%s\t-\t-\t-\tERROR\n' "$idx" "$guid" >> "$REPLICATION_TSV"
+                printf '%s\t%s\t-\t-\t-\tERROR\tfrozen\t-\n' "$idx" "$guid" >> "$REPLICATION_TSV"
                 audit REPLICATION_CHECK "$idx" "guid=$guid ERROR dbinspect-failed"
                 RC_REPORT_FAIL=$((RC_REPORT_FAIL + 1))
                 continue
@@ -2026,7 +2028,7 @@ write_replication_report() {
         while IFS=$'\t' read -r bid cnt hlist verdict; do
             [[ -z "$bid" ]] && continue
             RC_REPORT_TOTAL=$((RC_REPORT_TOTAL + 1))
-            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$idx" "$guid" "$bid" "$cnt" "$hlist" "$verdict" >> "$REPLICATION_TSV"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\tfrozen\t-\n' "$idx" "$guid" "$bid" "$cnt" "$hlist" "$verdict" >> "$REPLICATION_TSV"
             audit REPLICATION_CHECK "$idx" "guid=$guid bucket=$bid hosts=$cnt list=[$hlist] $verdict"
             if [[ "$verdict" == "PASS" ]]; then
                 RC_REPORT_PASS=$((RC_REPORT_PASS + 1))
@@ -2037,7 +2039,7 @@ write_replication_report() {
     done
 
     {
-        printf '# summary\tchecked=%d\tpass=%d\tfail=%d\n' "$RC_REPORT_TOTAL" "$RC_REPORT_PASS" "$RC_REPORT_FAIL"
+        printf '# summary\tchecked=%d\tpass=%d\tfail=%d\tscope=frozen\n' "$RC_REPORT_TOTAL" "$RC_REPORT_PASS" "$RC_REPORT_FAIL"
     } >> "$REPLICATION_TSV"
     # v1.3.2 polish: the waited/interval/attempts detail is ALWAYS shown — a
     # first-poll PASS (cluster already announced, elapsed=0) correctly reports

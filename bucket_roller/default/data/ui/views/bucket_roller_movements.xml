@@ -1,6 +1,52 @@
 <form version="1.1" label="bucket_roller — Movements">
   <label>bucket_roller — Movements</label>
-  <description>Audit-trail proof: every bucket movement (cold-to-warm, GUID rename) plus the per-bucket PARITY_DETAIL audit statement of the latest bucket_roller run, from index=bucket_roller.</description>
+  <description>Audit-trail proof: every bucket movement (cold-to-warm, GUID rename) plus the per-bucket PARITY_DETAIL audit statement of the selected bucket_roller run, from index=bucket_roller. v1.6.4: the Run dropdown selects any recorded run (or All runs); Latest run keeps the newest RUN boundary.</description>
+
+  <fieldset submitButton="false">
+    <input type="dropdown" token="run_tok" searchWhenChanged="true">
+      <label>Run</label>
+      <search>
+        <query>index=bucket_roller sourcetype=bucket_roller:audit (action=RUN OR action=SESSION_RUN) earliest=0
+| eval rid=case(action=="SESSION_RUN" AND match(detail,"^run_id="),replace(mvindex(split(detail," "),0),"^run_id=",""),true(),"shell_".audit_epoch)
+| stats min(_time) as e by rid
+| append [ search index=bucket_roller (sourcetype=bucket_roller:replication OR sourcetype=bucket_roller:cm_counter) (rp_run=* OR cc_run=*) earliest=0 | eval rid=coalesce(rp_run,cc_run) | search rid!="-" rid!="multi" | stats min(_time) as e by rid ]
+| stats min(e) as e by rid
+| eval is_shell=if(match(rid,"^shell_"),1,0)
+| sort 0 e
+| streamstats current=f window=1 last(e) as prev_e, last(is_shell) as prev_shell
+| eval e=if(is_shell=0 AND prev_shell=1 AND e-prev_e&lt;=120, prev_e, e)
+| dedup e sortby is_shell
+| sort 0 - e
+| streamstats current=f window=1 last(e) as next_e
+| eval run_earliest=e, run_latest=if(isnull(next_e),now(),next_e)
+| eval value=rid, label=rid." · ".strftime(e,"%Y-%m-%d %H:%M"), sort_rank=2
+| append [ | makeresults | eval value="latest", label="Latest run", run_earliest="-30d@d", run_latest="now", sort_rank=0 ]
+| append [ | makeresults | eval value="all", label="All runs", run_earliest="0", run_latest="now", sort_rank=1 ]
+| sort 0 sort_rank, - run_earliest
+| table label value run_earliest run_latest</query>
+        <earliest>0</earliest>
+        <latest>now</latest>
+        <done>
+          <set token="run_opts_ready">1</set>
+        </done>
+      </search>
+      <fieldForLabel>label</fieldForLabel>
+      <fieldForValue>value</fieldForValue>
+      <default>latest</default>
+      <change>
+        <condition match="$run_opts_ready$ == 1">
+          <set token="run_earliest">$row.run_earliest$</set>
+          <set token="run_latest">$row.run_latest$</set>
+        </condition>
+      </change>
+    </input>
+  </fieldset>
+  <init>
+    <set token="run_opts_ready">0</set>
+    <set token="run_tok">latest</set>
+    <set token="run_earliest">-30d@d</set>
+    <set token="run_latest">now</set>
+  </init>
 
   <row>
     <panel>
@@ -58,13 +104,13 @@
 
   <row>
     <panel>
-      <title>Bucket movements — latest run</title>
+      <title>Bucket movements — selected run</title>
       <table>
         <search>
-          <query>index=bucket_roller sourcetype=bucket_roller:audit earliest=-30d@d
+          <query>index=bucket_roller sourcetype=bucket_roller:audit
 | eval epoch=tonumber(audit_epoch)
 | eventstats max(eval(if(action=="RUN",epoch,null()))) as run_epoch
-| where isnotnull(run_epoch) AND epoch&gt;=run_epoch
+| where "$run_tok$"!="latest" OR (isnotnull(run_epoch) AND epoch&gt;=run_epoch)
 | search action="COLD_TO_WARM" OR action="GUID_RENAME" OR action="PARITY_DETAIL"
 | search action=$f_action$
 | search target_index=$f_index$
@@ -72,8 +118,8 @@
 | table when action target_index detail
 | sort - when
 | appendpipe [ stats count | where count=0 | eval when="NO MOVEMENT DATA", action="-", target_index="-", detail="The latest run recorded no bucket movements — or no run is recorded yet. To produce data: run bucket_roller/bin/bucket_roller.sh on this indexer; save a CM credential in the app's CM Setup view for the automatic replication proof." ]</query>
-          <earliest>-30d@d</earliest>
-          <latest>now</latest>
+          <earliest>$run_earliest$</earliest>
+          <latest>$run_latest$</latest>
         </search>
         <option name="drilldown">none</option>
         <option name="count">50</option>
@@ -86,10 +132,10 @@
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">Scoped to the most recent run: the newest RUN line in the audit log defines the boundary. An empty table means the latest run recorded no bucket movements — check the Overview for the run summary.</div>
+          <div class="br-muted">Scoped to the selected run (v1.6.4 Run dropdown): Latest run uses the newest RUN line in the audit log as the boundary; a concrete run uses its own boundary window; All runs shows the union. An empty table means the selected run recorded no bucket movements — check the Overview for the run summary.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.3 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.4 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

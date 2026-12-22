@@ -72,7 +72,7 @@ import re
 import sys
 import time
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 
 # Discovery regex for the run-file header — must stay in lockstep with
 # bucket_roller_capture.py's write_run_file() and bucket_roller.sh's
