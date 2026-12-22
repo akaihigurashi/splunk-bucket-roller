@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# brstart — custom search command (CSC) launcher for v1.5.6.
+# brstart — custom search command (CSC) launcher for v1.6.0.
 #
 # WHAT IT DOES: validates the requested indexes, refuses if another run is in
 # progress or the script is not runnable, then spawns
@@ -65,7 +65,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "1.5.6"
+VERSION = "1.6.0"
 
 # Runtime paths (v1.3.2/v1.4.0): all runtime files live under Splunk's own var
 # tree ($SPLUNK_HOME/var/log/bucket_roller by default) — splunk-user accessible

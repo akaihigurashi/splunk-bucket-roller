@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""brprobe — v1.5.6 INGESTION PROBE (custom search command).
+"""brprobe — v1.6.0 INGESTION PROBE (custom search command).
 
 WHAT IT DOES: a zero-credential end-to-end SELF-TEST of the audit-ingestion
 path — file -> inputs.conf monitor stanza -> index=bucket_roller -> visible
@@ -93,7 +93,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.5.6"
+VERSION = "1.6.0"
 
 # Verified truth about whether splunkd picks up a regenerated local/inputs.conf
 # WITHOUT a manual restart — established on the p1 lab (Splunk 9.4.16, gate
@@ -157,15 +157,18 @@ LOCAL_INPUTS = os.path.join(_SPLUNK_HOME, "etc", "apps", "bucket_roller",
                             "local", "inputs.conf")
 INSTANCE_CFG = os.path.join(_SPLUNK_HOME, "etc", "instance.cfg")
 
-# The 5 monitor stanzas the generation logic writes (file|sourcetype) — mirror
+# The 7 monitor stanzas the generation logic writes (file|sourcetype) — mirror
 # of write_inputs_override()'s loop, used ONLY to verify the regenerated conf
 # points at the resolved dir (check b). Keep in sync with the script.
+# v1.6.0: + the CM poller's two report files (cm_replication/cm_counter).
 MONITORED_FILES = (
     ("bucket_roller.log", "bucket_roller:log"),
     ("bucket_roller_audit.log", "bucket_roller:audit"),
     ("bucket_roller_eventcount_pre.tsv", "bucket_roller:eventcount"),
     ("bucket_roller_eventcount_post.tsv", "bucket_roller:eventcount"),
     ("bucket_roller_replication.tsv", "bucket_roller:replication"),
+    ("bucket_roller_cm_replication.tsv", "bucket_roller:replication"),
+    ("bucket_roller_cm_counter.tsv", "bucket_roller:cm_counter"),
 )
 
 

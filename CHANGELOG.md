@@ -1,5 +1,58 @@
 # Changelog
 
+## 1.6.0 — 2026-12-22
+
+### Added (owner order 2026-12-22: CM credentials in the app, Splunk-encrypted, so all checks can run)
+- **CM Setup view** (`bucket_roller_cm_setup.xml` + `bucket_roller_cm_setup.js`,
+  nav entry): CM base URL / username / password form; Save POSTs same-origin +
+  CSRF to the app's custom REST endpoint; masked status (`user@host`) with the
+  single storage note "stored encrypted by Splunk — never displayed again";
+  Clear button. Password write-only: never displayed after save, never
+  logged, never in a URL. Link from CM Proof.
+- **Custom REST handler** `bin/cm_credentials_handler.py` +
+  `default/restmap.conf` `[script:brcmcreds]` (admin-only capability
+  `bucket_roller_cm_creds` in `default/authorize.conf`, enforced by splunkd
+  via restmap `capability =`) + `default/web.conf` `[expose:br_cm_credentials]`
+  (the Splunk Web `__raw` proxy is whitelisted from web.conf expose stanzas —
+  lab finding 2026-12-22: without it the UI gets 404 while mgmt REST works). POST stores through Splunk's NATIVE
+  `storage/passwords` endpoint with the requesting admin's session — splunkd
+  encrypts server-side ($7$, AES-GCM), CIPHERTEXT ONLY at rest in
+  `local/passwords.conf`; non-secret metadata in `local/cm_credentials.conf`;
+  audit `CM_CREDS_SAVED` / `CM_CREDS_CLEARED` (user@host only). GET returns
+  masked status only (never fetches clear_password). DELETE removes both.
+- **Opt-in CM replication poller** `bin/cm_replication_poll.py` (scripted
+  input, interval=300, ENABLED but quiet-exit without stored creds —
+  zero-credential session mode untouched). Reads the $7$ blob from
+  passwords.conf, decrypts IN MEMORY via Splunk's own
+  `splunk.clilib.cli_common.decrypt(setEnv=True)`; GETs
+  `/services/cluster/master/buckets?count=-1`; per-bucket `peers_total`
+  (peers.*.server_name foreach idiom), per-index total/replicated(>=2)/pct +
+  lagging list. Writes `bucket_roller_cm_replication.tsv` in the EXISTING
+  `bucket_roller:replication` row contract (Replication view fills unchanged)
+  and `bucket_roller_cm_counter.tsv` (new sourcetype `bucket_roller:cm_counter`,
+  props/transforms + monitor stanza). TLS verify default ON
+  (`br_tls_verify=false` override). Unreachable/refused → honest WARN, no
+  crash loop, no secret in errors.
+- **CM Proof live counter panel** over `bucket_roller:cm_counter` (latest
+  poll, X-of-Y + pct per index, WARN/NO DATA honest states) above the
+  paste-queries (kept as zero-credential fallback).
+- `write_inputs_override()` + brprobe `MONITORED_FILES` extended 5 → 7
+  monitor stanzas (custom-SPLUNK_HOME self-heal covers the poller's files).
+- **Mechanism proof (p1, Splunk 9.4.16, live)**: no `splunk encrypt` on this
+  build; `show-encrypted`/`show-decrypted` exist; clilib has `decrypt()` but
+  no encrypt counterpart; every conf read path (btool / EAI configs /
+  clilib getConfKeyValue) returns RAW $7$ for custom confs — storage/passwords
+  chosen (native server-side encryption, no plaintext argv). Evidence:
+  `/tmp/opencode/audit-20261222/cred-proof/` (PROOF.md + NN.log); all proof
+  artifacts cleaned, lab restored.
+- README "CM credentials" section; version bump 1.5.6 → 1.6.0 everywhere it
+  pins the current version (app.conf, sh header+VERSION, 4+2 bin/*.py,
+  6+1 view footers, README --version).
+- br-m4 suite: pins → 1.6.0, t8 stanza counts 5 → 7; NEW t10-creds.sh
+  (handler roundtrip with stubbed Splunk plumbing, masked-status leak test,
+  poller row-contract vs transforms regexes, opt-in quiet exit, no-creds
+  session-mode regression, conf wiring, XML/JS/bash/py sanity).
+
 ## 1.5.6 — 2026-12-22
 
 ### Added (usability — customer feedback 2026-12-22, live migration)

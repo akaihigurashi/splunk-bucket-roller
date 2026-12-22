@@ -1,6 +1,6 @@
 <form version="1.1" label="bucket_roller — CM Proof">
   <label>bucket_roller — CM Proof</label>
-  <description>Session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (and the peer-side cluster-ack check this node serves), plus any census-style placement rows already present in index=bucket_roller. No credentials are involved anywhere — every query runs in the operator's own logged-in session.</description>
+  <description>Replication proof, two paths: (1) AUTOMATIC — save a CM credential once in CM Setup (encrypted by Splunk, write-only) and the live counter panel below fills every 5 minutes; (2) ZERO-CREDENTIAL fallback — the exact user-session queries to run on the cluster MANAGER (and the peer-side cluster-ack check this node serves), plus any census-style placement rows already present in index=bucket_roller. Without a stored credential every query runs in the operator's own logged-in session.</description>
 
   <!--
     WHY THIS VIEW EXISTS (v1.5.0 contract item 4): session mode ships ZERO
@@ -54,9 +54,39 @@
 
   <row>
     <panel>
+      <title>Live counter — latest automatic poll (stored CM credential)</title>
+      <table>
+        <search>
+          <query>index=bucket_roller sourcetype=bucket_roller:cm_counter earliest=-1d@d
+| eval hdr_time=if(isnotnull(cc_ts),_time,null())
+| eventstats max(hdr_time) as latest_hdr
+| where _time &gt;= latest_hdr - 60
+| eval warn=if(isnotnull(cc_warn_reason),cc_warn_reason,null())
+| eventstats latest(warn) as run_warn
+| search cc_idx=*
+| table cc_idx cc_total cc_replicated cc_pct cc_lagging_count cc_lagging_sample
+| sort - cc_total
+| appendpipe [ stats count as c, latest(run_warn) as w | where c=0
+              | eval cc_idx=if(isnotnull(w),"WARN","NO DATA"), cc_total="-", cc_replicated="-",
+                     cc_pct=if(isnotnull(w),w,"No automatic poll yet — save a CM credential in CM Setup, or use the paste queries below."),
+                     cc_lagging_count="-", cc_lagging_sample="-" ]
+| rename cc_idx as index, cc_total as total_buckets, cc_replicated as replicated, cc_pct as pct, cc_lagging_count as lagging, cc_lagging_sample as lagging_sample</query>
+          <earliest>-1d@d</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">50</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
       <html>
         <div class="br">
           <div class="br-h2">0 — Replication counter (run first during replication)</div>
+          <div class="br-muted" style="margin-bottom:8px">v1.6.0: with a CM credential saved in <a href="bucket_roller_cm_setup" style="color:#3a1030;font-weight:600;text-decoration:underline">CM Setup</a>, the panel above fills AUTOMATICALLY every 5 minutes (same X-of-Y semantics, latest poll). The paste queries below remain the zero-credential fallback — they run in YOUR logged-in session on the cluster manager.</div>
           <div class="br-muted">On TB-scale replications (thousands of buckets, multi-TB indexes) the full per-bucket proof table of section 1 is unwieldy to watch — run this counter FIRST for progress at a glance. Same steps as section 1: sign in to the Splunk UI on the cluster MANAGER in YOUR session, paste query (a), set the time range to <strong>All time</strong>, press <strong>Run</strong>. One row per index: <span class="br-mono">total_buckets</span> (the Y of "X of Y"), <span class="br-mono">replicated</span> (the X) and <span class="br-mono">pct</span>. Re-run every ~5 minutes during the replication; <strong>done = replicated == total_buckets (pct 100.0)</strong> on every row. Query (b) is the lagging drilldown — the buckets still below 2 replicas — for diagnosing stuck counts. Same semantics note as section 1: <span class="br-mono">peers_total</span> counts peers carrying a server_name REGARDLESS of status (a replica copy exists there; streaming replicas count) — a peer without server_name is not countable (the census/SPL foreach idiom).</div>
           <div class="br-muted" style="margin-top:12px"><strong>(a) Counter — X of Y replicated per index</strong></div>
           <div class="br-query br-mono">| rest /services/cluster/master/buckets count=-1<br/>| eval m_index=mvindex(split(title,"~"),0)<br/># optional scope — drop the leading "# " and set your migrated index name to filter this query (leave as-is to see EVERY clustered bucket): | search m_index="&lt;migrated_index&gt;"<br/>| eval peers_total=0 | foreach peers.*.server_name [ eval peers_total=peers_total+1 ]<br/>| stats count as total_buckets, count(eval(peers_total&gt;=2)) as replicated by m_index<br/>| eval pct=round(replicated*100.0/total_buckets,1)<br/>| sort -total_buckets</div>
@@ -124,7 +154,7 @@
           <div class="br-muted">The panel above renders any census-style placement rows present in index=bucket_roller (sourcetype bucket_roller:census_placement — the v3.2.x census line's row contract: bucket_new = the CM master-view title verbatim, rec_index survives the collect-collision rename, ok = "true"/"false" string branches). This app does not produce census rows itself — they appear when the census line runs on the CM; until then the panel honestly shows NO DATA and the queries above are the proof path.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.5.6 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.0 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

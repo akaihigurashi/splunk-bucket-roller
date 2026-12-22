@@ -12,4 +12,5 @@
   <view name="bucket_roller_parity">Parity</view>
   <view name="bucket_roller_replication">Replication</view>
   <view name="bucket_roller_cm_proof">CM Proof</view>
+  <view name="bucket_roller_cm_setup">CM Setup</view>
 </nav>

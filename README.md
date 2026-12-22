@@ -213,7 +213,8 @@ proof — user-session queries, no credentials):
 | **Movements** (`bucket_roller_movements`) | Every bucket movement of the latest run (`audit_iso`, action, target_index, detail), filterable by action and index. Since v1.4.0 it also lists the per-bucket `PARITY_DETAIL` audit statement rows (same filters; the Overview MOVEMENTS tile still counts `COLD_TO_WARM` + `GUID_RENAME` only — a movement counter, not a row count). |
 | **Parity** (`bucket_roller_parity`) | Per-index PRE vs POST event counts + delta + verdict from the latest run's `bucket_roller:eventcount` rows (`ec_*` fields; PRE/POST told apart by `source`; `row_type` TOTAL/PENDING handled). **Scoped to legacy buckets at PRE (v1.4.0)**: the run renames exactly the bucket directories that carried NO valid GUID anywhere in the name at PRE (`ec_pre_legacy=1` on the PRE rows) and only those are compared — matched by `(ec_creationTime, ec_localId)`, hot-at-PRE and new POST buckets excluded, so the delta is sound on live indexes; pre-v1.4.0 rows (no `ec_pre_legacy`) fall back to whole-index comparison. A **per-bucket pairwise panel** lists every legacy bucket individually: PRE vs POST count + verdict MATCH / MISMATCH (delta) / MISSING@POST. A **per-bucket parity audit statement panel** (v1.4.0, after the pairwise panel) renders the tool's own `PARITY_DETAIL` audit rows — Time | Index | PRE bucket | PRE count | POST bucket | POST count | Verdict | Detail (verbatim): the detail string itself carries both directory names, so already-indexed data renders without re-ingestion (no `ec_*`/TSV parsing). A pending-aware **GRAND TOTAL** row compares only indexes numeric on both sides — the tool's own semantics. |
 | **Replication** (`bucket_roller_replication`) | Summary (checked / pass / fail from the `# summary` line, or the PENDING reason) + per-bucket `rp_verdict` table (index, guid, bucketId, hosts, host_list). v1.5.0: a session-mode run audits `REPLICATION … SKIPPED session-mode` — the Overview tiles render it as SKIPPED and name this view as the proof path. |
-| **CM Proof** (`bucket_roller_cm_proof`, v1.5.0) | The session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (`\| rest /services/cluster/master/buckets …` — one row per clustered bucket with replica count + ≥2 verdict) and on any cluster member (peer-side `\| rest /services/cluster/peer/buckets …` — cluster-ack semantics, honest about what members cannot measure), plus screenshot guidance and a panel rendering any census-style placement rows already present in index=bucket_roller. No credentials anywhere. |
+| **CM Proof** (`bucket_roller_cm_proof`, v1.5.0) | The session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (`\| rest /services/cluster/master/buckets …` — one row per clustered bucket with replica count + ≥2 verdict) and on any cluster member (peer-side `\| rest /services/cluster/peer/buckets …` — cluster-ack semantics, honest about what members cannot measure), plus screenshot guidance and a panel rendering any census-style placement rows already present in index=bucket_roller. v1.6.0: a **live counter panel** over `bucket_roller:cm_counter` fills automatically every 5 minutes when a CM credential is stored (CM Setup); the paste queries remain the zero-credential fallback. |
+| **CM Setup** (`bucket_roller_cm_setup`, v1.6.0) | Opt-in credential form: CM base URL (`https://host:8089`), username, password → saved through Splunk's native `storage/passwords` (encrypted by splunkd itself, `$7$` ciphertext at rest). The password is write-only — never displayed again, never logged, never in a URL. Save / masked status (`user@host`) / Clear; admin-only. Without a stored credential the app behaves exactly as before. |
 
 Design rules baked in:
 
@@ -484,6 +485,48 @@ any search, then `bucket_roller.sh --session --yes --indexes <csv>`, then the
 verification is `| brverify`); the combination refuses with exit 1. All v1.4.0
 flags/audit shapes/exit codes are byte-identical when `--session` is absent.
 
+## CM credentials — automatic replication checks (v1.6.0)
+
+**Setup (once, admin):** app nav → **CM Setup** → enter the CM base URL
+(`https://<cm-host>:8089`), username and password → **Save credential**.
+That is all: the poller starts on its next 5-minute tick.
+
+**Encryption (the facts):** the password is stored through Splunk's native
+`storage/passwords` endpoint — splunkd encrypts it itself (`$7$`, AES-GCM)
+and writes ciphertext only to `etc/apps/bucket_roller/local/passwords.conf`.
+The poller decrypts in memory via Splunk's own
+`splunk.clilib.cli_common.decrypt` (lab-proved on Splunk 9.4.16; evidence:
+`cred-proof` logs, 2026-12-22). The password is write-only: never displayed
+after save, never logged, never in a URL. Non-secret connection metadata
+(URL, user, save time) lives in `local/cm_credentials.conf`; save/clear are
+audited as `CM_CREDS_SAVED` / `CM_CREDS_CLEARED` with `user@host` only.
+
+**Opt-in semantics:** without a stored credential the poller exits quietly
+and EVERYTHING behaves exactly as before — session mode, the CLI credential
+paths (`--cm-*` flags, credential files) and all views are untouched.
+Clearing the credential in CM Setup returns to that state immediately.
+
+**What runs automatically with a stored credential:** every 300 s
+(`default/inputs.conf`, enabled by default) `bin/cm_replication_poll.py`
+reads the CM's `/services/cluster/master/buckets?count=-1`, computes
+per-bucket `peers_total` (the `peers.*.server_name` foreach idiom — replica
+copies count regardless of status) and per-index
+`total_buckets` / `replicated (>=2)` / `pct` + the lagging list, and writes:
+
+- `bucket_roller_cm_replication.tsv` — the EXISTING
+  `bucket_roller:replication` row contract, so the **Replication** view
+  fills unchanged (monitored like the CLI's report);
+- `bucket_roller_cm_counter.tsv` — sourcetype `bucket_roller:cm_counter`,
+  the **CM Proof** live counter panel (X of Y per index, latest poll).
+
+TLS certificate verification is ON by default; for a self-signed CM cert set
+`br_tls_verify = false` in the poller's inputs stanza (local override).
+CM unreachable / credential refused → one honest WARN (app log + CM Proof
+panel), never a crash loop, never the secret in an error. The endpoint is
+admin-only (capability `bucket_roller_cm_creds`, `default/authorize.conf` +
+`default/restmap.conf`); a splunkd restart is required once after install
+for the REST endpoint + scripted input to register.
+
 ## Usage
 
 The script ships inside the Splunk app at `bucket_roller/bin/bucket_roller.sh`
@@ -497,7 +540,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mod
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
 ./bucket_roller/bin/bucket_roller.sh --session --yes --indexes web   # v1.5.0 session mode: rename-only half, zero credentials
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.5.6
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.6.0
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 

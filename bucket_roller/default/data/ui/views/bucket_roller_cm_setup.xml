@@ -1,0 +1,105 @@
+<dashboard version="1.1" label="bucket_roller — CM Setup" script="bucket_roller_cm_setup.js">
+  <label>bucket_roller — CM Setup</label>
+  <description>Store the cluster-manager connection (base URL, username, password) so the app can run the replication checks automatically. The password is encrypted by Splunk itself and is never displayed again after saving. Optional: without a stored credential every other view keeps working exactly as before in your logged-in session.</description>
+
+  <!--
+    LOADING CONTRACT (copied from bucket_roller_start_migration.xml — the
+    lab-proven pattern, Splunk 9.4.16):
+    - Inline <script> in <html> panels is stripped by the sanitizer; custom JS
+      loads via the root-element `script=` attribute (Simple XML Reference:
+      "comma-separated list of custom .js files ... in appserver/static").
+    - ROOT IS <dashboard>, NOT <form>: a <form> root WITHOUT a <fieldset> had
+      the JS asset XHR-preloaded but never executed (lab finding 2026-12-20).
+      This view has no Simple XML inputs — the form is JS-generated DOM inside
+      the #br-cmsetup wrapper (same pattern as the Start Migration candidate
+      list), so dashboard semantics are correct.
+    - Save/Clear POST/DELETE same-origin + CSRF to the app's custom REST
+      endpoint (default/restmap.conf [script:brcmcreds], admin-only
+      capability). See appserver/static/bucket_roller_cm_setup.js for the
+      REST/CSRF citations. The password field is type=password and WRITE-ONLY:
+      the JS never renders, logs or echoes it after save.
+    - Brand: ONE accent-red CTA per view (Save, #d8232a); Clear is aubergine
+      interface fill. Calm, precise voice — facts only, no security essay.
+  -->
+
+  <row>
+    <panel>
+      <html>
+        <style>
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/archivo-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/archivo-latin-500-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 600; src: url('/static/app/bucket_roller/fonts/archivo-latin-600-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'Archivo'; font-style: normal; font-weight: 700; src: url('/static/app/bucket_roller/fonts/archivo-latin-700-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-400-normal.woff2') format('woff2'); }
+          @font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 500; src: url('/static/app/bucket_roller/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2'); }
+          .br { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; color: #1e0f1c; }
+          .br-band { background: #3a1030; color: #ffffff; border-radius: 16px; padding: 24px 32px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+          .br-wordmark { font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 700; font-size: 26px; letter-spacing: -0.01em; color: #ffffff; }
+          .br-band-title { font-size: 14px; color: #cdb8c8; }
+          .br-h2 { font-weight: 600; font-size: 18px; color: #3a1030; margin: 24px 0 8px 0; }
+          .br-muted { color: #5f5360; font-size: 14px; }
+          .br-card { background: #ffffff; border: 1px solid #e3d8e0; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
+          .br-card p { margin: 6px 0; }
+          .br-mono { font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace; font-size: 13px; }
+          .br-foot { border-top: 1px solid #e3d8e0; margin-top: 24px; padding-top: 12px; color: #5f5360; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+          .br-foot .br-wordmark { font-size: 14px; color: #3a1030; }
+          .br-field { display: block; margin: 12px 0; }
+          .br-field span { display: block; font-weight: 600; font-size: 14px; color: #3a1030; margin-bottom: 4px; }
+          .br-field input { width: 100%; max-width: 460px; box-sizing: border-box; border: 1px solid #e3d8e0; border-radius: 8px; padding: 9px 12px; font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace; font-size: 13px; color: #1e0f1c; background: #faf8f7; }
+          .br-cta { background: #d8232a; color: #ffffff; border: none; border-radius: 8px; padding: 10px 22px; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 600; font-size: 15px; cursor: pointer; }
+          .br-cta:disabled { opacity: 0.45; cursor: default; }
+          .br-cta2 { background: #3a1030; color: #ffffff; border: none; border-radius: 8px; padding: 10px 22px; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 600; font-size: 15px; cursor: pointer; }
+          .br-cta2:disabled { opacity: 0.45; cursor: default; }
+          .br-actions { display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+          .br-status { display: flex; gap: 10px; align-items: baseline; border: 1px solid #e3d8e0; border-radius: 8px; background: #ffffff; padding: 10px 14px; margin-top: 12px; font-size: 14px; }
+          .br-status .br-icon { font-weight: 700; color: #3a1030; }
+          .br-ok { border-left: 4px solid #1d7348; }
+          .br-fail { border-left: 4px solid #d8232a; }
+          .br-link { color: #3a1030; font-weight: 600; text-decoration: underline; }
+        </style>
+        <div class="br">
+          <div class="br-band">
+            <img src="/static/app/bucket_roller/img/calaguard-logo-horizontal-on-dark.svg" alt="calaguard" style="height:34px;display:block;" />
+            <span class="br-band-title">bucket_roller — cluster manager (CM) setup</span>
+          </div>
+          <div class="br-muted" style="margin-bottom:8px">Save the cluster-manager connection once; the app then checks bucket replication on the CM automatically every 5 minutes and fills the <a class="br-link" href="bucket_roller_replication">Replication</a> and <a class="br-link" href="bucket_roller_cm_proof">CM Proof</a> views. This is optional — without a stored credential nothing changes: every check keeps running in your own logged-in session.</div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-h2">Cluster-manager connection</div>
+          <div id="br-cmsetup">
+            <div class="br-card">
+              <div id="br-cmsetup-form" class="br-muted">Loading form… if this text remains, the view JavaScript did not run — reload the page; the CLI credential paths (README "CM credentials") remain available.</div>
+              <div class="br-actions" id="br-cmsetup-actions" style="display:none">
+                <button type="button" id="br-cmsetup-save" class="br-cta">Save credential</button>
+                <button type="button" id="br-cmsetup-clear" class="br-cta2">Clear stored credential</button>
+              </div>
+              <div id="br-cmsetup-status" class="br-status" style="display:none"></div>
+              <p class="br-muted" id="br-cmsetup-note" style="margin-top:12px">The password is stored encrypted by Splunk — never displayed again.</p>
+            </div>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-muted">After saving: the poller reads the CM's master bucket view with the stored credential and writes the same replication proof rows the CLI produces — no further action needed. A wrong or expired credential surfaces as an honest WARN in the app log and on <a class="br-link" href="bucket_roller_cm_proof">CM Proof</a>; re-save here to fix it. Clearing the credential returns the app to zero-credential session mode immediately.</div>
+          <div class="br-foot">
+            <span class="br-wordmark">calaguard</span>
+            <span>bucket_roller app v1.6.0 · information security from the Swiss Alps</span>
+          </div>
+        </div>
+      </html>
+    </panel>
+  </row>
+</dashboard>

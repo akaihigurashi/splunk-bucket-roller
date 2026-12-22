@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.5.6 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.6.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -62,7 +62,7 @@
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.5.6"
+VERSION="1.6.0"
 
 # Color definitions
 RED='\033[0;31m'
@@ -497,7 +497,7 @@ validate_cli_indexes() {
 # RESOLVED log dir ($LOG_DIR) differs — custom SPLUNK_HOME, or a
 # BUCKET_ROLLER_LOG_DIR override (hardened hosts, mounted volumes, the
 # /u01/splunk peer case) — regenerate the installed app's local/inputs.conf
-# with the same 5 stanzas pointed at the resolved dir, so ingestion follows
+# with the same 7 monitor stanzas pointed at the resolved dir, so ingestion follows
 # the tool with no manual edit. Idempotent: byte-identical on every start;
 # root mode keeps it root-owned 0644, unprivileged mode creates it
 # splunk-owned 0644 (v1.4.0 — noted in the log line about the override).
@@ -523,7 +523,9 @@ write_inputs_override() {
                 "bucket_roller_audit.log|bucket_roller:audit" \
                 "bucket_roller_eventcount_pre.tsv|bucket_roller:eventcount" \
                 "bucket_roller_eventcount_post.tsv|bucket_roller:eventcount" \
-                "bucket_roller_replication.tsv|bucket_roller:replication"; do
+                "bucket_roller_replication.tsv|bucket_roller:replication" \
+                "bucket_roller_cm_replication.tsv|bucket_roller:replication" \
+                "bucket_roller_cm_counter.tsv|bucket_roller:cm_counter"; do
                 echo "[monitor://$LOG_DIR/${br_pair%%|*}]"
                 echo "index = bucket_roller"
                 echo "sourcetype = ${br_pair##*|}"
@@ -535,7 +537,7 @@ write_inputs_override() {
         }
         # v1.4.0: root mode keeps root:root (today's posture); unprivileged mode
         # cannot chown root — the override is created $SPLUNK_USER-owned 0644
-        # instead (same content, same 5 stanzas); the downgrade is noted in the
+        # instead (same content, same 7 monitor stanzas); the downgrade is noted in the
         # same log line about the override.
         if [[ $IS_ROOT -eq 1 ]]; then
             chown root:root "$BR_LOCAL_INPUTS" 2>/dev/null
@@ -836,7 +838,7 @@ make_readable "$LOG_DIR"
 # default path ($BR_DEFAULT_LOG_DIR). Whenever the RESOLVED log dir differs
 # (custom SPLUNK_HOME, or a BUCKET_ROLLER_LOG_DIR override — e.g. hardened
 # hosts, mounted volumes), regenerate the installed app's local/inputs.conf
-# with the same 5 stanzas pointed at the resolved dir, so ingestion follows
+# with the same 7 monitor stanzas pointed at the resolved dir, so ingestion follows
 # the tool with no manual edit. Idempotent: byte-identical on every start;
 # root mode keeps it root-owned 0644, unprivileged mode creates it
 # splunk-owned 0644 (v1.4.0 — noted in the log line about the override).

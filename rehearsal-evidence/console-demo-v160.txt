@@ -1,0 +1,7 @@
+v1.6.0 clicktest console (p1 UI, Playwright headless, 2026-12-22):
+CM Setup / CM Proof / Replication / Overview / audit search — 0 app errors, 0 warnings.
+Only console error: Splunk-internal RecentlyViewedKO KV-store 503 (servicesNS/admin/system/storage/collections/data/RecentlyViewedKO)
+— lab KV store settling after restart; reproduces on the UNTOUCHED Overview view too, not app code.
+Flow evidence: GET status 200 via __raw proxy (after web.conf expose fix), POST save -> masked admin@172.20.20.91:8089,
+password field emptied, CM_CREDS_SAVED audit indexed; poller 598 buckets/7 indexes -> CM Proof live panel + Replication view filled;
+DELETE clear -> zero-credential status, CM_CREDS_CLEARED audit, poller quiet-exit rc=0 no writes.
