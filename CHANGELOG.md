@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.5.5 — 2026-12-22
+
+### Fixed (customer incident 2026-12-22, bn747t, Splunk 9.4.17, /u01/splunk)
+- **Dead-button handler-binding class of bug** (Start Migration view JS):
+  `init()` bound the probe/session click handlers LAST — after an unguarded
+  `cta.disabled = true` deref of `#br-start-cta` and after dispatch code that
+  can throw. Any throw/missing element before step 4 killed ALL handler
+  binding silently (dead "Test ingestion now" button, clean console). Now
+  every click handler (`#br-start-cta`, `#br-session-start`,
+  `#br-session-verify`, `#br-probe-run`) binds FIRST, each null-guarded; the
+  candidate-list dispatch runs LAST and any failure renders an honest fail
+  message into `#br-start-list` (guarded) without preventing handler binding.
+  Every `querySelector` deref in `init()` is guarded.
+- **`ready()` no longer dies silently**: when the 150-poll budget expires
+  without `#br-start`, it writes a visible fail status into `#br-start-status`
+  if present ("view markup never materialized — use the SPL fallback anchor
+  on this page"), else `console.warn`.
+- **Probe exit-path audit**: every `probeRun`/`confirmIngestion` exit reenables
+  the button and clears `probeBusy`; the missing class — a synchronous throw
+  out of `postJob` leaving `probeBusy` stuck — is now caught in both. Timings
+  (30 s postJob timeout, ~240 s confirm window) and verdict semantics unchanged.
+
+### Added
+- **`monitor_runtime` preflight row** (brprobe): filesystem-only, zero-credential
+  staleness heuristic — `local/inputs.conf` mtime vs splunkd's last start
+  (`var/run/splunk/splunkd.pid` mtime; fallback `var/run/splunk` dir mtime,
+  labelled approximate; neither stat-able → NOTE with reason). Conf newer than
+  start → WARN ("restart splunkd and re-run this probe"): the self-heal fixes
+  the conf ON DISK but the RUNNING splunkd keeps the stale packaged monitor
+  stanza until restart — the incident showed green btool checks over an empty
+  index. Older/equal → OK; conf absent (default-path host) → OK ("packaged
+  stanza in use"). Non-fatal: never blocks the probe line write.
+- **`script_exec` preflight row** (brprobe): mirrors brstart's exact
+  `os.access(X_OK)` gate on `bin/bucket_roller.sh`. Customer finding: a zip
+  extracted on Windows flattens unix mode bits → script lands 0644 → brstart
+  refuses "migration script not found or not executable" while brprobe stayed
+  green (it invokes `bash SCRIPT` explicitly). Missing/non-exec → WARN naming
+  the `chmod 755 <app>/bin/*.sh` fix; non-fatal. README install section carries
+  the same mode-bit note.
+- Version bump 1.5.4 → 1.5.5 everywhere it pins the current version: app.conf
+  [launcher], bin/bucket_roller.sh VERSION= + header, all bin/*.py VERSION
+  consts + headers, all six view footers, README --version line.
+
 ## 1.5.4 — 2026-12-22
 
 ### Changed (cosmetic — no logic changes)

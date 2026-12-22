@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""brprobe — v1.5.4 INGESTION PROBE (custom search command).
+"""brprobe — v1.5.5 INGESTION PROBE (custom search command).
 
 WHAT IT DOES: a zero-credential end-to-end SELF-TEST of the audit-ingestion
 path — file -> inputs.conf monitor stanza -> index=bucket_roller -> visible
@@ -29,6 +29,26 @@ check,status,detail — with the exact fix command on FAIL):
                      at the resolved dir — a stale /opt/splunk path while the
                      resolved dir differs is named, with the RELOAD_TRUTH
                      below (verified on the lab, never assumed).
+  (e) monitor_runtime v1.5.5 (customer incident 2026-12-22, bn747t):
+                     filesystem-only staleness heuristic, zero credentials —
+                     local/inputs.conf mtime vs splunkd's last start time
+                     ($SPLUNK_HOME/var/run/splunk/splunkd.pid mtime; fallback:
+                     var/run/splunk dir mtime, labelled approximate; neither
+                     stat-able -> NOTE with reason). conf NEWER than start ->
+                     WARN: the RUNNING splunkd may still hold the stale
+                     packaged monitor stanza even though btool (disk truth)
+                     is green — restart splunkd and re-run this probe.
+                     Older/equal -> OK; conf absent (default-path host) -> OK
+                     ("packaged stanza in use"). Non-fatal: never blocks the
+                     probe line write.
+  (f) script_exec    v1.5.5 (customer incident 2026-12-22, bn747t): the
+                     resolved bin/bucket_roller.sh exists AND is executable
+                     (os.access X_OK — the exact gate brstart enforces). A
+                     zip extracted on Windows flattens unix mode bits to
+                     0644, so brstart refuses "migration script not found or
+                     not executable" while brprobe itself stays green (it
+                     invokes `bash SCRIPT` explicitly). Missing/non-exec ->
+                     WARN with the chmod fix; non-fatal, same posture as (e).
 WRITE         one probe line through the EXACT audit() writer path real runs
               use (same bucket_roller_audit.log, same `epoch|ISO|ACTION|
               index|detail` line format, sourcetype bucket_roller:audit),
@@ -73,7 +93,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.5.4"
+VERSION = "1.5.5"
 
 # Verified truth about whether splunkd picks up a regenerated local/inputs.conf
 # WITHOUT a manual restart — established on the p1 lab (Splunk 9.4.16, gate
@@ -387,6 +407,83 @@ def check_monitor_stanza():
 
 
 # ---------------------------------------------------------------------------
+# check (e): monitor_runtime — local/inputs.conf mtime vs splunkd start time
+# ---------------------------------------------------------------------------
+
+SPLUNKD_PID = os.path.join(_SPLUNK_HOME, "var", "run", "splunk", "splunkd.pid")
+RUN_DIR = os.path.join(_SPLUNK_HOME, "var", "run", "splunk")
+
+
+def check_monitor_runtime():
+    """v1.5.5 (customer incident 2026-12-22, bn747t): the self-heal fixes
+    local/inputs.conf ON DISK, but the RUNNING splunkd keeps the stale
+    packaged monitor stanza until restart (RELOAD_TRUTH) — the probe showed
+    green btool rows over an empty index. Filesystem-only heuristic, zero
+    credentials: compare the conf's mtime against splunkd's last start.
+    splunkd.pid is written at splunkd startup, so its mtime approximates the
+    start; if absent, fall back to the var/run/splunk dir mtime (labelled
+    approximate — it also changes at shutdown); if neither can be statted,
+    report NOTE honestly instead of guessing. WARN is non-fatal: the probe
+    line write is unconditional (same posture as the btool WARN skips)."""
+    if not os.path.isfile(LOCAL_INPUTS):
+        return ("OK", "packaged stanza in use (no local/inputs.conf on this "
+                      "host — resolved dir == packaged default)")
+    try:
+        conf_mtime = os.stat(LOCAL_INPUTS).st_mtime
+    except OSError as exc:
+        return ("NOTE", "local/inputs.conf present but not stat-able (%s) — "
+                        "cannot compare against splunkd's start time"
+                % exc.strerror)
+    start_mtime = None
+    basis = ""
+    try:
+        start_mtime = os.stat(SPLUNKD_PID).st_mtime
+        basis = "splunkd.pid mtime"
+    except OSError:
+        try:
+            start_mtime = os.stat(RUN_DIR).st_mtime
+            basis = ("var/run/splunk dir mtime (approximate — no splunkd.pid)")
+        except OSError:
+            pass
+    if start_mtime is None:
+        return ("NOTE",
+                "local/inputs.conf exists but splunkd's last start time is "
+                "not determinable (no splunkd.pid at %s, no %s dir) — if the "
+                "monitor config was regenerated while splunkd runs, restart "
+                "splunkd and re-run this probe" % (SPLUNKD_PID, RUN_DIR))
+    if conf_mtime > start_mtime:
+        return ("WARN",
+                "local/inputs.conf changed after splunkd started — the "
+                "running monitor config may be stale; restart splunkd and "
+                "re-run this probe (conf mtime > splunkd start; basis: %s)"
+                % basis)
+    return ("OK",
+            "local/inputs.conf predates splunkd's last start (basis: %s) — "
+            "the running splunkd loaded this monitor config" % basis)
+
+
+# ---------------------------------------------------------------------------
+# check (f): script_exec — bin/bucket_roller.sh present AND executable
+# ---------------------------------------------------------------------------
+
+def check_script_exec():
+    """v1.5.5 (customer incident 2026-12-22, bn747t): a zip extracted on
+    Windows flattens unix mode bits — bin/bucket_roller.sh lands 0644 and
+    brstart refuses ("migration script not found or not executable", the
+    os.access X_OK gate in bucket_roller_start.py). brprobe itself stays
+    green because it invokes `bash SCRIPT` explicitly. Mirror brstart's
+    exact gate here so the self-test names the problem BEFORE a run hits
+    it. WARN (non-fatal) — the probe line write is unconditional."""
+    if os.path.isfile(SCRIPT) and os.access(SCRIPT, os.X_OK):
+        return ("OK", "%s is present and executable (brstart's X_OK gate "
+                      "passes)" % SCRIPT)
+    return ("WARN",
+            "bin/bucket_roller.sh is missing or lacks +x (zip extracted on "
+            "Windows flattens mode bits) — run: chmod 755 <app>/bin/*.sh ; "
+            "migration launcher will refuse until fixed")
+
+
+# ---------------------------------------------------------------------------
 # WRITE: one INGEST_PROBE line through the EXACT audit() writer path
 # ---------------------------------------------------------------------------
 
@@ -460,6 +557,20 @@ def main():
     except Exception as exc:
         st, detail = "FAIL", "monitor_stanza check raised: %s" % exc
     rows.append(["monitor_stanza", st, detail])
+
+    # (e) monitor_runtime staleness heuristic (v1.5.5 — non-fatal WARN/NOTE)
+    try:
+        st, detail = check_monitor_runtime()
+    except Exception as exc:
+        st, detail = "FAIL", "monitor_runtime check raised: %s" % exc
+    rows.append(["monitor_runtime", st, detail])
+
+    # (f) script_exec — brstart's X_OK gate, mirrored (v1.5.5 — non-fatal WARN)
+    try:
+        st, detail = check_script_exec()
+    except Exception as exc:
+        st, detail = "FAIL", "script_exec check raised: %s" % exc
+    rows.append(["script_exec", st, detail])
 
     # WRITE the probe line (always attempted; result is the last row)
     try:

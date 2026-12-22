@@ -1,4 +1,11 @@
-/* calaguard · bucket_roller — "Start Migration" view logic (v1.5.0).
+/* calaguard · bucket_roller — "Start Migration" view logic (v1.5.5).
+ *
+ * v1.5.5 (customer incident 2026-12-22, bn747t): init() binds ALL click
+ * handlers FIRST (each null-guarded) before the candidate-list dispatch —
+ * v1.5.4 bound them LAST, after an unguarded #br-start-cta deref, so any
+ * throw/missing element there killed every handler binding silently (dead
+ * "Test ingestion now" button, clean console). ready() now reports an
+ * expired poll budget visibly instead of dying silently.
  *
  * v1.5.0 adds the SESSION MODE flow (zero credentials): step 1 dispatches
  * the brcapture PRE-capture pipeline (| dbinspect ... | brcapture ... |
@@ -78,7 +85,21 @@
          the html panel markup may materialize after this script runs). */
       var el = document.getElementById("br-start");
       if (el) { fn(el); return; }
-      if (tries++ > 150) return; /* markup never appeared: stay honest */
+      if (tries++ > 150) {
+        /* v1.5.5: no silent death — the poll budget expired without the view
+         * wrapper. Say so where the user can see it (if the status node
+         * exists), else warn on the console. */
+        var st = document.getElementById("br-start-status");
+        if (st) {
+          st.className = "br-status br-fail";
+          st.innerHTML = '<span class="br-icon">(x)</span><span>view markup never ' +
+            "materialized — use the SPL fallback anchor on this page</span>";
+        } else if (window.console && window.console.warn) {
+          window.console.warn("bucket_roller: #br-start never materialized after 150 polls — " +
+            "use the SPL fallback anchor on this page");
+        }
+        return;
+      }
       window.setTimeout(poll, 200);
     })();
   }
@@ -145,6 +166,16 @@
       var q = "| brstart indexes=" + (n ? selectedNames(root).join(",") : "");
       fb.href = "/app/search/search?q=" + encodeURIComponent(q);
     }
+  }
+
+  function listFail(root, msg) {
+    /* v1.5.5: honest candidate-list failure — guarded, never throws, never
+     * takes the (already bound) click handlers down with it. */
+    var list = root.querySelector("#br-start-list");
+    if (!list) return;
+    list.innerHTML =
+      '<div class="br-status br-fail"><span class="br-icon">(x)</span>' +
+      "<span>Could not load the candidate list: " + esc(msg) + "</span></div>";
   }
 
   function renderList(root, rows) {
@@ -630,67 +661,77 @@
      * where) or the optimizer drops it. */
     var spl = "search index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE" +
       " | sort - _time | fields action detail _time host sourcetype";
-    postJob(spl, function (j, err) {
-      if (err) {
-        setProbeStatus(root, "warn", "(!)",
-          "Probe line written, but the ingestion confirmation search failed: " + err +
-          " — re-run Test ingestion, or check index=bucket_roller action=INGEST_PROBE manually.");
-        probeBusy = false; reenableProbe(root);
-        return;
-      }
-      jobState(j.sid, function () {
-        restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=100",
-          function (res, rerr) {
-            var rows = (res && res.results) || [];
-            var hit = null;
-            for (var i = 0; i < rows.length; i++) {
-              if ((rows[i].detail || "").indexOf(marker) >= 0) { hit = rows[i]; break; }
-            }
-            if (hit) {
-              setProbeStatus(root, "ok", "(ok)",
-                "Ingestion CONFIRMED in your session — the probe line reached index=bucket_roller. " +
-                "_time=" + (hit._time || "?") + " · host=" + (hit.host || "?") +
-                " · sourcetype=" + (hit.sourcetype || "?") + " · marker=" + marker +
-                ". The audit path (file → monitor stanza → index → search) works on this node.");
+    /* v1.5.5: same exit-path contract as probeRun — a synchronous throw out
+     * of postJob must also clear probeBusy + reenable (all async exits below
+     * already do). Timings/verdicts unchanged. */
+    try {
+      postJob(spl, function (j, err) {
+        if (err) {
+          setProbeStatus(root, "warn", "(!)",
+            "Probe line written, but the ingestion confirmation search failed: " + err +
+            " — re-run Test ingestion, or check index=bucket_roller action=INGEST_PROBE manually.");
+          probeBusy = false; reenableProbe(root);
+          return;
+        }
+        jobState(j.sid, function () {
+          restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=100",
+            function (res, rerr) {
+              var rows = (res && res.results) || [];
+              var hit = null;
+              for (var i = 0; i < rows.length; i++) {
+                if ((rows[i].detail || "").indexOf(marker) >= 0) { hit = rows[i]; break; }
+              }
+              if (hit) {
+                setProbeStatus(root, "ok", "(ok)",
+                  "Ingestion CONFIRMED in your session — the probe line reached index=bucket_roller. " +
+                  "_time=" + (hit._time || "?") + " · host=" + (hit.host || "?") +
+                  " · sourcetype=" + (hit.sourcetype || "?") + " · marker=" + marker +
+                  ". The audit path (file → monitor stanza → index → search) works on this node.");
+                probeBusy = false; reenableProbe(root);
+                return;
+              }
+              if (tries > 0) {
+                window.setTimeout(function () { confirmIngestion(root, marker, tries - 1, hadFails); }, 3000);
+                return;
+              }
+              /* Timeout: written but not visible in ~240s. Two honest branches
+               * (p1 lab truth, Splunk 9.4.16, gates G3/G4): preflight FAILED -> the
+               * monitor config is the suspect (restart forces the reload); all
+               * checks OK -> the config IS right and search VISIBILITY simply
+               * lags ingestion on a sparse/idle index (hot-bucket flush cycling;
+               * lab-observed up to ~300 s) -> wait and re-run. Never a fabricated PASS. */
+              if (hadFails) {
+                setProbeStatus(root, "fail", "(x)",
+                  "Ingestion NOT confirmed within ~240s — the probe line was written to the audit log " +
+                  "but has not appeared in index=bucket_roller yet, and a preflight row above is FAIL. " +
+                  "Fix the failing check first (its detail names the exact command); if the config is " +
+                  "now correct, note that a running splunkd does NOT pick up regenerated monitor " +
+                  "stanzas — restart splunkd to force the reload, then re-run Test ingestion.");
+              } else {
+                setProbeStatus(root, "fail", "(x)",
+                  "Ingestion NOT confirmed within ~240s — the probe line was written and EVERY preflight " +
+                  "check is OK, so the monitor config is right. On a sparse/idle index, search " +
+                  "visibility can lag ingestion by a couple of minutes (hot-bucket flush cycling; " +
+                  "lab-observed up to ~300 s on the idle p1 node): wait " +
+                  "another ~60 s and " +
+                  "re-run Test ingestion. If it still fails, check index=bucket_roller " +
+                  "sourcetype=bucket_roller:audit action=INGEST_PROBE manually.");
+              }
               probeBusy = false; reenableProbe(root);
-              return;
-            }
-            if (tries > 0) {
-              window.setTimeout(function () { confirmIngestion(root, marker, tries - 1, hadFails); }, 3000);
-              return;
-            }
-            /* Timeout: written but not visible in ~240s. Two honest branches
-             * (p1 lab truth, Splunk 9.4.16, gates G3/G4): preflight FAILED -> the
-             * monitor config is the suspect (restart forces the reload); all
-             * checks OK -> the config IS right and search VISIBILITY simply
-             * lags ingestion on a sparse/idle index (hot-bucket flush cycling;
-             * lab-observed up to ~300 s) -> wait and re-run. Never a fabricated PASS. */
-            if (hadFails) {
-              setProbeStatus(root, "fail", "(x)",
-                "Ingestion NOT confirmed within ~240s — the probe line was written to the audit log " +
-                "but has not appeared in index=bucket_roller yet, and a preflight row above is FAIL. " +
-                "Fix the failing check first (its detail names the exact command); if the config is " +
-                "now correct, note that a running splunkd does NOT pick up regenerated monitor " +
-                "stanzas — restart splunkd to force the reload, then re-run Test ingestion.");
-            } else {
-              setProbeStatus(root, "fail", "(x)",
-                "Ingestion NOT confirmed within ~240s — the probe line was written and EVERY preflight " +
-                "check is OK, so the monitor config is right. On a sparse/idle index, search " +
-                "visibility can lag ingestion by a couple of minutes (hot-bucket flush cycling; " +
-                "lab-observed up to ~300 s on the idle p1 node): wait " +
-                "another ~60 s and " +
-                "re-run Test ingestion. If it still fails, check index=bucket_roller " +
-                "sourcetype=bucket_roller:audit action=INGEST_PROBE manually.");
-            }
-            probeBusy = false; reenableProbe(root);
-          });
-      }, function (err2) {
-        setProbeStatus(root, "warn", "(!)",
-          "Probe line written; ingestion confirmation job problem: " + err2 +
-          " — check index=bucket_roller action=INGEST_PROBE manually.");
-        probeBusy = false; reenableProbe(root);
+            });
+        }, function (err2) {
+          setProbeStatus(root, "warn", "(!)",
+            "Probe line written; ingestion confirmation job problem: " + err2 +
+            " — check index=bucket_roller action=INGEST_PROBE manually.");
+          probeBusy = false; reenableProbe(root);
+        });
       });
-    });
+    } catch (e) {
+      setProbeStatus(root, "warn", "(!)",
+        "Probe line written; ingestion confirmation dispatch raised: " + String(e && e.message || e) +
+        " — check index=bucket_roller action=INGEST_PROBE manually.");
+      probeBusy = false; reenableProbe(root);
+    }
   }
 
   function probeRun(root) {
@@ -701,135 +742,146 @@
     setProbeStatus(root, "info", "(i)", "Running ingestion preflight + writing a probe line…");
     var box = root.querySelector("#br-probe-results");
     if (box) { box.style.display = "none"; box.innerHTML = ""; }
-    postJob("| brprobe", function (j, err) {
-      if (err) {
-        setProbeStatus(root, "fail", "(x)", "brprobe dispatch failed: " + err);
-        probeBusy = false; reenableProbe(root);
-        return;
-      }
-      jobState(j.sid, function () {
-        restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=50",
-          function (res, rerr) {
-            if (rerr) {
-              setProbeStatus(root, "fail", "(x)", "brprobe results unavailable: " + rerr);
-              probeBusy = false; reenableProbe(root);
-              return;
-            }
-            var rows = (res && res.results) || [];
-            renderProbeRows(root, rows);
-            if (!rows.length) {
-              setProbeStatus(root, "warn", "(!)", "brprobe returned no rows — check the search job.");
-              probeBusy = false; reenableProbe(root);
-              return;
-            }
-            var fails = preflightFailNames(rows);
-            var marker = extractMarker(rows);
-            if (!marker) {
-              /* The probe line was NOT written (probe_write failed or absent):
-               * nothing to confirm. Name the failing check(s) + fix. */
-              setProbeStatus(root, fails.length ? "fail" : "warn",
-                fails.length ? "(x)" : "(!)",
-                (fails.length ? "Preflight FAIL on " + fails.join(", ") + " — " : "brprobe did not write a probe line — ") +
-                "see the rows above for the exact fix command(s); re-run after fixing.");
-              probeBusy = false; reenableProbe(root);
-              return;
-            }
-            if (fails.length) {
-              setProbeStatus(root, "info", "(i)",
-                "Preflight FAIL on " + fails.join(", ") + " (see rows) — probe line written; " +
-                "confirming ingestion anyway…");
-            } else {
-              setProbeStatus(root, "info", "(i)",
-                "Preflight OK — probe line written; confirming it reached index=bucket_roller in " +
-                "your session (~240s)…");
-            }
-            confirmIngestion(root, marker, 80, fails.length > 0);  /* ~240s bounded (80 x 3s) */
-          });
-      }, function (err2) {
-        setProbeStatus(root, "fail", "(x)", "brprobe job problem: " + err2);
-        probeBusy = false; reenableProbe(root);
-      }, function (st) {
-        /* v1.5.2 (lab incident 2026-12-21, p1): the node's search queue can be
-           deadlocked (base_max_searches slots exhausted by zombie QUEUED/PARSING
-           jobs) — the probe job then parks in QUEUED and silent polling read as
-           "the button does nothing". Surface the state on transitions. */
-        if (st === "QUEUED" || st === "PARSING") {
-          setProbeStatus(root, "warn", "(!)",
-            "search job dispatched but " + st + " behind other searches" +
-            " (dispatchState=" + st + ") — node may cap concurrent searches;" +
-            " close extra bucket_roller tabs");
+    /* v1.5.5 (customer incident 2026-12-22, bn747t): EVERY exit path must
+     * clear probeBusy + reenable the button. All async exits below already
+     * do; the missing class was a SYNCHRONOUS throw out of postJob (e.g. a
+     * browser without URLSearchParams) — it left probeBusy stuck true and
+     * the button disabled forever, reading as a dead button, clean console. */
+    try {
+      postJob("| brprobe", function (j, err) {
+        if (err) {
+          setProbeStatus(root, "fail", "(x)", "brprobe dispatch failed: " + err);
+          probeBusy = false; reenableProbe(root);
+          return;
         }
+        jobState(j.sid, function () {
+          restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=50",
+            function (res, rerr) {
+              if (rerr) {
+                setProbeStatus(root, "fail", "(x)", "brprobe results unavailable: " + rerr);
+                probeBusy = false; reenableProbe(root);
+                return;
+              }
+              var rows = (res && res.results) || [];
+              renderProbeRows(root, rows);
+              if (!rows.length) {
+                setProbeStatus(root, "warn", "(!)", "brprobe returned no rows — check the search job.");
+                probeBusy = false; reenableProbe(root);
+                return;
+              }
+              var fails = preflightFailNames(rows);
+              var marker = extractMarker(rows);
+              if (!marker) {
+                /* The probe line was NOT written (probe_write failed or absent):
+                 * nothing to confirm. Name the failing check(s) + fix. */
+                setProbeStatus(root, fails.length ? "fail" : "warn",
+                  fails.length ? "(x)" : "(!)",
+                  (fails.length ? "Preflight FAIL on " + fails.join(", ") + " — " : "brprobe did not write a probe line — ") +
+                  "see the rows above for the exact fix command(s); re-run after fixing.");
+                probeBusy = false; reenableProbe(root);
+                return;
+              }
+              if (fails.length) {
+                setProbeStatus(root, "info", "(i)",
+                  "Preflight FAIL on " + fails.join(", ") + " (see rows) — probe line written; " +
+                  "confirming ingestion anyway…");
+              } else {
+                setProbeStatus(root, "info", "(i)",
+                  "Preflight OK — probe line written; confirming it reached index=bucket_roller in " +
+                  "your session (~240s)…");
+              }
+              confirmIngestion(root, marker, 80, fails.length > 0);  /* ~240s bounded (80 x 3s) */
+            });
+        }, function (err2) {
+          setProbeStatus(root, "fail", "(x)", "brprobe job problem: " + err2);
+          probeBusy = false; reenableProbe(root);
+        }, function (st) {
+          /* v1.5.2 (lab incident 2026-12-21, p1): the node's search queue can be
+             deadlocked (base_max_searches slots exhausted by zombie QUEUED/PARSING
+             jobs) — the probe job then parks in QUEUED and silent polling read as
+             "the button does nothing". Surface the state on transitions. */
+          if (st === "QUEUED" || st === "PARSING") {
+            setProbeStatus(root, "warn", "(!)",
+              "search job dispatched but " + st + " behind other searches" +
+              " (dispatchState=" + st + ") — node may cap concurrent searches;" +
+              " close extra bucket_roller tabs");
+          }
+        });
       });
-    });
+    } catch (e) {
+      setProbeStatus(root, "fail", "(x)", "brprobe dispatch raised: " + String(e && e.message || e));
+      probeBusy = false; reenableProbe(root);
+    }
   }
 
   function init(root) {
-    /* 1) load the candidate list */
-    setStatus(root, "info", "(i)", "Loading migration candidates from dbinspect...");
-    postJob(DBINSPECT_SPL, function (j, err) {
-      if (err) {
-        root.querySelector("#br-start-list").innerHTML =
-          '<div class="br-status br-fail"><span class="br-icon">(x)</span>' +
-          "<span>Could not load the candidate list: " + esc(err) + "</span></div>";
-        return;
-      }
-      jobState(j.sid, function () {
-        restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=500",
-          function (res, rerr) {
-            if (rerr) {
-              root.querySelector("#br-start-list").innerHTML =
-                '<div class="br-status br-fail"><span class="br-icon">(x)</span>' +
-                "<span>Could not load the candidate list: " + esc(rerr) + "</span></div>";
-              return;
-            }
-            renderList(root, (res && res.results) || []);
-            setStatus(root, "info", "(i)", "Pick the indexes to migrate, then start. " +
-              "The run stops Splunk mid-way and survives the restart by design.");
-          });
-      }, function (err) {
-        root.querySelector("#br-start-list").innerHTML =
-          '<div class="br-status br-fail"><span class="br-icon">(x)</span>' +
-          "<span>Could not load the candidate list: " + esc(err) + "</span></div>";
-      });
-    });
+    /* v1.5.5 (customer incident 2026-12-22, bn747t): bind ALL click handlers
+     * FIRST, each null-guarded. v1.5.4 bound them LAST — after an unguarded
+     * `cta.disabled = true` deref of #br-start-cta and after dispatch code
+     * that can throw — so any throw/missing element before step 4 killed
+     * every handler binding silently (dead "Test ingestion now" button,
+     * clean console). The candidate list now loads AFTER binding and may
+     * fail honestly without preventing any handler binding. */
 
-    /* 2) the ONE red CTA: dispatch | brstart indexes=<csv> */
+    /* 1) the ONE red CTA: dispatch | brstart indexes=<csv> */
     var cta = root.querySelector("#br-start-cta");
-    cta.disabled = true;
-    cta.addEventListener("click", function () {
-      var names = selectedNames(root);
-      if (!names.length) {
-        setStatus(root, "warn", "(!)", "Select at least one index first.");
-        return;
-      }
+    if (cta) {
       cta.disabled = true;
-      setStatus(root, "info", "(i)", "Dispatching | brstart indexes=" + names.join(",") + " ...");
-      postJob("| brstart indexes=" + names.join(","), function (j, err) {
-        if (err) {
-          setStatus(root, "fail", "(x)", "Dispatch failed: " + err);
-          cta.disabled = false;
+      cta.addEventListener("click", function () {
+        var names = selectedNames(root);
+        if (!names.length) {
+          setStatus(root, "warn", "(!)", "Select at least one index first.");
           return;
         }
-        showJobStatus(root, j.sid);
-        /* keep the button busy until the job reports back */
-        window.setTimeout(function () { cta.disabled = selectedNames(root).length === 0; }, 15000);
+        cta.disabled = true;
+        setStatus(root, "info", "(i)", "Dispatching | brstart indexes=" + names.join(",") + " ...");
+        postJob("| brstart indexes=" + names.join(","), function (j, err) {
+          if (err) {
+            setStatus(root, "fail", "(x)", "Dispatch failed: " + err);
+            cta.disabled = false;
+            return;
+          }
+          showJobStatus(root, j.sid);
+          /* keep the button busy until the job reports back */
+          window.setTimeout(function () { cta.disabled = selectedNames(root).length === 0; }, 15000);
+        });
       });
-    });
+    }
 
-    /* 3) v1.5.0 session-mode buttons (same selection; aubergine interface
+    /* 2) v1.5.0 session-mode buttons (same selection; aubergine interface
      *    actions — the red CTA above stays the view's ONE accent). */
     var scta = root.querySelector("#br-session-start");
     if (scta) scta.addEventListener("click", function () { sessionStart(root); });
     var vcta = root.querySelector("#br-session-verify");
     if (vcta) vcta.addEventListener("click", function () { sessionVerify(root); });
 
-    /* 4) v1.5.0 ingestion self-test (aubergine interface button; NOT tied to
+    /* 3) v1.5.0 ingestion self-test (aubergine interface button; NOT tied to
      *    the index selection — the probe takes no arguments and proves the
      *    audit-ingestion path for the whole node). */
     var pcta = root.querySelector("#br-probe-run");
     if (pcta) pcta.addEventListener("click", function () { probeRun(root); });
 
-    updateSummary(root);
+    updateSummary(root);   /* every deref inside is null-guarded */
+
+    /* 4) load the candidate list LAST — any failure renders an honest fail
+     *    message into #br-start-list (guarded) and never unbinds the above. */
+    setStatus(root, "info", "(i)", "Loading migration candidates from dbinspect...");
+    try {
+      postJob(DBINSPECT_SPL, function (j, err) {
+        if (err) { listFail(root, err); return; }
+        jobState(j.sid, function () {
+          restGet(JOBS + "/" + encodeURIComponent(j.sid) + "/results?output_mode=json&count=500",
+            function (res, rerr) {
+              if (rerr) { listFail(root, rerr); return; }
+              renderList(root, (res && res.results) || []);
+              setStatus(root, "info", "(i)", "Pick the indexes to migrate, then start. " +
+                "The run stops Splunk mid-way and survives the restart by design.");
+            });
+        }, function (err2) { listFail(root, err2); });
+      });
+    } catch (e) {
+      listFail(root, String(e && e.message || e));
+    }
   }
 
   ready(function (root) { init(root); });

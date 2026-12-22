@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""brverify — v1.5.4 SESSION-MODE POST verify (custom search command).
+"""brverify — v1.5.5 SESSION-MODE POST verify (custom search command).
 
 WHAT IT DOES: consumes the POST dbinspect rows of a search pipeline (the
 same shape brcapture consumes), AUTO-DISCOVERS the latest INCOMPLETE
@@ -63,7 +63,7 @@ import re
 import sys
 import time
 
-VERSION = "1.5.4"
+VERSION = "1.5.5"
 
 # Discovery regex for the run-file header — must stay in lockstep with
 # bucket_roller_capture.py's write_run_file() and bucket_roller.sh's

@@ -66,6 +66,13 @@ cp -a bucket_roller /opt/splunk/etc/apps/
 chown -R splunk:splunk /opt/splunk/etc/apps/bucket_roller   # if copied as root
 ```
 
+**Mode bits (v1.5.5).** If you extracted the zip on Windows (or a macOS GUI
+unarchiver) or copied files without mode preservation, the executable bit is
+lost — run `chmod 755 $SPLUNK_HOME/etc/apps/bucket_roller/bin/*.sh` before the
+first run. `brstart` refuses non-executable scripts by design ("migration
+script not found or not executable"); the ingestion self-test's `script_exec`
+preflight row names this case.
+
 Restart Splunk (or trigger an app reload, e.g.
 `POST /services/apps/local/bucket_roller/_reload` on the instance's management
 port) so the monitor inputs and the `[bucket_roller]` index stanza take effect.
@@ -490,7 +497,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mod
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
 ./bucket_roller/bin/bucket_roller.sh --session --yes --indexes web   # v1.5.0 session mode: rename-only half, zero credentials
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.5.4
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.5.5
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 
