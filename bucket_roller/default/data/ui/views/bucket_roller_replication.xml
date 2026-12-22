@@ -1,6 +1,6 @@
 <form version="1.1" label="bucket_roller — Replication">
   <label>bucket_roller — Replication</label>
-  <description>Replication proof: every GUID bucket checked against the cluster manager via dbinspect — present on at least two indexers? (bucket_roller:replication events in index=bucket_roller).</description>
+  <description>Replication proof: the buckets of this node's migration runs checked against the cluster manager — present on at least two indexers? (bucket_roller:replication events in index=bucket_roller). v1.6.3: the automatic poller's proof covers the FROZEN PRE bucket set of the session run files on this node — new buckets from ongoing ingestion are excluded by construction, so done=100% settles; full-cluster census: CM Proof paste-queries or br_scope=all.</description>
 
   <!--
     RUN BOUNDARY (v1.3.2 fix): rows with _time >= (epoch of the most recent
@@ -129,10 +129,10 @@
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the NEWEST proof evidence across sources — the window anchors on the latest proof header (shell run or automatic CM poll) and the audit RUN boundary, whichever is newer, so an older shell PENDING can never mask newer poller verdicts. Each automatic poll writes a CM_POLL audit line (ok/fail + counts) as its provenance.</div>
+          <div class="br-muted">Frozen set: the automatic CM proof covers the buckets captured at PRE by this node's session run(s) — new buckets from ongoing ingestion are not part of this proof (full-cluster census: the CM Proof paste-queries, or br_scope=all on the poller stanza). A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran (or no-migration-scope: no session PRE capture on this node yet). Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the NEWEST proof evidence across sources — the window anchors on the latest proof header (shell run or automatic CM poll) and the audit RUN boundary, whichever is newer, so an older shell PENDING can never mask newer poller verdicts. Each automatic poll writes a CM_POLL audit line (ok/fail + counts) as its provenance.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.2 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.3 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

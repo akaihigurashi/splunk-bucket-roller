@@ -1,5 +1,111 @@
 # Changelog
 
+## 1.6.3 — 2026-12-22
+
+### Fixed (CRITICAL — live customer multi-index session run: one index entirely absent from proofs/logs)
+- **Root cause: silent input truncation.** `commands.conf` `[brcapture]`/`[brverify]`
+  carried `maxinputs = 5000` (v1.5.0–v1.6.2). splunkd truncates the dbinspect
+  pipeline SILENTLY at the cap: the first index consumed the whole budget, the
+  trailing index contributed ZERO PRE rows — yet the rename half is
+  filesystem-per-index, so the truncated index WAS renamed while its parity
+  proofs were absent and the PASS verdict covered only the captured subset.
+  **Fix: `maxinputs = 0` (unlimited)** for both commands; the cap history +
+  memory note (rows are small TSV lines) are documented in the conf header.
+  Lab reproduction + fix proof on p1 at /u01 (evidence 144+).
+- **Zero-contribution guard (capture).** `brcapture` knows the requested
+  indexes from argv; any requested index that contributed 0 rows emits a WARN
+  row (same column contract, phase=WARN) + a `SESSION_CAPTURE_WARN` audit line
+  ("index <name> contributed 0 PRE rows (empty index or input truncation)"),
+  and the run-file header records `captured_indexes=<the indexes that actually
+  contributed rows>` — a partial capture is never silent.
+- **Partial-capture FAIL (verify).** `brverify`: if the PRE run file's
+  requested indexes (header `indexes=`) include an index with ZERO PRE rows,
+  the verdict is **FAIL with reason partial-capture** (per-index PARITY line,
+  a verdict=FAIL detail row, `SESSION_VERIFY … partial_capture=<csv>`,
+  PARITY TOTAL FAIL) — never PASS on a captured subset. The Start Migration
+  verdict line surfaces the reason. `bucket_roller.sh --session` warns +
+  audits `SESSION_CAPTURE_WARN` at rename time for zero-PRE-row requested
+  indexes (early warning before the restart).
+
+### Added (owner order post-incident: "only allow the migration of ONE index at a time")
+- **Single-index enforcement, UI + server.** Start Migration candidates are
+  SINGLE-select (radio inputs `name=br-idx` — selecting a second index MOVES
+  the selection); `selectedNames()` can never return >1; summary "1 index
+  selected — one index per run by design". SERVER-side guards (the UI is not
+  the trust boundary): `brstart mode=session` and `brcapture` REFUSE
+  multi-index argv ("one index per run by design since v1.6.3 — run indexes
+  sequentially"). `mode=full` (the v1.4.0 CLI path) is UNCHANGED
+  (additive-only). README per-index guidance updated from recommendation to
+  enforcement; staged runs by volume remain the practice.
+
+### Fixed (owner live reports: Replication flooded with ALL cluster indexes; counter never settles)
+- **Frozen-set proof scoping.** The CM poller's proof scope is now the EXACT
+  per-bucket PRE set of this node's session run files (completed +
+  incomplete), deduped by bucket identity (creationTime+localId), FROZEN at
+  capture time. CM census titles are matched via the run rows' dirName
+  generation, a (creationTime, localId) fallback, OR the bare-localId title
+  shape `index~localId~GUID` (the LIVE Splunk 9.4.16 lab truth — every
+  cluster/master/buckets title on p1 uses it); per-bucket verdict rows +
+  counter totals/replicated/pct are computed ONLY over that set — new buckets
+  from ongoing ingestion are excluded BY CONSTRUCTION (done=100% settles),
+  internal indexes unless present in the set. Multiple runs: union, deduped;
+  status + counter name the covered run_ids (`# runs:` line). Empty set =
+  named state **no-migration-scope** (status + counter marker + PENDING
+  replication file), never a whole-cluster dump.
+- **Live meter separated.** `br_scope = migrated|all` on the poller's inputs
+  stanza (default `migrated`); `all` ADDITIONALLY writes
+  `bucket_roller_cm_counter_all.tsv` (new sourcetype
+  `bucket_roller:cm_counter_all`, props/monitor wiring) rendered in CM Proof
+  under **"Live cluster census (not a migration proof)"** — the proof panels
+  never mix it in. Paste queries remain the full-cluster path. Muted scope
+  lines in CM Proof + Replication state the frozen-set contract.
+
+### Fixed (cache-bust — root cause of the customer's dead Setup buttons / dead probe button)
+- **Version-suffixed script filenames on every view-root `script=`** (Start
+  Migration, CM Proof, CM Setup): `bucket_roller_<view>-1.6.3.js` — the
+  browser URL is unique per app version (bumped with every release), so a
+  stale cached JS can never run against new markup. PROOF-GATED: query
+  strings (`?v=<version>`) were the first choice, but Splunk 9.4 silently
+  REJECTS them on `script=` (the asset is dropped, no console error —
+  lab-proven on p1 at /u01 with a plain-filename control; evidence
+  143-cache-bust-proof.txt). The filename suffix is the proven alternative.
+- **Status-watch honesty.** CM Proof / CM Setup poll watches render EVERY
+  terminal state (ok+counts incl. frozen-set run_ids / warn+reason /
+  fail+reason / no-migration-scope / honest timeout "still running — status
+  updates"); a failing status read is surfaced, never silent "polling".
+  CM Setup binds Test connection / Poll CM now (and Save/Clear) handlers
+  UNCONDITIONALLY at init, each null-guarded (no early return can skip a
+  binding); one null-guarded busy-toggle replaces every direct deref.
+
+### Fixed (u01-move findings: false monitor-staleness WARNs + the packaged-/opt trap class)
+- **`$SPLUNK_HOME` monitor paths (PROOF-GATED, verdict YES).** Lab proof on p1
+  at /u01 (Splunk 9.4.16, evidence 142-path-expansion-proof.txt): a literal
+  `[monitor://$SPLUNK_HOME/var/log/.../x.log]` stanza ingested from the
+  EXPANDED path with NO restart, no stray literal dir. `default/inputs.conf`
+  now monitors `$SPLUNK_HOME` paths — the packaged-/opt trap class on custom
+  homes is gone; self-heal regeneration remains ONLY for
+  `BUCKET_ROLLER_LOG_DIR` overrides. Stray `/opt/splunk` dirs on non-default
+  homes are pre-v1.6.3 packaged-stanza artifacts (harmless; README + probe
+  row detail explain them).
+- **Idempotent self-heal.** `write_inputs_override` (shared by runs AND the
+  probe) SKIPS the write when the generated content is byte-identical
+  (mtime preserved) — pre-v1.6.3 every probe run rewrote the file, producing
+  a false `monitor_runtime` WARN after every restart.
+- **monitor_runtime content-hash tolerance.** The mtime-vs-splunkd-start
+  heuristic stays, but a successful verification records the conf's sha256
+  in `var/lib/bucket-roller/inputs_verified.json`; a later mtime-only change
+  with identical content is OK (basis documented in the row detail), not WARN.
+  Probe `monitor_stanza` accepts the literal `$SPLUNK_HOME` btool stanza form.
+
+### Version
+- 1.6.2 → 1.6.3 everywhere current (app.conf, sh header+VERSION, 6 py,
+  7 view footers, README header + --version). br-m4: pins → 1.6.3, NEW
+  t12-truncation.sh (zero-row WARN, partial-capture FAIL, unlimited-cap pin,
+  cache-bust filename pins, single-select pins, frozen-scope assertions incl.
+  new-bucket exclusion / multi-run union dedup / empty-set state / br_scope=all
+  separation, idempotent-write + hash-marker pins), t7 multi-index refusal
+  assertions, t10 status-watch/scoping extensions; rerun-all green.
+
 ## 1.6.2 — 2026-12-22
 
 ### Added (owner complaints 2026-12-22, live: "I can add credentials but you don't even tell me if connection succeeded" · "pending — cluster manager not configured" while a credential WAS stored · "no automatic poll yet" ambiguity · "i want a poll cm now button")

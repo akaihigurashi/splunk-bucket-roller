@@ -1,0 +1,52 @@
+# 142 — PROOF: Splunk 9.4.16 expands $SPLUNK_HOME in monitor:// paths (p1 /u01, 2026-12-22)
+
+Gate for v1.6.3 inputs.conf design (task item: PROOF-GATED path expansion).
+Node: p1 172.20.20.92, SPLUNK_HOME=/u01/splunk (post u01-move, REPORT.md gate passed).
+Method: REST-created monitor stanza with a LITERAL $SPLUNK_HOME path, no splunkd restart.
+
+## Transcript (verbatim, ssh mgmt.akai -> splunk@172.20.20.92)
+
+== 1. create probe dir + file with unique marker ==
+marker=brpathprobe-1797942499
+(file: /u01/splunk/var/log/br-path-probe/x.log, one INFO line carrying the marker)
+
+== 2. POST monitor stanza with LITERAL $SPLUNK_HOME path (REST, no restart) ==
+POST https://localhost:8089/services/data/inputs/monitor
+  name=$SPLUNK_HOME/var/log/br-path-probe/x.log index=bucket_roller
+  sourcetype=bucket_roller:log disabled=false
+http=201
+
+== 3. where did the stanza land ==
+/u01/splunk/etc/apps/search/local/inputs.conf:1:[monitor://$SPLUNK_HOME/var/log/br-path-probe/x.log]
+
+== 4. effective monitor list (raw endpoint) — expanded or literal? ==
+NAME: $SPLUNK_HOME/var/log/br-path-probe/x.log
+ID: https://localhost:8089/servicesNS/nobody/search/data/inputs/monitor/%24SPLUNK_HOME%252Fvar%252Flog%252Fbr-path-probe%252Fx.log
+(stanza name stays literal in the conf/API; the WATCHED path is expanded — see 6)
+
+== 5. stray literal dir? ==
+(none — no '$SPLUNK_HOME' directory created anywhere, find / -maxdepth 3 empty)
+
+== 6. ingestion check (search as admin, all-time) ==
+dispatchState=DONE
+RESULTS: 1
+[2026-12-22 12:28:19] [INFO] brpathprobe-1797942499 expansion-test-line | source= /u01/splunk/var/log/br-path-probe/x.log
+
+## VERDICT: YES — monitor:// $SPLUNK_HOME paths ARE expanded by splunkd 9.4.16.
+The event's `source` is the EXPANDED /u01/splunk path; ingestion happened
+without any restart after the conf load (REST _new + immediate tail).
+
+## Cleanup (same session)
+DELETE .../servicesNS/nobody/search/data/inputs/monitor/%24SPLUNK_HOME%252Fvar%252Flog%252Fbr-path-probe%252Fx.log -> http=200
+stanza gone from apps/search/local/inputs.conf (grep count 0); probe dir removed.
+Residue (documented, non-deletable without lab config changes): ONE ingested
+brpathprobe-1797942499 event in index=bucket_roller.
+
+## Consequence shipped in v1.6.3
+default/inputs.conf monitors switch to $SPLUNK_HOME paths (kills the
+packaged-/opt trap class on /u01 and any custom home); self-heal
+local/inputs.conf regeneration remains ONLY for BUCKET_ROLLER_LOG_DIR
+overrides (resolved dir != $SPLUNK_HOME/var/log/bucket_roller).
+Stray /opt/splunk/var/log/bucket_roller dirs on non-default homes are
+artifacts of the OLD packaged /opt stanzas (auto-created by splunkd's
+monitor input) — harmless; noted in README + probe row detail.

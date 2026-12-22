@@ -1,0 +1,53 @@
+# 144 — TRUNCATION REPRODUCTION (p1 /u01, OLD v1.6.2 + maxinputs=50 local override, 2026-12-22)
+
+Owner incident: multi-index session run, one index entirely absent from proofs/logs.
+Method: local/commands.conf override maxinputs=50 for brcapture/brverify; two-index
+capture indexes=bucket_roller,br_fixtures (dbinspect: bucket_roller=88 rows, br_fixtures=35).
+
+## Phase 1 transcript
+== 0. baseline: app version + home ==
+version = 1.6.2
+SPLUNK_HOME(launch)=SPLUNK_HOME=/u01/splunk
+== 1. dbinspect row counts (the pipeline input size) ==
+dbinspect index=bucket_roller rows=88
+dbinspect index=br_fixtures rows=35
+== 2. LOCAL commands.conf override: maxinputs=50 (the incident cap, scaled) ==
+== 3. restart splunkd to load the override ==
+The Splunk web interface is at http://splunk-p1:8000
+
+== 4. two-index capture: indexes=bucket_roller,br_fixtures (first exceeds 50 rows) ==
+capture dispatchState=DONE
+== 5. THE TRUNCATION EVIDENCE: run file per-index row counts ==
+# bucket_roller session run v1.6.2 run_id=run_repro163 phase=PRE indexes=bucket_roller created=2026-12-22T13:32:31+00:00
+rows[bucket_roller]=50
+total data rows: 50  (cap=50)
+br_fixtures rows: 0  <- THE DROPPED INDEX
+== 6. old brverify: POST pipeline (no rename needed to expose the verdict gap) ==
+verify dispatchState=DONE
+verdict-row indexes: []
+rows: 0
+== 7. old SESSION_VERIFY + PARITY TOTAL audit lines (the silent PASS) ==
+1797878594|2026-12-21T18:43:14+00:00|SESSION_VERIFY|-|run_id=run_20261221T183123956Z indexes=br_fixtures scoped=3 matched=3 mismatched=0 missing=0 note=0 verdict=PASS path=/opt/splunk/var/lib/bucket-roller/runs/run_20261221T183123956Z.tsv
+1797946354|2026-12-22T13:32:34+00:00|PARITY TOTAL|TOTAL|PRE=0 POST=0 PASS
+1797946354|2026-12-22T13:32:34+00:00|SESSION_VERIFY|-|run_id=run_repro163 indexes= scoped=0 matched=0 mismatched=0 missing=0 note=0 verdict=PASS path=/u01/splunk/var/lib/bucket-roller/runs/run_repro163.tsv
+== PHASE1 DONE ==
+
+## Phase 1b transcript (QUOTED csv — exact incident shape: header requests BOTH indexes)
+== 4b. two-index capture with QUOTED csv (exact incident shape) ==
+capture dispatchState=DONE
+# bucket_roller session run v1.6.2 run_id=run_repro163b phase=PRE indexes=bucket_roller,br_fixtures created=2026-12-22T13:33:11+00:00
+rows[bucket_roller]=50
+br_fixtures rows: 0  <- REQUESTED BUT DROPPED
+== 6b. old brverify on the partial run ==
+verify dispatchState=DONE
+1797946395|2026-12-22T13:33:15+00:00|PARITY TOTAL|TOTAL|PRE=0 POST=0 PASS
+1797946395|2026-12-22T13:33:15+00:00|SESSION_VERIFY|-|run_id=run_repro163b indexes= scoped=0 matched=0 mismatched=0 missing=0 note=0 verdict=PASS path=/u01/splunk/var/lib/bucket-roller/runs/run_repro163b.tsv
+br_fixtures mentions in whole audit log (historical incl.): 287
+br_fixtures mentions in THIS run's audit lines: 0
+== PHASE1B DONE ==
+
+## VERDICT: REPRODUCED. Cap=50 -> run file holds exactly 50 bucket_roller rows,
+br_fixtures contributed 0 PRE rows while remaining REQUESTED in the header.
+Old brverify: SESSION_VERIFY verdict=PASS, PARITY TOTAL PASS, ZERO br_fixtures
+audit lines for the run — the dropped index is entirely absent from proofs/logs
+and PASS covers only the captured subset. Override removed + v1.6.3 deployed next.

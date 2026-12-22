@@ -1,0 +1,43 @@
+# 143 — CACHE-BUST PROOF: Splunk 9.4 REJECTS query strings on script= (p1 /u01, 2026-12-22)
+
+Task gate: "Verify Splunk 9.4 accepts query strings on script= (lab-prove; if
+rejected, alternative: version-suffixed filenames ... prefer query; document proof)."
+
+## VERDICT: REJECTED. Query strings on the dashboard-root script= attribute
+## silently disable the custom JS. Alternative shipped: version-suffixed filenames.
+
+## Experiment (headless Chromium, p1 UI http://172.20.20.92:8000, v1.6.3 deployed)
+
+1. Views shipped script="bucket_roller_cm_setup.js?v=1.6.3" (all 3 script= views).
+   Result: dashboard bundle loads (dashboard_1.1.js + app dashboard.js, HTTP 200),
+   view markup renders (#br-cmsetup present), but NO request for the custom JS is
+   ever made (performance resource timing: absent), no <script> injection,
+   jsBuilt=false (the JS-built #br-cm-url input never appears), candidate list /
+   form stay on their static "JavaScript did not run" fallbacks. Console: no JS
+   error — the asset is silently DROPPED. Start Migration identical (list never
+   materializes within 60 s).
+
+2. Control: sed the deployed cm_setup.xml back to script="bucket_roller_cm_setup.js"
+   (plain filename), restart splunkd (view XML is cached by the running server —
+   the sed alone did not take effect until restart).
+   Result: jsBuilt=true; performance timing shows
+   http://172.20.20.92:8000/en-US/static/@fbe3c1243d26/app/bucket_roller/bucket_roller_cm_setup.js
+   loaded and executed. => The ?v= query is the cause; Splunk 9.4's script=
+   loader does not accept query strings.
+
+3. Side observation: Splunk's own static URLs carry a build/version prefix
+   (/en-US/static/@<build>[.N]/app/...), but the customer incident proved stale
+   JS can still run against new markup; an explicit app-version-unique URL is
+   required.
+
+## Shipped alternative (v1.6.3)
+Version-suffixed FILENAMES, regenerated every release (version-sync rule):
+  appserver/static/bucket_roller_cm_setup-1.6.3.js
+  appserver/static/bucket_roller_cm_proof-1.6.3.js
+  appserver/static/bucket_roller_start_migration-1.6.3.js
+  views: script="bucket_roller_<view>-1.6.3.js"
+The browser URL is unique per app version — a cached copy of ANY older version
+(canonical name or older suffix) can never be served against new markup.
+Reload-without-cache-clear proof: see 156-cache-bust-reload-v163.png + the
+network log in console-clicktest-v163.txt (versioned URL fetched fresh, new-JS
+DOM contract present after a plain reload).

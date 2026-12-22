@@ -1,0 +1,61 @@
+# 160 — v1.6.3 LAB NOTES (p1 /u01, 2026-12-22): extra root causes found + residue
+
+## Two more root causes the lab exposed (both FIXED in this commit)
+
+1. CM census title shape. The frozen-set matcher first assumed the middle
+   token of cluster/master/buckets titles was the dirName generation
+   (latest_earliest_localId). LIVE 9.4.16 truth on p1: EVERY title is
+   index~localId~GUID (br_fixtures~901001~<guid>, _internal~100~<guid>, ...).
+   First poll after the session migration therefore matched NOTHING
+   (38 frozen buckets, replicated=0). Fix: _match_proof accepts the bare
+   localId shape as a third identity path (localId is unique per index);
+   replica copies under the foreign GUID dedup to the same frozen bucket.
+   Suite: t12 G6. After the fix: br_fixtures 38/38 100.0, lagging 0.
+
+2. $SPLUNK_HOME in monitor paths vs python. default/inputs.conf now carries
+   literal $SPLUNK_HOME monitor paths (splunkd expands them — proof 142).
+   The poller/handler _resolve_log_dir() read the stanza path verbatim and
+   wrote reports into a STRAY literal '$SPLUNK_HOME/var/log/bucket_roller'
+   dir relative to the process cwd (/u01/splunk/bin/$SPLUNK_HOME observed),
+   so the monitored files never updated (status json was correct — it uses
+   the resolved home). Fix: _resolve_log_dir expands $SPLUNK_HOME (both
+   files). Suite: t12 G0. Stray dir removed from p1 (lab cleanup).
+
+## Lab sequence (serialized, all on p1 unless noted)
+- Phase 1 (OLD v1.6.2 + local maxinputs=50 override): truncation reproduced
+  (evidence 144): 88-row first index consumed the cap, br_fixtures dropped,
+  old verdict PASS with zero br_fixtures audit lines.
+- Phase 2: override removed, v1.6.3 deployed, stale tool-generated
+  local/inputs.conf removed (credential confs kept), legacy fixture blocks
+  901001/901002/901003 seeded into br_fixtures (splunkd stopped), start.
+- Phase 3 (REST evidence): multi-index brcapture + brstart mode=session
+  refused; unlimited capture 89 rows + verify PASS; zero-contribution WARN +
+  SESSION_CAPTURE_WARN + captured_indexes; brverify partial-capture FAIL +
+  PARITY TOTAL FAIL. Proof run files removed afterwards.
+- Clicktest (UI, Playwright headless, evidence 145-159 + console/network
+  logs): single-select radio contract + selection-moves; session step 1
+  (38 PRE rows) -> rename window -> SPLUNK_START; verify MATCH x3 via the
+  Search-app SPL fallback; multi-index refused row visible in Search UI;
+  CM Setup Test connection ok + Poll CM now frozen verdict with run_ids;
+  CM Proof frozen counter 38/38 100.0 with NEW bucket 901004 (ingested
+  post-PRE, rolled, replicated, in CM census = 39) EXCLUDED; Replication
+  view scoped to br_fixtures PASS rows, no internals; cache-bust reload
+  without cache-clear shows the versioned JS + new DOM contract (143/156).
+- Part 4: br_scope=all local override -> live census panel fills with ALL
+  cluster indexes incl. internals + 901004 while the proof stays 38/38
+  (159); override then REMOVED + restart (final state = default migrated).
+
+## Residue (documented, lab-only)
+- br_fixtures fixture blocks 901001-03: renamed by the clicktest run, now
+  clustered+replicated (CM census). Burned for standalone reuse (seeder rule).
+- NEW post-PRE bucket 901004 + 5 br_newpost events in br_fixtures (the
+  exclusion proof's live-ingestion side).
+- 1 brpathprobe-1797942499 event in index=bucket_roller (expansion proof 142).
+- Repro/proof run files (run_repro163/b, run_cap163, run_warn163) and the
+  stale v1.5.0 run_20261221T183123956Z REMOVED; the clicktest session run
+  run_20261222T135349315Z REMAINS (it is the frozen proof set the views show).
+- Local commands.conf override REMOVED (phase 2); local inputs.conf
+  br_scope=all override REMOVED (part 4); stray literal $SPLUNK_HOME dir
+  REMOVED. App local/ keeps only cm_credentials.conf + passwords.conf.
+- Console: clean bar the platform KV-store RecentlyViewedKO 503 (reproduces
+  on untouched views; 404check evidence in console-clicktest-v163.txt).

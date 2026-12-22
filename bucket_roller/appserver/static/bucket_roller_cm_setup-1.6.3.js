@@ -1,4 +1,12 @@
-/* calaguard · bucket_roller — "CM Setup" view logic (v1.6.2).
+/* calaguard · bucket_roller — "CM Setup" view logic (v1.6.3).
+ *
+ * v1.6.3: Test connection / Poll CM now (and Save/Clear) handlers are bound
+ * UNCONDITIONALLY at init, each null-guarded — no early return can skip a
+ * binding (the dead-button class). The status watch renders every terminal
+ * state incl. no-migration-scope (frozen PRE proof set empty) and surfaces
+ * failing status reads instead of silent "polling". Proof scope is the
+ * FROZEN PRE bucket set of this node's session runs; br_scope=all adds the
+ * separate live cluster census in CM Proof.
  *
  * Stores the cluster-manager connection so the opt-in replication poller
  * (bin/cm_replication_poll.py) can run every check automatically. The
@@ -22,17 +30,17 @@
  * warn-fail+reason — plus input-not-loaded(restart) when inputs.conf is
  * newer than splunkd's start. Never an ambiguous silence.
  *
- * LOADING MECHANISM (same contract as bucket_roller_start_migration.js):
+ * LOADING MECHANISM (same contract as bucket_roller_start_migration-1.6.3.js):
  * inline <script> in Simple XML <html> panels is stripped by the sanitizer;
  * the documented way is the root-element `script=` attribute (Simple XML
  * Reference, <dashboard> root: "comma-separated list of custom .js files ...
  * in appserver/static"), and the root must be <dashboard> — a <form> root
  * without a <fieldset> preloaded but never executed the asset (lab finding
  * 2026-12-20, Splunk 9.4.16). Hence bucket_roller_cm_setup.xml carries
- * script="bucket_roller_cm_setup.js" and the form is JS-generated DOM.
+ * script="bucket_roller_cm_setup-1.6.3.js" and the form is JS-generated DOM.
  *
  * DISPATCH MECHANISM (same-origin Splunk REST, lab-proved CSRF contract —
- * citations as in bucket_roller_start_migration.js):
+ * citations as in bucket_roller_start_migration-1.6.3.js):
  *   - Splunk Web exposes REST through /en-US/splunkd/__raw/... (plain
  *     /services/... 404s under the locale prefix).
  *   - The app's custom endpoint: /servicesNS/nobody/bucket_roller/
@@ -170,6 +178,10 @@
     if (j.connection) return connFact(j.connection, j.poll_started);
     var lp = j.last_poll;
     var noVerdict = !lp || lp.ok === null || lp.ok === undefined;
+    if (lp && lp.reason === "no-migration-scope") {
+      return { kind: "ok", icon: "(i)",
+        text: "connection: no migration scope on this node yet — the proof panels cover the frozen PRE bucket set of session runs. Run a session migration (Start Migration) first, or set br_scope=all on the poller stanza for the live cluster census." };
+    }
     if (j.inputs_restart_needed && noVerdict) {
       return { kind: "warn", icon: "(warn)", isRestart: true,
         text: "connection: automatic poller not loaded — inputs.conf changed after splunkd started; restart splunkd to load the automatic checks." };
@@ -186,10 +198,12 @@
       var c = lp.counts || {};
       var counts = (c.buckets !== undefined)
         ? " — buckets=" + c.buckets + " replicated=" + c.replicated + " indexes=" + c.indexes : "";
+      var runs = (lp.run_ids && lp.run_ids.length)
+        ? " Frozen PRE set of run(s) " + lp.run_ids.join(", ") + "; new buckets are not part of this proof." : "";
       return { kind: "ok", icon: "(ok)",
-        text: "connection: ok — last automatic check reached the CM" + counts + ". Checks run every 5 minutes." };
+        text: "connection: ok — the proof counter covers the frozen PRE bucket set" + counts + "." + runs + " Checks run every 5 minutes." };
     }
-    return connFact({ ok: false, reason: lp.reason }, false);
+    return connFact({ ok: false, reason: lp.reason || "unknown" }, false);
   }
 
   function renderStatus(root, j) {
@@ -221,6 +235,15 @@
     el.appendChild(span);
   }
 
+  /* v1.6.3: ONE null-guarded busy-toggle for every action button — no deref
+   * of a missing element can throw (the dead-button class). */
+  function setBusy(f, on) {
+    if (f.save) f.save.disabled = on;
+    if (f.clear) f.clear.disabled = on;
+    if (f.test) f.test.disabled = on;
+    if (f.poll) f.poll.disabled = on;
+  }
+
   /* v1.6.2 "Poll CM now": POST action=poll spawns ONE detached poller run
    * and returns immediately; watch the status file (GET status every ~3 s,
    * bounded ~90 s, AbortController) for the verdict — never a fake success. */
@@ -248,6 +271,10 @@
         window.setTimeout(tick, 3000);
       }).catch(function (e) {
         if (e && e.name === "AbortError") return;
+        /* v1.6.3: never silent "polling" — surface a failing status read
+         * while the watch keeps retrying (the poll runs server-side). */
+        setStatus(root, "warn", "(warn)", "Status read failed (" +
+          String(e && e.message || e) + ") — retrying every 3 s; the poll runs server-side and the panels refresh once ingested.");
         window.setTimeout(tick, 3000);
       });
     }
@@ -257,10 +284,7 @@
   function pollNow(root, f) {
     if (busy) return;
     busy = true;
-    f.save.disabled = true; f.clear.disabled = true;
-    if (f.test) f.test.disabled = true;
-    if (f.poll) f.poll.disabled = true;
-    if (f.poll) f.poll.disabled = true;
+    setBusy(f, true);
     setStatus(root, "ok", "(…)", "Polling the CM now — one detached run started; watching for the verdict…");
     var xhr = new XMLHttpRequest();
     xhr.open("POST", EP, true);
@@ -271,10 +295,7 @@
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
       busy = false;
-      f.save.disabled = false; f.clear.disabled = false;
-      if (f.test) f.test.disabled = false;
-      if (f.poll) f.poll.disabled = false;
-      if (f.poll) f.poll.disabled = false;
+      setBusy(f, false);
       var j = {};
       try { j = JSON.parse(xhr.responseText); } catch (e) { /* handled below */ }
       if (xhr.status === 200 && j.started) {
@@ -312,6 +333,10 @@
 
   function save(root, f) {
     if (busy) return;
+    if (!f.url || !f.user || !f.pass) {
+      setStatus(root, "fail", "(x)", "Form markup missing — reload the page.");
+      return;
+    }
     var cm_url = (f.url.value || "").trim();
     var cm_user = (f.user.value || "").trim();
     var password = f.pass.value || "";
@@ -324,9 +349,7 @@
       return;
     }
     busy = true;
-    f.save.disabled = true; f.clear.disabled = true;
-    if (f.test) f.test.disabled = true;
-    if (f.poll) f.poll.disabled = true;
+    setBusy(f, true);
     setStatus(root, "ok", "(…)", "Saving — Splunk is encrypting the credential, then testing the connection…");
     var body = "output_mode=json" +
       "&cm_url=" + encodeURIComponent(cm_url) +
@@ -341,10 +364,8 @@
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
       busy = false;
-      f.save.disabled = false; f.clear.disabled = false;
-      if (f.test) f.test.disabled = false;
-      if (f.poll) f.poll.disabled = false;
-      f.pass.value = "";  /* write-only: drop it from the DOM immediately */
+      setBusy(f, false);
+      if (f.pass) f.pass.value = "";  /* write-only: drop it from the DOM immediately */
       var j = {};
       try { j = JSON.parse(xhr.responseText); } catch (e) { /* handled below */ }
       if (xhr.status === 200 && j.stored) {
@@ -364,9 +385,7 @@
   function testConnection(root, f) {
     if (busy) return;
     busy = true;
-    f.save.disabled = true; f.clear.disabled = true;
-    if (f.test) f.test.disabled = true;
-    if (f.poll) f.poll.disabled = true;
+    setBusy(f, true);
     setStatus(root, "ok", "(…)", "Testing the stored credential against the CM…");
     var xhr = new XMLHttpRequest();
     xhr.open("GET", EP + "?output_mode=json&action=test", true);
@@ -374,9 +393,7 @@
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
       busy = false;
-      f.save.disabled = false; f.clear.disabled = false;
-      if (f.test) f.test.disabled = false;
-      if (f.poll) f.poll.disabled = false;
+      setBusy(f, false);
       var j = {};
       try { j = JSON.parse(xhr.responseText); } catch (e) { /* handled below */ }
       if (xhr.status === 200 && j.connection) {
@@ -392,9 +409,7 @@
   function clearCred(root, f) {
     if (busy) return;
     busy = true;
-    f.save.disabled = true; f.clear.disabled = true;
-    if (f.test) f.test.disabled = true;
-    if (f.poll) f.poll.disabled = true;
+    setBusy(f, true);
     var xhr = new XMLHttpRequest();
     xhr.open("DELETE", EP + "?output_mode=json", true);
     var h = csrfHeaders();
@@ -403,13 +418,11 @@
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
       busy = false;
-      f.save.disabled = false; f.clear.disabled = false;
-      if (f.test) f.test.disabled = false;
-      if (f.poll) f.poll.disabled = false;
+      setBusy(f, false);
       var j = {};
       try { j = JSON.parse(xhr.responseText); } catch (e) { /* handled below */ }
       if (xhr.status === 200 && j.cleared) {
-        f.pass.value = "";
+        if (f.pass) f.pass.value = "";
         renderStatus(root, { stored: false });
       } else {
         setStatus(root, "fail", "(x)", (j && j.error) ? j.error :
@@ -420,16 +433,18 @@
   }
 
   function init(root) {
-    var f = buildForm(root);
-    if (!f || !f.save || !f.clear) {
+    /* v1.6.3: EVERY handler binding runs unconditionally at init, each
+     * null-guarded — a missing save/clear element can no longer skip the
+     * Test connection / Poll CM now bindings (the dead-button class). */
+    var f = buildForm(root) || {};
+    if (!f.save || !f.clear) {
       setStatus(root, "fail", "(x)", "Form markup missing — reload the page.");
-      return;
     }
-    f.save.addEventListener("click", function () { save(root, f); });
+    if (f.save) f.save.addEventListener("click", function () { save(root, f); });
     if (f.test) f.test.addEventListener("click", function () { testConnection(root, f); });
     if (f.poll) f.poll.addEventListener("click", function () { pollNow(root, f); });
-    f.clear.addEventListener("click", function () { clearCred(root, f); });
-    f.pass.addEventListener("keydown", function (ev) {
+    if (f.clear) f.clear.addEventListener("click", function () { clearCred(root, f); });
+    if (f.pass) f.pass.addEventListener("keydown", function (ev) {
       if (ev.key === "Enter") { ev.preventDefault(); save(root, f); }
     });
     refresh(root, f);

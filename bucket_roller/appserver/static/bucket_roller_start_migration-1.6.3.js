@@ -1,4 +1,13 @@
-/* calaguard · bucket_roller — "Start Migration" view logic (v1.5.5).
+/* calaguard · bucket_roller — "Start Migration" view logic (v1.6.3).
+ *
+ * v1.6.3 SINGLE-INDEX ENFORCEMENT (owner order post-truncation-incident:
+ * "only allow the migration of ONE index at a time"): the candidate list is
+ * SINGLE-select (radio inputs, name=br-idx — checking a second moves the
+ * selection, never two), selectedNames() can never return >1, and the
+ * summary says "one index per run by design". The SERVER enforces the same
+ * rule (brstart mode=session / brcapture refuse multi-index argv) — the UI
+ * is not the trust boundary. Step 2's verdict rendering also surfaces the
+ * v1.6.3 partial-capture FAIL rows (a requested index with 0 PRE rows).
  *
  * v1.5.5 (customer incident 2026-12-22, bn747t): init() binds ALL click
  * handlers FIRST (each null-guarded) before the candidate-list dispatch —
@@ -22,8 +31,8 @@
  *   Simple XML Reference (help.splunk.com, <dashboard>/<form> root element):
  *   "script — Comma-separated list of custom .js files to load. The files
  *    must be in a folder or subfolder of the appserver/static directory."
- * Hence: <form ... script="bucket_roller_start_migration.js"> and this file
- * at appserver/static/bucket_roller_start_migration.js.
+ * Hence: <form ... script="bucket_roller_start_migration-1.6.3.js"> and this file
+ * at appserver/static/bucket_roller_start_migration-1.6.3.js.
  *
  * DISPATCH MECHANISM (same-origin Splunk REST, lab-proved CSRF contract):
  *   - Splunk Web exposes REST through /en-US/splunkd/__raw/... (plain
@@ -123,7 +132,9 @@
     var names = [];
     var boxes = root.querySelectorAll("input.br-idxcheck:checked");
     for (var i = 0; i < boxes.length; i++) names.push(boxes[i].value);
-    return names;
+    /* v1.6.3: ONE index per run by design — the radio markup already makes
+     * this structural; the cap is the belt to the server-side braces. */
+    return names.slice(0, 1);
   }
 
   var sessionBusy = false;   /* v1.5.0: a session action is in flight */
@@ -148,7 +159,9 @@
     var el = root.querySelector("#br-start-summary");
     var n = selectedNames(root).length;
     if (el) {
-      el.textContent = n === 1 ? "1 index selected" : n + " indexes selected";
+      el.textContent = n === 1
+        ? "1 index selected — one index per run by design"
+        : "0 indexes selected — one index per run by design";
     }
     var cta = root.querySelector("#br-start-cta");
     if (cta) cta.disabled = (n === 0);
@@ -192,8 +205,10 @@
     for (var i = 0; i < rows.length; i++) {
       var name = rows[i].index;
       var n = rows[i].legacy_buckets;
+      /* v1.6.3: SINGLE-select — radio inputs sharing name=br-idx; checking
+       * a second index MOVES the selection (never two). */
       html += '<label class="br-idxrow">' +
-        '<input type="checkbox" class="br-idxcheck" value="' + esc(name) + '" />' +
+        '<input type="radio" name="br-idx" class="br-idxcheck" value="' + esc(name) + '" />' +
         '<span class="br-mono">' + esc(name) + "</span>" +
         '<span class="br-count">' + esc(n) + (n === 1 ? " legacy bucket" : " legacy buckets") + "</span>" +
         "</label>";
@@ -473,7 +488,7 @@
     sessionBusy = true; updateSummary(root);
     var runId = sessionRunId();
     setSessionStatus(root, "info", "(i)",
-      "Step 1/2 — capturing PRE eventcounts as your session (run_id=" + runId + ")…");
+      "Step 1/2 — capturing PRE eventcounts for the selected index as your session (run_id=" + runId + ")…");
     var spl = dbinspectPipeline(names,
       "brcapture indexes=" + names.join(",") + " run_id=" + runId +
       " | collect index=bucket_roller sourcetype=" + SESSION_SOURCETYPE);
@@ -555,17 +570,25 @@
               sessionBusy = false; updateSummary(root);
               return;
             }
-            var tally = { MATCH: 0, NOTE: 0, MISMATCH: 0, MISSING: 0 };
+            /* v1.6.3: brverify emits verdict=FAIL rows for partial-capture
+             * (a requested index contributed 0 PRE rows — empty index or
+             * input truncation). They FAIL the verdict and their reason is
+             * surfaced here, never a silent PASS on a captured subset. */
+            var tally = { MATCH: 0, NOTE: 0, MISMATCH: 0, MISSING: 0, FAIL: 0 };
+            var partialDetails = [];
             for (var i = 0; i < rows.length; i++) {
               if (typeof tally[rows[i].verdict] !== "undefined") tally[rows[i].verdict]++;
+              if (rows[i].verdict === "FAIL" && rows[i].detail) partialDetails.push(rows[i].detail);
             }
-            var verdict = (tally.MISMATCH + tally.MISSING) > 0 ? "FAIL" : "PASS";
+            var verdict = (tally.MISMATCH + tally.MISSING + tally.FAIL) > 0 ? "FAIL" : "PASS";
             setSessionStatus(root, verdict === "PASS" ? "ok" : "fail",
               verdict === "PASS" ? "(ok)" : "(x)",
               "verified — verdict " + verdict + ": MATCH=" + tally.MATCH +
               " · NOTE=" + tally.NOTE + " (legacy hot buckets, never FAIL) · MISMATCH=" + tally.MISMATCH +
               " · MISSING=" + tally.MISSING +
-              ". PARITY_DETAIL statements are in the audit log — see Movements/Parity.");
+              (tally.FAIL > 0 ? " · PARTIAL-CAPTURE=" + tally.FAIL : "") +
+              ". PARITY_DETAIL statements are in the audit log — see Movements/Parity." +
+              (partialDetails.length ? " " + partialDetails.join(" ") : ""));
             forgetSession();   /* transaction complete — step 2 is done */
             sessionBusy = false; updateSummary(root);
           });

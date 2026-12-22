@@ -1,0 +1,24 @@
+Console dump — v1.5.2 clicktest on p1 (2026-12-21 ~21:37 UTC)
+
+Page: bucket_roller — Start Migration (http://172.20.20.92:8000/en-US/app/bucket_roller/bucket_roller_start_migration)
+Errors: 1 — RecentlyViewedKO 503 (Splunk platform noise, documented on this node; unrelated to bucket_roller)
+
+Page: Search (index=bucket_roller earliest=-4h | sort -_time)
+Errors: 2 — both Splunk platform noise, zero bucket_roller involvement:
+  [ERROR] 404 @ /en-US/splunkd/__raw/servicesNS/admin/search/data/ui/prefs/search?output_mode=json
+  [ERROR] 404 @ /en-US/splunkd/__raw/servicesNS/admin/search/static/appLogo.png
+
+Verdict: console clean w.r.t. the app. No bucket_roller JS errors on any page during the clicktest.
+
+Clicktest flow (v1.5.2, d8854ce, deployed on p1):
+  Test ingestion now → preflight 5/5 OK in ~5 s (log_dir, inputs_conf, index_defined, monitor_stanza, probe_write)
+  → CONFIRMED in ~40 s: marker=1797889063-2c658f51-0F42465D-3E96-4CEA-BC46-792FD80169F8
+  Raw event in index (search view + screenshot 118):
+    INGEST_PROBE|-|marker=1797889063-2c658f51-... node_guid=0F42465D-... log_dir=/opt/splunk/var/log/bucket_roller note=ingestion-self-test by=brprobe v1.5.2
+  On-disk version truth: app.conf version = 1.5.2; bucket_roller.sh VERSION="1.5.2"; JS contains AbortController x2 (v1.5.2 hardening); page footer shows v1.5.2.
+
+p1 recovery context (this session):
+  - Search-dispatch hang root cause: dirty indexer boot after hard VM reboot + demo-agent fixture collateral.
+    Fix: VM reboot (8101) + br_fixtures quarantine (/tmp/br-quarantine) + clean stop/start → dispatch healthy, cluster re-registered (gen 803, Initial-Add 8/8 succeeded).
+  - Earlier zombies (12 + 8 stuck QUEUED/PARSING jobs) deleted; base_max_searches=6 on this 2-core VM means open auto-refreshing tabs can re-clog it — close extras.
+  - Cosmetic backlog (v1.5.3 candidate): start_migration page renders historical "v1.5.0" annotations in visible text next to the v1.5.2 footer — confusing on a customer box; move to XML comments.

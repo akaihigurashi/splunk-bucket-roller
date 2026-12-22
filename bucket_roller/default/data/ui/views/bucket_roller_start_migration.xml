@@ -1,6 +1,6 @@
-<dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration.js">
+<dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration-1.6.3.js">
   <label>bucket_roller — Start Migration</label>
-  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick the indexes (per-index, staged by volume), one red CTA dispatches the brstart custom command, which validates, refuses on lock/prerequisite problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
+  <description>Start a hot-to-warm + GUID-append migration run from the app UI: pick ONE index (single-select — one index per run by design since v1.6.3; stage further indexes sequentially by volume), one red CTA dispatches the brstart custom command, which validates, refuses on lock/prerequisite problems and spawns the run detached. Live audit timeline of the latest run below. CLI remains the fallback.</description>
 
   <!-- Historical annotations (moved out of the description text in v1.5.4 —
        cosmetic; records WHEN features shipped, not current behavior):
@@ -21,7 +21,7 @@
       loads via the root-element `script=` attribute (Splunk 9.4 Simple XML
       Reference lists `script` for dashboard roots — "comma-separated list of
       custom .js files ... in appserver/static"). See
-      appserver/static/bucket_roller_start_migration.js for the REST/CSRF
+      appserver/static/bucket_roller_start_migration-1.6.3.js for the REST/CSRF
       citations (servicesNS/nobody shared-app namespace, POST search/jobs ->
       sid -> dispatchState -> results).
     - ROOT IS <dashboard>, NOT <form> (corrected 2026-12-20; lab finding,
@@ -127,31 +127,35 @@
           <div class="br-card" id="br-probe-results" style="display:none;margin-top:12px"></div>
           <div class="br-muted br-fallback" style="margin-top:8px">SPL fallback (no JavaScript): run <span class="br-mono">| brprobe</span> in the Search app (it prints the preflight rows and writes the probe line), then confirm ingestion with <span class="br-mono">index=bucket_roller sourcetype=bucket_roller:audit action=INGEST_PROBE</span>.</div>
 
-          <div class="br-h2">1 — Migration candidates</div>
+          <div class="br-h2">1 — Migration candidates (single-select)</div>
           <div class="br-muted" style="margin-bottom:8px">Indexes carrying at least one legacy
           (GUID-less) bucket directory — the same set the CLI would offer. The count is what a
-          run would touch; select per index because volume makes “migrate all at once” a bad
-          idea. dbinspect lists loaded buckets; the CLI filesystem scan stays authoritative.</div>
+          run would touch. <strong>One index per run by design</strong> (v1.6.3, owner order
+          after the multi-index truncation incident): selecting a second index MOVES the
+          selection — proofs are frozen per-run sets, and staged runs by volume keep every
+          proof complete and auditable. The server enforces the same rule (multi-index
+          session dispatches are refused). dbinspect lists loaded buckets; the CLI filesystem
+          scan stays authoritative.</div>
           <div class="br-card" id="br-start-list">
             <div class="br-muted">Loading migration candidates from dbinspect… If this message
             stays, JavaScript did not run in this view — use the SPL fallback below, which
             performs the exact same action.</div>
           </div>
 
-          <div class="br-summary" id="br-start-summary">0 indexes selected</div>
-          <button type="button" class="br-cta" id="br-start-cta" disabled="disabled">Start migration for selected indexes</button>
-          <div class="br-status br-info" id="br-start-status"><span class="br-icon">(i)</span><span>Pick the indexes to migrate, then start.</span></div>
+          <div class="br-summary" id="br-start-summary">0 indexes selected — one index per run by design</div>
+          <button type="button" class="br-cta" id="br-start-cta" disabled="disabled">Start migration for the selected index</button>
+          <div class="br-status br-info" id="br-start-status"><span class="br-icon">(i)</span><span>Pick the index to migrate, then start. One index per run — stage further indexes sequentially.</span></div>
 
           <!-- v1.5.0 SESSION MODE (zero credentials). The actions use the SAME
                index selection as above. Brand: aubergine interface buttons —
                the red CTA above stays the view's ONE accent. -->
           <div class="br-h2">Session mode — migration verification with zero credentials</div>
-          <div class="br-muted" style="margin-bottom:8px">Uses the SAME index selection as above. Every search step runs as <strong>your logged-in Splunk user</strong> — no credential files, no password env vars, no password flags anywhere. Flow: <strong>step 1</strong> captures the PRE eventcounts (| dbinspect rows → run file + index), then launches the session rename — it stops Splunk while it renames the legacy bucket directories (no hot roll; hot buckets reopen on restart) and survives the restart by design; <strong>step 2</strong> (after Splunk is back — the timeline below shows SPLUNK_START) verifies PRE vs POST per bucket and writes the PARITY_DETAIL statements the Movements and Parity views render. The rename window drops this browser for ~a minute — reconnect, then verify.</div>
+          <div class="br-muted" style="margin-bottom:8px">Uses the SAME single-index selection as above (one index per run by design — capture, rename and verify are a frozen per-run set; a requested index with 0 PRE rows WARNs at capture and FAILs the verify verdict as partial-capture, never a silent PASS). Every search step runs as <strong>your logged-in Splunk user</strong> — no credential files, no password env vars, no password flags anywhere. Flow: <strong>step 1</strong> captures the PRE eventcounts (| dbinspect rows → run file + index), then launches the session rename — it stops Splunk while it renames the legacy bucket directories (no hot roll; hot buckets reopen on restart) and survives the restart by design; <strong>step 2</strong> (after Splunk is back — the timeline below shows SPLUNK_START) verifies PRE vs POST per bucket and writes the PARITY_DETAIL statements the Movements and Parity views render. The rename window drops this browser for ~a minute — reconnect, then verify.</div>
           <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
             <button type="button" class="br-cta2" id="br-session-start" disabled="disabled">1 · Capture PRE + start session rename</button>
             <button type="button" class="br-cta2" id="br-session-verify" disabled="disabled">2 · Verify after the restart</button>
           </div>
-          <div class="br-status br-info" id="br-session-status"><span class="br-icon">(i)</span><span>Pick the indexes above, then run step 1. After the restart completes (timeline shows SPLUNK_START), run step 2 — it verifies <strong>step 1's indexes</strong> even though the rename consumed their legacy bucket dirs and they no longer appear in the list above.</span></div>
+          <div class="br-status br-info" id="br-session-status"><span class="br-icon">(i)</span><span>Pick the index above, then run step 1. After the restart completes (timeline shows SPLUNK_START), run step 2 — it verifies <strong>step 1's index</strong> even though the rename consumed its legacy bucket dirs and it no longer appears in the list above.</span></div>
           <!-- v1.5.6: short macro forms (default/macros.conf) added beside the
                long fallback pipelines — customer feedback 2026-12-22 (typing the
                full pipelines during a live migration). v1.6.1: invoke as BARE
@@ -172,10 +176,12 @@
           <div class="br-muted br-fallback" style="margin-top:16px">SPL fallback (same action,
           no JavaScript needed): open
           <a id="br-start-fallback" href="/app/search/search?q=%7C%20brstart%20indexes%3D">| brstart indexes=</a>
-          in the Search app, paste the index names after <span class="br-mono">indexes=</span>
-          (comma-separated, e.g. <span class="br-mono">web,os</span>) and press Run. The
-          command validates the names, refuses when a run is already in progress or a
-          prerequisite is missing, and reports one status line.</div>
+          in the Search app, paste ONE index name after <span class="br-mono">indexes=</span>
+          (e.g. <span class="br-mono">web</span>) and press Run. One index per run by design
+          since v1.6.3 — session-mode dispatches with a comma-separated list are refused
+          server-side ("run indexes sequentially"). The command validates the name, refuses
+          when a run is already in progress or a prerequisite is missing, and reports one
+          status line.</div>
         </div>
       </html>
     </panel>
@@ -216,7 +222,7 @@
           never hidden). Full per-bucket detail lives on the Movements view.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.2 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.3 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

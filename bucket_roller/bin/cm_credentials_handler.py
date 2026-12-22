@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""br_cm_credentials — v1.6.2 custom REST handler for CM credential setup.
+"""br_cm_credentials — v1.6.3 custom REST handler for CM credential setup.
 
 OWNER ORDER (2026-12-22): store cluster-manager credentials in the app,
 encrypted with Splunk's own method, so the replication checks can run
@@ -80,7 +80,7 @@ import urllib.request
 from splunk.rest import BaseRestHandler
 import splunk.rest as rest
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 
 APP = "bucket_roller"
 REALM = "bucket_roller_cm"
@@ -151,7 +151,12 @@ def _resolve_log_dir(anchor_file):
                 for line in f:
                     line = line.strip()
                     if line.startswith("[monitor://") and line.endswith(anchor_file + "]"):
-                        return os.path.dirname(line[len("[monitor://"):-1])
+                        d = os.path.dirname(line[len("[monitor://"):-1])
+                        # v1.6.3: the packaged stanzas carry $SPLUNK_HOME
+                        # literally (splunkd expands them at watch time —
+                        # proof 142); python must expand too, or the reports
+                        # land in a stray literal '$SPLUNK_HOME' dir.
+                        return d.replace("$SPLUNK_HOME", SPLUNK_HOME)
         except OSError:
             continue
     return os.environ.get("BUCKET_ROLLER_LOG_DIR",
@@ -657,7 +662,8 @@ class CmCredentialsHandler(BaseRestHandler):
                 pass
             stale = (not status or float(status.get("ts", 0)) < saved_epoch
                      or status.get("ok") is None)
-            explained = (status or {}).get("reason") in ("input-not-loaded", "wrong-home")
+            explained = (status or {}).get("reason") in (
+                "input-not-loaded", "wrong-home", "no-migration-scope")
             if stale and restart and not explained:
                 # The silence is EXPLAINED: splunkd never loaded the poller.
                 # Make it explicit in the status file + counter marker too

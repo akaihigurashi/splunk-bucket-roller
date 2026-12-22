@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# brstart — custom search command (CSC) launcher for v1.6.2.
+# brstart — custom search command (CSC) launcher for v1.6.3.
 #
 # WHAT IT DOES: validates the requested indexes, refuses if another run is in
 # progress or the script is not runnable, then spawns
@@ -65,7 +65,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 
 # Runtime paths (v1.3.2/v1.4.0): all runtime files live under Splunk's own var
 # tree ($SPLUNK_HOME/var/log/bucket_roller by default) — splunk-user accessible
@@ -239,6 +239,15 @@ def main():
     mode, mode_reason = parse_mode(argv)
     if mode_reason:
         refuse(mode_reason)
+
+    # v1.6.3 SINGLE-INDEX ENFORCEMENT (owner order post-truncation-incident:
+    # "only allow the migration of ONE index at a time"). SERVER-side guard —
+    # do not trust the UI: mode=session with a multi-index csv is refused.
+    # mode=full (the v1.4.0 CLI path) keeps EXACTLY its old behaviour.
+    if mode == "session" and len(names) > 1:
+        refuse("one index per run by design since v1.6.3 — run indexes"
+               " sequentially (capture, rename, verify one index at a time);"
+               " got indexes=%s" % ",".join(names))
 
     # Refuse if another run is in progress (test the script's lock).
     busy, test_fail = lock_busy()

@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""brcapture — v1.6.2 SESSION-MODE PRE capture (custom search command).
+"""brcapture — v1.6.3 SESSION-MODE PRE capture (custom search command).
+
+v1.6.3 (live customer truncation incident 2026-12-22): commands.conf
+maxinputs is 0 (UNLIMITED) — the old 5000 cap silently truncated the
+dbinspect pipeline and dropped a whole index from the proofs. Defense in
+depth here: ONE index per run by design (multi-index argv REFUSED — owner
+order post-incident), and any requested index that contributed 0 PRE rows
+emits a WARN row + a SESSION_CAPTURE_WARN audit line; the run file header
+records captured_indexes=<the indexes that actually contributed rows> so a
+partial capture is never silent.
 
 WHAT IT DOES: consumes the dbinspect rows of a search pipeline and writes
 them to the run file under $SPLUNK_HOME/var/lib/bucket-roller/runs/
@@ -22,11 +31,11 @@ PIPELINE (the exact v1.4.0 dbinspect query as a search pipeline; rec_index
 rides along because `collect` renames a result field named `index` on
 metadata collision — the census rec_index pattern):
 
-    | dbinspect index=<csv>
+    | dbinspect index=<idx>
     | eval local=replace(bucketId,"^[^~]+~([0-9]+)~.*","\\1")
     | eval rec_index=mvindex(split(bucketId,"~"),0)
     | table rec_index,bucketId,startEpoch,local,eventCount,state,path
-    | brcapture indexes=<csv> [run_id=<id>]
+    | brcapture indexes=<idx> [run_id=<id>]
     | collect index=bucket_roller sourcetype=bucket_roller:session_snapshot
 
 RUN FILE FORMAT (tab-delimited; the v1.4.0 eventcount row layout, byte for
@@ -34,7 +43,7 @@ byte — index, bucketId, eventCount, creationTime, localId, bucketState,
 pre_legacy, dirName — so the verify comparison and every existing shape
 stay identical):
 
-    # bucket_roller session run v<version> run_id=<R> phase=PRE indexes=<csv> created=<iso>
+    # bucket_roller session run v<version> run_id=<R> phase=PRE indexes=<csv> created=<iso> captured_indexes=<csv>
     # index\tbucketId\teventCount\tcreationTime\tlocalId\tbucketState\tpre_legacy\tdirName
     <index>\t<bucketId>\t<eventCount>\t<creationTime>\t<localId>\t<state>\t<pre_legacy>\t<dirName>
     ...
@@ -64,7 +73,7 @@ import re
 import sys
 import time
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 
 # Must mirror the row contract of bin/bucket_roller.sh's eventcount snapshots
 # (transforms.conf br-extract-eventcount-row tolerates these shapes) and the
@@ -371,16 +380,20 @@ def is_verified(path):
     return False
 
 
-def write_run_file(path, run_id, indexes, rows):
+def write_run_file(path, run_id, indexes, rows, captured):
     """(re)write the run file: header + column comment + 8-column TSV rows.
     Mode 0600 (contract: splunk-writable, never group/world). An existing
     UNVERIFIED file is REPLACED (re-capture of the same run_id refreshes the
-    PRE rows); a VERIFIED one is never touched (the caller refuses first)."""
+    PRE rows); a VERIFIED one is never touched (the caller refuses first).
+    v1.6.3: the header carries captured_indexes=<csv of indexes that actually
+    contributed rows> — the truncation-incident marker (requested vs captured
+    is auditable from the file alone)."""
     header = ("# bucket_roller session run v%s run_id=%s phase=PRE "
-              "indexes=%s created=%s" % (
+              "indexes=%s created=%s captured_indexes=%s" % (
                   VERSION, run_id, ",".join(indexes),
                   datetime.datetime.now().astimezone().isoformat(
-                      timespec="seconds")))
+                      timespec="seconds"),
+                  ",".join(captured) if captured else "-"))
     cols = ("# index\tbucketId\teventCount\tcreationTime\tlocalId"
             "\tbucketState\tpre_legacy\tdirName")
     buf = io.StringIO()
@@ -401,9 +414,16 @@ def main():
     argv = sys.argv[1:]
     names, run_id = parse_indexes(argv)
     if not names:
-        refuse("no indexes selected — usage: | brcapture indexes=<index>[,"
-               "<index>...] [run_id=<id>] (the dbinspect rows must arrive on"
-               " stdin: pipe the v1.4.0 dbinspect query into this command)")
+        refuse("no indexes selected — usage: | brcapture indexes=<index>"
+               " [run_id=<id>] (the dbinspect rows must arrive on stdin: pipe"
+               " the v1.4.0 dbinspect query into this command)")
+    # v1.6.3 SINGLE-INDEX ENFORCEMENT (owner order post-truncation-incident:
+    # "only allow the migration of ONE index at a time"). Server-side guard —
+    # the UI is single-select, but SPL can still pipe a csv: refuse it here.
+    if len(names) > 1:
+        refuse("one index per run by design since v1.6.3 — run indexes"
+               " sequentially (capture, rename, verify one index at a time);"
+               " got indexes=%s" % ",".join(names))
     for n in names:
         reason = validate(n)
         if reason:
@@ -423,6 +443,14 @@ def main():
                "numeric eventCount per row) — nothing captured; check the "
                "pipeline shape (| dbinspect index=... | table ... | brcapture)")
 
+    # v1.6.3 zero-contribution guard (truncation incident): a requested index
+    # that contributed NO rows is a WARN, never a silent pass — the run file
+    # header records captured_indexes and brverify FAILs such runs
+    # (partial-capture). With maxinputs=0 this should only fire on an empty
+    # index or a pipeline/index mismatch — both deserve the loud row.
+    contributed = sorted({r["rec_index"] for r in rows})
+    zero = [n for n in names if n not in contributed]
+
     run_id, err = make_run_id(run_id)
     if err:
         refuse(err)
@@ -432,7 +460,7 @@ def main():
                "is never overwritten; capture again with a new run_id" % path)
 
     try:
-        write_run_file(path, run_id, names, rows)
+        write_run_file(path, run_id, names, rows, contributed)
     except OSError as exc:
         refuse("run file %s not writable (%s)" % (path, exc.strerror))
 
@@ -451,6 +479,17 @@ def main():
     out = [[run_id, "PRE", r["rec_index"], r["bucketId"], r["creationTime"],
             r["localId"], str(r["eventCount"]), r["bucketState"],
             str(r["pre_legacy"]), r["dirName"]] for r in rows]
+    # v1.6.3: one WARN row + one SESSION_CAPTURE_WARN audit line per requested
+    # index that contributed 0 PRE rows. The WARN row rides the SAME column
+    # contract (phase=WARN, message in dirName) so `collect` indexes it and
+    # the UI results table shows it — never a silent pass.
+    for n in zero:
+        msg = ("index %s contributed 0 PRE rows (empty index or input "
+               "truncation)" % n)
+        audit("SESSION_CAPTURE_WARN", n, "run_id=%s phase=PRE %s path=%s"
+              % (run_id, msg, path))
+        out.append([run_id, "WARN", n, "", "", "", "0", "", "", msg])
+        sys.stderr.write("brcapture: WARN %s\n" % msg)
     emit_csv(header, out)
     if not audit_ok:
         # honest disclosure on the success shape is impossible (columns are

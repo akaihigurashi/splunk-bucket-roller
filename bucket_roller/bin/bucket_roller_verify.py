@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""brverify — v1.6.2 SESSION-MODE POST verify (custom search command).
+"""brverify — v1.6.3 SESSION-MODE POST verify (custom search command).
+
+v1.6.3 (live customer truncation incident 2026-12-22): if the PRE run file's
+REQUESTED indexes (header indexes=) include an index with ZERO PRE rows, the
+verdict is FAIL with reason partial-capture — never PASS on a captured
+subset. The old maxinputs=5000 cap silently truncated the dbinspect pipeline;
+the truncated index was still renamed (filesystem-per-index) but had no PRE
+rows, so its proofs were absent and PASS covered only the captured subset.
+commands.conf now sets maxinputs=0 (unlimited) and brcapture WARNs on
+zero-contribution indexes; this guard is the verdict-side backstop.
 
 WHAT IT DOES: consumes the POST dbinspect rows of a search pipeline (the
 same shape brcapture consumes), AUTO-DISCOVERS the latest INCOMPLETE
@@ -63,7 +72,7 @@ import re
 import sys
 import time
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 
 # Discovery regex for the run-file header — must stay in lockstep with
 # bucket_roller_capture.py's write_run_file() and bucket_roller.sh's
@@ -591,6 +600,31 @@ def main():
         tallies["missing"] += missing_n
         tallies["note"] += note_n
 
+    # ---- v1.6.3 partial-capture guard (truncation incident backstop) ------
+    # The run file's REQUESTED indexes (header indexes=) with ZERO PRE rows
+    # mean the capture was partial (empty index or — pre-v1.6.3 — silent
+    # maxinputs truncation). The rename half is filesystem-per-index, so such
+    # an index may STILL have been renamed without any parity proof. Verdict:
+    # FAIL with reason partial-capture, surfaced in the rows the UI renders.
+    pre_idx_counts = {}
+    for r in pre_rows:
+        pre_idx_counts[r["rec_index"]] = pre_idx_counts.get(r["rec_index"], 0) + 1
+    partial = [i for i in hdr["indexes"].split(",")
+               if i and pre_idx_counts.get(i, 0) == 0]
+    for idx in partial:
+        post_n = sum(r["eventCount"] for r in post_rows if r["rec_index"] == idx)
+        per_index_verdicts[idx] = "FAIL"
+        agg = ("PRE=0 POST=%d FAIL partial-capture (index contributed 0 PRE "
+               "rows — empty index or input truncation)" % post_n)
+        if not audit("PARITY", idx, agg):
+            audit_ok = False
+        detail = ("partial-capture: index %s contributed 0 PRE rows (empty "
+                  "index or input truncation) — the rename may still have "
+                  "touched it; verdict FAIL, never PASS on a captured subset"
+                  % idx)
+        out_rows.append([idx, "(no PRE rows)", "0", "-", "-", "FAIL", "—",
+                         detail])
+
     overall = "FAIL" if any(v == "FAIL" for v in per_index_verdicts.values()) \
         else "PASS"
     # PARITY TOTAL (v1.4.0 shape; scoped totals only). v1.4.0's scope filter is
@@ -624,6 +658,8 @@ def main():
                % (run_id, ",".join(sorted(per_index_verdicts)),
                   tallies["scoped"], tallies["matched"], tallies["mismatched"],
                   tallies["missing"], tallies["note"], overall, path))
+    if partial:
+        summary += " partial_capture=%s" % ",".join(partial)
     if not audit("SESSION_VERIFY", "-", summary):
         audit_ok = False
 

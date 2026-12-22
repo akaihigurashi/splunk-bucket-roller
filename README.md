@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.4.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback). Since v1.4.0 the tool is **root-optional**: it runs with the full root posture as root, or in unprivileged customer mode as the `splunk` user (no sudoers entry required) — see "Running without root (customer mode)".
+**Version 1.6.3** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the three proofs from that index and, since v1.3.0, a **Start Migration** view that launches the tool from the app UI (CLI remains the fallback). Since v1.4.0 the tool is **root-optional**: it runs with the full root posture as root, or in unprivileged customer mode as the `splunk` user (no sudoers entry required) — see "Running without root (customer mode)".
 
 ## Purpose
 
@@ -28,7 +28,7 @@ The repository root contains a standard Splunk app directory `bucket_roller/`:
 bucket_roller/
 ├── appserver/
 │   └── static/
-│       ├── bucket_roller_start_migration.js  # Start Migration view logic (v1.3.0)
+│       ├── bucket_roller_start_migration-1.6.3.js  # Start Migration view logic (v1.3.0)
 │       ├── img/    # calaguard-logo-horizontal-on-dark.svg — official logo in the view header bands
 │       └── fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
@@ -118,17 +118,33 @@ construction, on hardened hosts included.
 
 ### Hardened or custom-SPLUNK_HOME hosts
 
-**Nothing to edit by hand.** The tool resolves its log dir (env override
-`BUCKET_ROLLER_LOG_DIR`, else `$SPLUNK_HOME/var/log/bucket_roller`) and, whenever
-that differs from the packaged default (`/opt/splunk/var/log/bucket_roller`),
-regenerates `$SPLUNK_HOME/etc/apps/bucket_roller/local/inputs.conf` on every
-start with the same 5 monitor stanzas pointed at the resolved dir (same
-filenames, sourcetypes and index). `BUCKET_ROLLER_LOG_DIR` may point at any
-splunk-readable location (mounted volume etc.) and the override follows it. The
-`local/` file is tool-managed and regenerated on every run; app redeploys may
+**Nothing to edit by hand.** Since v1.6.3 the packaged `default/inputs.conf`
+monitors **`$SPLUNK_HOME` paths literally** — splunkd expands them per node at
+watch time (lab-proven on Splunk 9.4.16 at `/u01/splunk`: a literal
+`[monitor://$SPLUNK_HOME/var/log/...]` stanza ingested from the expanded path
+with no restart; evidence `rehearsal-evidence/142-path-expansion-proof.txt`).
+The old packaged-`/opt` trap class on custom homes is gone. The tool resolves
+its log dir (env override `BUCKET_ROLLER_LOG_DIR`, else
+`$SPLUNK_HOME/var/log/bucket_roller`) and regenerates
+`$SPLUNK_HOME/etc/apps/bucket_roller/local/inputs.conf` **only when that
+override moves the dir** — with the same 8 monitor stanzas pointed at the
+resolved dir (same filenames, sourcetypes and index). The write is
+**idempotent**: byte-identical content is skipped (mtime preserved), so the
+probe's `monitor_runtime` staleness heuristic only WARNs on genuine changes
+(it additionally tolerates mtime-only changes whose sha256 matches the
+content-hash marker under `var/lib/bucket-roller/`). `BUCKET_ROLLER_LOG_DIR`
+may point at any splunk-readable location (mounted volume etc.) and the
+override follows it. The `local/` file is tool-managed; app redeploys may
 safely wipe it (the next run recreates it). When the resolved dir IS the
-packaged default, no `local/` file is written — and a stale tool-generated one
-left over from an earlier run with a different dir is removed automatically.
+node's own default, no `local/` file is written — and a stale tool-generated
+one left over from an earlier run with a different dir is removed
+automatically.
+
+**Stray `/opt/splunk` dirs on non-default homes:** pre-v1.6.3 packaged stanzas
+monitored hard-coded `/opt/splunk` paths, and splunkd auto-creates monitored
+directories — an empty `/opt/splunk/var/log/bucket_roller` tree on a `/u01`
+node is that artifact, harmless, and stops growing once v1.6.3 loads (the
+probe's `monitor_stanza` row explains it).
 
 **Why the runtime dir lives under `$SPLUNK_HOME/var/log`:** the monitor inputs
 run as the splunk user, which on hardened hosts often cannot read system log
@@ -169,6 +185,12 @@ is answerable without digging through git:
   component carries it; the RUN audit line reports it per run and the Overview
   view renders it ("tool version" column + latest-RUN panel).
 - Every app view footer (`bucket_roller app vX.Y.Z`) — visible in the UI.
+- The three view-JS filenames + their `script=` attributes
+  (`bucket_roller_<view>-X.Y.Z.js`, v1.6.3 cache-bust): the browser URL is
+  unique per app version, so a stale cached JS can never run against new
+  markup. Query strings on `script=` are silently rejected by Splunk 9.4
+  (lab-proven; evidence `rehearsal-evidence/143-cache-bust-proof.txt`) —
+  bump the filename suffix with every release.
 
 ### Clustered environments (index creation)
 
@@ -216,7 +238,7 @@ proof — user-session queries, no credentials):
 | **Movements** (`bucket_roller_movements`) | Every bucket movement of the latest run (`audit_iso`, action, target_index, detail), filterable by action and index. Since v1.4.0 it also lists the per-bucket `PARITY_DETAIL` audit statement rows (same filters; the Overview MOVEMENTS tile still counts `COLD_TO_WARM` + `GUID_RENAME` only — a movement counter, not a row count). |
 | **Parity** (`bucket_roller_parity`) | Per-index PRE vs POST event counts + delta + verdict from the latest run's `bucket_roller:eventcount` rows (`ec_*` fields; PRE/POST told apart by `source`; `row_type` TOTAL/PENDING handled). **Scoped to legacy buckets at PRE (v1.4.0)**: the run renames exactly the bucket directories that carried NO valid GUID anywhere in the name at PRE (`ec_pre_legacy=1` on the PRE rows) and only those are compared — matched by `(ec_creationTime, ec_localId)`, hot-at-PRE and new POST buckets excluded, so the delta is sound on live indexes; pre-v1.4.0 rows (no `ec_pre_legacy`) fall back to whole-index comparison. A **per-bucket pairwise panel** lists every legacy bucket individually: PRE vs POST count + verdict MATCH / MISMATCH (delta) / MISSING@POST. A **per-bucket parity audit statement panel** (v1.4.0, after the pairwise panel) renders the tool's own `PARITY_DETAIL` audit rows — Time | Index | PRE bucket | PRE count | POST bucket | POST count | Verdict | Detail (verbatim): the detail string itself carries both directory names, so already-indexed data renders without re-ingestion (no `ec_*`/TSV parsing). A pending-aware **GRAND TOTAL** row compares only indexes numeric on both sides — the tool's own semantics. |
 | **Replication** (`bucket_roller_replication`) | Summary (checked / pass / fail from the `# summary` line, or the PENDING reason) + per-bucket `rp_verdict` table (index, guid, bucketId, hosts, host_list). v1.5.0: a session-mode run audits `REPLICATION … SKIPPED session-mode` — the Overview tiles render it as SKIPPED and name this view as the proof path. v1.6.2: rows scope to the NEWEST proof evidence across sources (latest proof header — shell run or automatic CM poll — and the RUN boundary, whichever is newer), so an older shell PENDING can never mask newer poller verdicts. |
-| **CM Proof** (`bucket_roller_cm_proof`, v1.5.0) | The session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (`\| rest /services/cluster/master/buckets …` — one row per clustered bucket with replica count + ≥2 verdict) and on any cluster member (peer-side `\| rest /services/cluster/peer/buckets …` — cluster-ack semantics, honest about what members cannot measure), plus screenshot guidance and a panel rendering any census-style placement rows already present in index=bucket_roller. v1.6.0: a **live counter panel** over `bucket_roller:cm_counter` fills automatically every 5 minutes when a CM credential is stored (CM Setup); the paste queries remain the zero-credential fallback. v1.6.2: a **Poll CM now** button (one detached poll, watched verdict) and four distinct empty/pending states — NOT CONFIGURED / PENDING / WARN(+reason) / RESTART NEEDED — instead of an ambiguous "no automatic poll yet". |
+| **CM Proof** (`bucket_roller_cm_proof`, v1.5.0) | The session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (`\| rest /services/cluster/master/buckets …` — one row per clustered bucket with replica count + ≥2 verdict) and on any cluster member (peer-side `\| rest /services/cluster/peer/buckets …` — cluster-ack semantics, honest about what members cannot measure), plus screenshot guidance and a panel rendering any census-style placement rows already present in index=bucket_roller. v1.6.0: a **live counter panel** over `bucket_roller:cm_counter` fills automatically every 5 minutes when a CM credential is stored (CM Setup); the paste queries remain the zero-credential fallback. v1.6.2: a **Poll CM now** button (one detached poll, watched verdict) and four distinct empty/pending states — NOT CONFIGURED / PENDING / WARN(+reason) / RESTART NEEDED — instead of an ambiguous "no automatic poll yet". v1.6.3: the counter is the **frozen PRE proof set** of this node's session runs (new buckets excluded; NO MIGRATION SCOPE state when empty) + a separate **Live cluster census (not a migration proof)** panel filled only with `br_scope=all`. |
 | **CM Setup** (`bucket_roller_cm_setup`, v1.6.0) | Opt-in credential form: CM base URL (`https://host:8089`), username, password → saved through Splunk's native `storage/passwords` (encrypted by splunkd itself, `$7$` ciphertext at rest). The password is write-only — never displayed again, never logged, never in a URL. Save / masked status (`user@host`) / Clear; admin-only. Without a stored credential the app behaves exactly as before. v1.6.2: save reports storage AND an immediate live connection verdict; **Test connection** and **Poll CM now** buttons; four-state status (not-configured / pending / ok / warn-fail+reason, plus restart-needed when inputs.conf is newer than splunkd's start). |
 
 Design rules baked in:
@@ -249,11 +271,15 @@ see the next section.
 ## Start migration from the UI (v1.3.0)
 
 The app nav carries **Start Migration** (`bucket_roller_start_migration`) as the app's
-action view: a per-index checkbox multi-select populated from a local `| dbinspect`
-search (distinct indexes minus the always-exclude set; the count per index is the
-legacy-bucket directories — `db_*`/`rb_*`/`tb_*` **without** a GUID suffix — that is
-what a run would touch, so you can stage the migration per index instead of all at
-once), ONE red CTA, and a live audit timeline of the latest run below (auto-refresh
+action view: a **single-select** candidate list (radio inputs — v1.6.3, owner
+order after the multi-index truncation incident: **one index per run by
+design**; selecting a second index MOVES the selection) populated from a local
+`| dbinspect` search (distinct indexes minus the always-exclude set; the count
+per index is the legacy-bucket directories — `db_*`/`rb_*`/`tb_*` **without** a
+GUID suffix — that is what a run would touch). Stage further indexes
+sequentially by volume — proofs are frozen per-run sets, and the SERVER
+enforces the rule too (`brstart mode=session` / `brcapture` refuse multi-index
+argv; the v1.4.0 CLI `mode=full` path is unchanged), ONE red CTA, and a live audit timeline of the latest run below (auto-refresh
 30 s; honest empty states: "no run yet" / actions appear as they happen — never a wall
 of zeros). v1.5.0 adds a **Session mode** section below the red CTA (same index
 selection): two aubergine interface buttons — *1 · Capture PRE + start session rename*
@@ -427,9 +453,9 @@ The three commands:
 
 | Step | Command | What it does |
 |---|---|---|
-| PRE capture | `\| brcapture indexes=<csv> [run_id=<id>]` | consumes the dbinspect rows on stdin, writes them to the run file `$SPLUNK_HOME/var/lib/bucket-roller/runs/<run_id>.tsv` (0600, splunk-writable), re-emits them enriched so a trailing `\| collect index=bucket_roller sourcetype=bucket_roller:session_snapshot` indexes them. `run_id` is optional (generated `run_<UTCts>` when absent); the UI passes its own so the status poll can name it |
-| Rename | `\| brstart indexes=<csv> mode=session` | spawns `bucket_roller.sh --session` detached — rename-only half: no REST, no credential resolution, no hot roll (`ROLL_HOT_SKIPPED_SESSION` audited), usual audited renames + splunkd stop/restart; discovers/marks the session run files (`# phase=RENAMED`) itself |
-| POST verify | `\| brverify indexes=<csv> [run_id=<id>]` | consumes the POST dbinspect rows, **auto-discovers the latest INCOMPLETE run** for the indexes (no run-id copy-paste by the operator), compares PRE vs POST per bucket and writes `PARITY_DETAIL` lines in v1.4.0's exact format to the audit log (→ index=bucket_roller → the Movements/Parity views render them unchanged), per-index `PARITY` + `PARITY TOTAL` aggregates + a `SESSION_VERIFY` summary; marks the run `# phase=VERIFIED`. Verdict rows also come back on stdout |
+| PRE capture | `\| brcapture indexes=<idx> [run_id=<id>]` | consumes the dbinspect rows on stdin, writes them to the run file `$SPLUNK_HOME/var/lib/bucket-roller/runs/<run_id>.tsv` (0600, splunk-writable), re-emits them enriched so a trailing `\| collect index=bucket_roller sourcetype=bucket_roller:session_snapshot` indexes them. `run_id` is optional (generated `run_<UTCts>` when absent); the UI passes its own so the status poll can name it. **v1.6.3:** ONE index per run (multi-index argv refused); `maxinputs=0` (unlimited — the old 5000 cap silently truncated the pipeline); a requested index with 0 PRE rows emits a WARN row + `SESSION_CAPTURE_WARN` audit, and the run header records `captured_indexes=` |
+| Rename | `\| brstart indexes=<idx> mode=session` | spawns `bucket_roller.sh --session` detached (v1.6.3: multi-index `mode=session` refused server-side — one index per run; `mode=full` unchanged) — rename-only half: no REST, no credential resolution, no hot roll (`ROLL_HOT_SKIPPED_SESSION` audited), usual audited renames + splunkd stop/restart; discovers/marks the session run files (`# phase=RENAMED`) itself |
+| POST verify | `\| brverify indexes=<csv> [run_id=<id>]` | consumes the POST dbinspect rows, **auto-discovers the latest INCOMPLETE run** for the indexes (no run-id copy-paste by the operator), compares PRE vs POST per bucket and writes `PARITY_DETAIL` lines in v1.4.0's exact format to the audit log (→ index=bucket_roller → the Movements/Parity views render them unchanged), per-index `PARITY` + `PARITY TOTAL` aggregates + a `SESSION_VERIFY` summary; marks the run `# phase=VERIFIED`. Verdict rows also come back on stdout. **v1.6.3:** a run whose requested indexes (header `indexes=`) include an index with ZERO PRE rows verdicts **FAIL with reason partial-capture** (surfaced in the UI verdict line) — never PASS on a captured subset |
 
 Full pipelines (the exact v1.4.0 dbinspect query as a pipeline; `rec_index` rides
 along because `collect` renames a result field named `index` on metadata collision):
@@ -456,23 +482,32 @@ along because `collect` renames a result field named `index` on metadata collisi
 legacy buckets: exact eventcount equality REQUIRED → `MATCH` / `MISMATCH` /
 `MISSING`. Legacy **HOT** buckets (state hot/active at PRE): verdict `NOTE` with
 pre/post/delta — **never FAIL** (their counts may legitimately grow between PRE
-capture and the splunkd stop; session mode never rolls hot).
+capture and the splunkd stop; session mode never rolls hot). **v1.6.3
+partial-capture guard:** if the run file's requested indexes (header
+`indexes=`) include an index with ZERO PRE rows, the verdict is **FAIL with
+reason partial-capture** — the rename half is filesystem-per-index, so a
+truncated capture (the pre-v1.6.3 `maxinputs=5000` incident) could rename an
+index that had no proofs; a captured subset can never read as PASS.
 
 **Run files.** `$SPLUNK_HOME/var/lib/bucket-roller/runs/<run_id>.tsv` — dir 0700,
 files 0600, splunk-writable, OUTSIDE the app dir (runtime files under `etc/apps`
 are wiped on redeploy). Layout: a `# bucket_roller session run v<ver> run_id=<R>
-phase=PRE indexes=<csv> created=<iso>` header, a column-comment line, then 8-column
+phase=PRE indexes=<csv> created=<iso> captured_indexes=<csv>` header
+(v1.6.3: `captured_indexes` = the indexes that actually contributed rows), a
+column-comment line, then 8-column
 TSV rows (the v1.4.0 eventcount layout: index, bucketId, eventCount, creationTime,
 localId, bucketState, pre_legacy, dirName). Phase markers are appended comment
 lines: `# phase=RENAMED …` (the `--session` run) and `# phase=VERIFIED …`
 (brverify — the run is then COMPLETE; discovery skips it). Override the directory
 with `BUCKET_ROLLER_RUNS_DIR`.
 
-**UI two-step transaction.** Step 1 remembers its index selection (sessionStorage,
-surviving the restart-window reconnect/reload); step 2 verifies THOSE indexes even
-when the current checkbox list is empty — the legacy list only offers indexes
-carrying GUID-less bucket dirs and the rename consumes exactly those, so after
-step 1 the index legitimately leaves the list (p1 lab truth, gate G2).
+**UI two-step transaction.** Step 1 remembers its single-index selection
+(sessionStorage, surviving the restart-window reconnect/reload); step 2 verifies
+THAT index even when the current candidate list is empty — the legacy list only
+offers indexes carrying GUID-less bucket dirs and the rename consumes exactly
+those, so after step 1 the index legitimately leaves the list (p1 lab truth,
+gate G2). v1.6.3: the list is single-select (radio) — one index per run by
+design, enforced server-side as well.
 
 **CM replication proof.** Session mode ships zero credentials, so the in-run CM
 proof (Feature C, which needs CM_* credentials) is **skipped by design** — the run
@@ -567,7 +602,20 @@ copies count regardless of status) and per-index
   `bucket_roller:replication` row contract, so the **Replication** view
   fills unchanged (monitored like the CLI's report);
 - `bucket_roller_cm_counter.tsv` — sourcetype `bucket_roller:cm_counter`,
-  the **CM Proof** live counter panel (X of Y per index, latest poll).
+  the **CM Proof** proof counter panel (X of Y per index, latest poll).
+
+**v1.6.3 frozen proof scope:** both proof files cover ONLY the **frozen PRE
+bucket set** of this node's session run files (`var/lib/bucket-roller/runs/
+*.tsv`, completed + incomplete, deduped by creationTime+localId) — CM census
+titles are matched to that set, new buckets from ongoing ingestion are
+excluded by construction (done=100% settles), internal indexes unless present
+in the set. No migration yet = the named state **no-migration-scope** (never a
+whole-cluster dump). **`br_scope = migrated|all`** on the poller's inputs
+stanza (default `migrated`): `all` ADDITIONALLY writes
+`bucket_roller_cm_counter_all.tsv` (sourcetype `bucket_roller:cm_counter_all`),
+rendered in CM Proof under **"Live cluster census (not a migration proof)"** —
+a live meter, never mixed into the proof panels; the paste queries remain the
+full-cluster path.
 
 TLS certificate verification is ON by default; for a self-signed CM cert set
 `br_tls_verify = false` in the poller's inputs stanza (local override).
@@ -590,7 +638,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mod
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
 ./bucket_roller/bin/bucket_roller.sh --session --yes --indexes web   # v1.5.0 session mode: rename-only half, zero credentials
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.6.2
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.6.3
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 

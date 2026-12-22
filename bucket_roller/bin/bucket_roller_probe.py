@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""brprobe — v1.6.2 INGESTION PROBE (custom search command).
+"""brprobe — v1.6.3 INGESTION PROBE (custom search command).
 
 WHAT IT DOES: a zero-credential end-to-end SELF-TEST of the audit-ingestion
 path — file -> inputs.conf monitor stanza -> index=bucket_roller -> visible
@@ -17,18 +17,26 @@ PREFLIGHT CHECKS (each surfaced as its own honest result row
 check,status,detail — with the exact fix command on FAIL):
   (a) log_dir        resolved LOG_DIR exists + is writable by the splunk
                      user — created if needed.
-  (b) inputs_conf    if resolved dir != packaged default: regenerate
-                     local/inputs.conf via the script's SHARED generation
-                     path (`bucket_roller.sh --write-inputs-only` — one copy
-                     of the logic, no divergent duplicate); mirror the
-                     self-heal removal when resolved dir == default.
+  (b) inputs_conf    if resolved dir != packaged default (v1.6.3: only a
+                     BUCKET_ROLLER_LOG_DIR override — the packaged default is
+                     $SPLUNK_HOME-relative and splunkd expands it, lab-proven
+                     9.4.16, evidence 142): regenerate local/inputs.conf via
+                     the script's SHARED generation path (`bucket_roller.sh
+                     --write-inputs-only` — one copy of the logic, no
+                     divergent duplicate); v1.6.3 byte-identical content
+                     SKIPS the write (mtime preserved); mirror the self-heal
+                     removal when resolved dir == default.
   (c) index_defined  index `bucket_roller` is defined on THIS node
                      (`splunk btool indexes list bucket_roller` — btool reads
                      conf files, NO auth); missing -> the CM-bundle hint.
   (d) monitor_stanza the effective monitor config (btool inputs list) points
-                     at the resolved dir — a stale /opt/splunk path while the
-                     resolved dir differs is named, with the RELOAD_TRUTH
-                     below (verified on the lab, never assumed).
+                     at the resolved dir — v1.6.3: btool shows the LITERAL
+                     $SPLUNK_HOME stanza names of the shipped default (splunkd
+                     expands them at watch time; proof 142), so both the
+                     literal and the expanded form are accepted. A stale
+                     packaged path while the resolved dir differs is named,
+                     with the RELOAD_TRUTH below (verified on the lab, never
+                     assumed).
   (e) monitor_runtime v1.5.5 (customer incident 2026-12-22, bn747t):
                      filesystem-only staleness heuristic, zero credentials —
                      local/inputs.conf mtime vs splunkd's last start time
@@ -38,7 +46,13 @@ check,status,detail — with the exact fix command on FAIL):
                      WARN: the RUNNING splunkd may still hold the stale
                      packaged monitor stanza even though btool (disk truth)
                      is green — restart splunkd and re-run this probe.
-                     Older/equal -> OK; conf absent (default-path host) -> OK
+                     v1.6.3: before WARNing, compare the conf's sha256 with
+                     the content-hash marker written under var/lib/bucket-
+                     roller/ at the last successful verification — identical
+                     content means the running splunkd already holds THIS
+                     config (mtime-only change) -> OK, basis documented in
+                     the row detail. Older/equal -> OK (and refresh the
+                     marker); conf absent (default-path host) -> OK
                      ("packaged stanza in use"). Non-fatal: never blocks the
                      probe line write.
   (f) script_exec    v1.5.5 (customer incident 2026-12-22, bn747t): the
@@ -100,14 +114,16 @@ dependency spirit as the other CSCs (no jq, no pip, no requests).
 
 import csv
 import datetime
+import hashlib
 import io
+import json
 import os
 import re
 import subprocess
 import sys
 import time
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 
 # Verified truth about whether splunkd picks up a regenerated local/inputs.conf
 # WITHOUT a manual restart — established on the p1 lab (Splunk 9.4.16, gate
@@ -130,12 +146,6 @@ RELOAD_TRUTH = (
     "with all checks OK, wait another ~60 s and re-run Test ingestion before "
     "suspecting anything else."
 )
-
-# The packaged default the shipped default/inputs.conf monitors. Mirrors
-# BR_DEFAULT_LOG_DIR in bin/bucket_roller.sh (single source of truth there —
-# keep in sync). A peer whose SPLUNK_HOME is NOT /opt/splunk resolves a
-# different LOG_DIR, which is exactly the case this probe regenerates for.
-BR_DEFAULT_LOG_DIR = "/opt/splunk/var/log/bucket_roller"
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -161,6 +171,14 @@ _SPLUNK_HOME = _resolve_splunk_home()
 # bucket_roller.sh line 119. The probe and the script resolve identically.
 LOG_DIR = (os.environ.get("BUCKET_ROLLER_LOG_DIR")
            or os.path.join(_SPLUNK_HOME, "var", "log", "bucket_roller"))
+
+# The packaged default the shipped default/inputs.conf monitors. v1.6.3:
+# $SPLUNK_HOME-relative — default/inputs.conf uses $SPLUNK_HOME monitor paths,
+# which splunkd expands per node (lab-proven p1 9.4.16 at /u01/splunk,
+# evidence 142-path-expansion-proof.txt). Mirrors BR_DEFAULT_LOG_DIR in
+# bin/bucket_roller.sh (single source of truth there — keep in sync).
+# Regeneration now only fires for BUCKET_ROLLER_LOG_DIR overrides.
+BR_DEFAULT_LOG_DIR = os.path.join(_SPLUNK_HOME, "var", "log", "bucket_roller")
 # Audit log the WRITE step targets (mirror bucket_roller.sh line 121).
 AUDIT_LOG = (os.environ.get("BUCKET_ROLLER_AUDIT_LOG")
              or os.path.join(LOG_DIR, "bucket_roller_audit.log"))
@@ -171,7 +189,7 @@ LOCAL_INPUTS = os.path.join(_SPLUNK_HOME, "etc", "apps", "bucket_roller",
                             "local", "inputs.conf")
 INSTANCE_CFG = os.path.join(_SPLUNK_HOME, "etc", "instance.cfg")
 
-# The 7 monitor stanzas the generation logic writes (file|sourcetype) — mirror
+# The 8 monitor stanzas the generation logic writes (file|sourcetype) — mirror
 # of write_inputs_override()'s loop, used ONLY to verify the regenerated conf
 # points at the resolved dir (check b). Keep in sync with the script.
 # v1.6.0: + the CM poller's two report files (cm_replication/cm_counter).
@@ -183,6 +201,7 @@ MONITORED_FILES = (
     ("bucket_roller_replication.tsv", "bucket_roller:replication"),
     ("bucket_roller_cm_replication.tsv", "bucket_roller:replication"),
     ("bucket_roller_cm_counter.tsv", "bucket_roller:cm_counter"),
+    ("bucket_roller_cm_counter_all.tsv", "bucket_roller:cm_counter_all"),
 )
 
 
@@ -328,14 +347,18 @@ def check_inputs_conf():
                     "generation path); report it." % (LOG_DIR, ", ".join(bad)))
         return ("OK",
                 "regenerated %s: all %d monitor stanzas point at the resolved "
-                "dir %s (resolved dir != packaged default %s — the bn747t / "
-                "custom-SPLUNK_HOME case)" % (LOCAL_INPUTS, len(MONITORED_FILES),
-                                              LOG_DIR, BR_DEFAULT_LOG_DIR))
+                "dir %s (resolved dir != packaged default %s — the "
+                "BUCKET_ROLLER_LOG_DIR override case; byte-identical writes "
+                "are skipped, mtime preserved — v1.6.3)"
+                % (LOCAL_INPUTS, len(MONITORED_FILES), LOG_DIR,
+                   BR_DEFAULT_LOG_DIR))
     # no conf: resolved dir == packaged default -> self-heal removal/no-op
     return ("OK",
             "resolved log dir %s == packaged default %s — no override needed "
-            "(the shipped default/inputs.conf already monitors it; a stale "
-            "tool-generated override, if any, was removed)"
+            "(the shipped default/inputs.conf monitors $SPLUNK_HOME paths, "
+            "which splunkd expands per node — lab-proven 9.4.16, evidence "
+            "142-path-expansion-proof.txt; a stale tool-generated override, "
+            "if any, was removed)"
             % (LOG_DIR, BR_DEFAULT_LOG_DIR))
 
 
@@ -377,9 +400,10 @@ def check_index_defined():
 def check_monitor_stanza():
     """btool inputs list shows the EFFECTIVE merged monitor stanzas (default +
     local + apps). Confirm a stanza monitors the audit file under the RESOLVED
-    dir. When resolved dir == default that is the packaged /opt/splunk stanza;
-    when it differs it is the regenerated local stanza. A stale /opt/splunk
-    path while the resolved dir differs is named, with RELOAD_TRUTH."""
+    dir. When resolved dir == default that is the shipped $SPLUNK_HOME-relative
+    stanza (btool shows it literally; splunkd expands it — proof 142); when it
+    differs it is the regenerated local stanza. A stale packaged path while
+    the resolved dir differs is named, with RELOAD_TRUTH."""
     if not os.path.isfile(SPLUNK_BIN):
         return ("WARN",
                 "splunk binary %s not found — cannot run btool to confirm the "
@@ -393,16 +417,24 @@ def check_monitor_stanza():
                 % (rc, tail))
     audit_file = "bucket_roller_audit.log"
     if LOG_DIR == BR_DEFAULT_LOG_DIR:
+        # v1.6.3: the shipped default monitors $SPLUNK_HOME paths; btool
+        # shows the LITERAL stanza name while splunkd expands it at watch
+        # time (proof 142). Accept the literal form OR an expanded absolute
+        # form (e.g. a leftover tool-generated override at the same dir).
+        want_literal = ("[monitor://$SPLUNK_HOME/var/log/bucket_roller/%s]"
+                        % audit_file)
         want = "[monitor://%s/%s]" % (BR_DEFAULT_LOG_DIR, audit_file)
-        if want in out:
+        if want_literal in out or want in out:
             return ("OK",
                     "effective monitor config watches the packaged default "
-                    "path %s (resolved dir == default)" % want)
+                    "($SPLUNK_HOME-relative, expanded per node by splunkd — "
+                    "proof 142): %s" % (want_literal if want_literal in out
+                                        else want))
         return ("FAIL",
-                "no effective monitor stanza for the default audit path %s — "
-                "ingestion of the audit log is not configured. Fix: ensure the "
-                "app's default/inputs.conf is loaded (%s btool inputs list)"
-                % (want, SPLUNK_BIN))
+                "no effective monitor stanza for the default audit path "
+                "(%s or %s) — ingestion of the audit log is not configured. "
+                "Fix: ensure the app's default/inputs.conf is loaded (%s "
+                "btool inputs list)" % (want_literal, want, SPLUNK_BIN))
     # resolved dir != default: the regenerated local stanza must be effective
     want = "[monitor://%s/%s]" % (LOG_DIR, audit_file)
     if want in out:
@@ -429,6 +461,44 @@ def check_monitor_stanza():
 
 SPLUNKD_PID = os.path.join(_SPLUNK_HOME, "var", "run", "splunk", "splunkd.pid")
 RUN_DIR = os.path.join(_SPLUNK_HOME, "var", "run", "splunk")
+# v1.6.3 content-hash marker: written when monitor_runtime VERIFIES the conf
+# as loaded (conf predates splunkd start). A later mtime-only change with
+# identical sha256 is then OK, not WARN — the running splunkd holds this
+# exact content. Basis documented in the row detail.
+INPUTS_VERIFIED_MARKER = os.path.join(_SPLUNK_HOME, "var", "lib",
+                                      "bucket-roller", "inputs_verified.json")
+
+
+def _inputs_sha256():
+    try:
+        with open(LOCAL_INPUTS, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _read_inputs_marker():
+    try:
+        with open(INPUTS_VERIFIED_MARKER, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_inputs_marker(conf_mtime, start_mtime, basis):
+    h = _inputs_sha256()
+    if not h:
+        return
+    try:
+        os.makedirs(os.path.dirname(INPUTS_VERIFIED_MARKER), exist_ok=True)
+        tmp = INPUTS_VERIFIED_MARKER + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"sha256": h, "verified_at": time.time(),
+                       "conf_mtime": conf_mtime, "start_mtime": start_mtime,
+                       "basis": basis}, fh)
+        os.replace(tmp, INPUTS_VERIFIED_MARKER)
+    except OSError:
+        pass  # best effort — the heuristic degrades to mtime-only, never fatal
 
 
 def check_monitor_runtime():
@@ -469,14 +539,34 @@ def check_monitor_runtime():
                 "monitor config was regenerated while splunkd runs, restart "
                 "splunkd and re-run this probe" % (SPLUNKD_PID, RUN_DIR))
     if conf_mtime > start_mtime:
+        # v1.6.3: mtime alone is not staleness — compare the CONTENT with the
+        # hash marker written at the last successful verification. Identical
+        # sha256 = the running splunkd already holds this exact config (an
+        # mtime-only touch, e.g. a pre-v1.6.3 rewrite or a backup restore).
+        marker = _read_inputs_marker()
+        cur = _inputs_sha256()
+        if marker and cur and marker.get("sha256") == cur:
+            return ("OK",
+                    "local/inputs.conf mtime is newer than splunkd's start, "
+                    "but its content is byte-identical (sha256) to what a "
+                    "post-start probe verified at %s (marker %s) — the "
+                    "running splunkd holds this exact monitor config; no "
+                    "restart needed (basis: %s + content-hash marker)"
+                    % (datetime.datetime.fromtimestamp(
+                           marker.get("verified_at", 0)).isoformat(
+                               timespec="seconds"),
+                       INPUTS_VERIFIED_MARKER, basis))
         return ("WARN",
                 "local/inputs.conf changed after splunkd started — the "
                 "running monitor config may be stale; restart splunkd and "
                 "re-run this probe (conf mtime > splunkd start; basis: %s)"
                 % basis)
+    _write_inputs_marker(conf_mtime, start_mtime, basis)
     return ("OK",
             "local/inputs.conf predates splunkd's last start (basis: %s) — "
-            "the running splunkd loaded this monitor config" % basis)
+            "the running splunkd loaded this monitor config (content sha256 "
+            "recorded in %s for mtime-only-change tolerance)"
+            % (basis, INPUTS_VERIFIED_MARKER))
 
 
 # ---------------------------------------------------------------------------

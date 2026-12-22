@@ -1,4 +1,4 @@
-<dashboard version="1.1" label="bucket_roller — CM Setup" script="bucket_roller_cm_setup.js">
+<dashboard version="1.1" label="bucket_roller — CM Setup" script="bucket_roller_cm_setup-1.6.3.js">
   <label>bucket_roller — CM Setup</label>
   <description>Store the cluster-manager connection (base URL, username, password) so the app can run the replication checks automatically. Saving reports two facts immediately: storage and a live connection test. Optional: without a stored credential every other view keeps working exactly as before in your logged-in session.</description>
 
@@ -6,7 +6,10 @@
     LOADING CONTRACT (copied from bucket_roller_start_migration.xml — the
     lab-proven pattern, Splunk 9.4.16):
     - Inline <script> in <html> panels is stripped by the sanitizer; custom JS
-      loads via the root-element `script=` attribute (Simple XML Reference:
+      loads via the root-element `script=` attribute (v1.6.3 CACHE-BUST:
+      VERSION-SUFFIXED FILENAME, bumped every release — query strings on
+      script= are silently REJECTED by Splunk 9.4, lab-proven, evidence
+      143-cache-bust-proof.txt; Simple XML Reference:
       "comma-separated list of custom .js files ... in appserver/static").
     - ROOT IS <dashboard>, NOT <form>: a <form> root WITHOUT a <fieldset> had
       the JS asset XHR-preloaded but never executed (lab finding 2026-12-20).
@@ -16,7 +19,7 @@
     - Save/Clear POST/DELETE same-origin + CSRF to the app's custom REST
       endpoint (default/restmap.conf [script:brcmcreds], admin-only
       capability); Test connection is a GET ?action=test (no CSRF needed,
-      nothing secret in the URL). See appserver/static/bucket_roller_cm_setup.js
+      nothing secret in the URL). See appserver/static/bucket_roller_cm_setup-1.6.3.js
       for the REST/CSRF citations. The password field is type=password and
       WRITE-ONLY: the JS never renders, logs or echoes it after save.
     - v1.6.2: the status line shows TWO facts with icon+word — storage (ok)
@@ -104,10 +107,10 @@
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">After saving: the poller reads the CM's master bucket view with the stored credential and writes the same replication proof rows the CLI produces — no further action needed. The save response tells you both facts at once: storage (ok) and the live connection test — a refused credential (http-401/http-403) or an unreachable CM (timeout/dns/tls/conn-refused) is named by code, never by secret. "Test connection" re-runs that test on the stored credential at any time; a failed poll also surfaces as an honest WARN with the reason on <a class="br-link" href="bucket_roller_cm_proof">CM Proof</a>. Clearing the credential returns the app to zero-credential session mode immediately.</div>
+          <div class="br-muted">After saving: the poller reads the CM's master bucket view with the stored credential and writes the same replication proof rows the CLI produces — no further action needed. The save response tells you both facts at once: storage (ok) and the live connection test — a refused credential (http-401/http-403) or an unreachable CM (timeout/dns/tls/conn-refused) is named by code, never by secret. "Test connection" re-runs that test on the stored credential at any time; a failed poll also surfaces as an honest WARN with the reason on <a class="br-link" href="bucket_roller_cm_proof">CM Proof</a>. Clearing the credential returns the app to zero-credential session mode immediately. v1.6.3: the automatic proof covers the FROZEN PRE bucket set of this node's session runs (new buckets from ongoing ingestion are excluded — done=100% settles); br_scope=all on the poller stanza adds the separate live cluster census in CM Proof.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.2 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.3 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>
