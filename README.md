@@ -1,6 +1,6 @@
 # bucket_roller
 
-**Version 1.7.0** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the proofs from that index. Since v1.7.0 the Start Migration view has **ONE button** (owner order: "I WANT ONLY ONE BUTTON, AND IT HAS TO DO ALL THE THINGS"): one click captures PRE as your session, renames (detached, survives the restart), and the POST verify runs **automatically** after the restart — parity evidence is **index-resident** (app replacement loses nothing) and **cross-peer replica parity** compares the origin count with each replica indexer's count. Full mode (hot roll + REST parity) is **CLI-only** and **refuses without management credentials** (parity guard). Since v1.4.0 the tool is **root-optional**: it runs with the full root posture as root, or in unprivileged customer mode as the `splunk` user (no sudoers entry required) — see "Running without root (customer mode)".
+**Version 1.7.1** — Splunk hot-to-warm bucket roll + GUID-append utility for standalone indexer preparation ahead of an indexer-cluster migration, extended with three customer-deliverable proofs (audit log, eventcount parity, replication proof), packaged as a **Splunk app** that ingests the tool's logs/reports into the `bucket_roller` index — ships a **Calaguard-branded UI** that presents the proofs from that index. Since v1.7.0 the Start Migration view has **ONE button** (single-CTA flow: one click performs capture, rename and automatic verify): one click captures PRE as your session, renames (detached, survives the restart), and the POST verify runs **automatically** after the restart — parity evidence is **index-resident** (app replacement loses nothing) and **cross-peer replica parity** compares the origin count with each replica indexer's count. Full mode (hot roll + REST parity) is **CLI-only** and **refuses without management credentials** (parity guard). Since v1.4.0 the tool is **root-optional**: it runs with the full root posture as root, or in unprivileged customer mode as the `splunk` user (no sudoers entry required) — see "Running without root (customer mode)".
 
 ## Purpose
 
@@ -28,7 +28,7 @@ The repository root contains a standard Splunk app directory `bucket_roller/`:
 bucket_roller/
 ├── appserver/
 │   └── static/
-│       ├── bucket_roller_start_migration-1.7.0.js  # Start Migration view logic (v1.7.0 one button)
+│       ├── bucket_roller_start_migration-1.7.1.js  # Start Migration view logic (v1.7.0 one button)
 │       ├── img/    # calaguard-logo-horizontal-on-dark.svg — official logo in the view header bands
 │       └── fonts/    # Archivo + JetBrains Mono (SIL OFL) for the UI
 ├── default/
@@ -72,7 +72,7 @@ chown -R splunk:splunk /opt/splunk/etc/apps/bucket_roller   # if copied as root
 executable bit is lost — run `chmod 755 $SPLUNK_HOME/etc/apps/bucket_roller/bin/*`
 before the first run: **both `*.sh` AND `*.py`** (scripted inputs — the
 automatic CM poller — exec the `.py` directly via shebang; a flattened
-poller never runs, which was a live customer root cause for scheduled
+poller never runs, which was a live root cause for scheduled
 silence). `brstart` refuses non-executable scripts by design ("migration
 script not found or not executable"); the ingestion self-test's `script_exec`
 preflight row checks every `bin/*.py` and `*.sh` and names this case.
@@ -242,8 +242,7 @@ proof — user-session queries, no credentials):
 | **CM Proof** (`bucket_roller_cm_proof`, v1.5.0) | The session-mode replication proof: the exact user-session queries to run on the cluster MANAGER (`\| rest /services/cluster/master/buckets …` — one row per clustered bucket with replica count + ≥2 verdict) and on any cluster member (peer-side `\| rest /services/cluster/peer/buckets …` — cluster-ack semantics, honest about what members cannot measure), plus screenshot guidance and a panel rendering any census-style placement rows already present in index=bucket_roller. v1.6.0: a **live counter panel** over `bucket_roller:cm_counter` fills automatically every 5 minutes when a CM credential is stored (CM Setup); the paste queries remain the zero-credential fallback. v1.6.2: a **Poll CM now** button (one detached poll, watched verdict) and four distinct empty/pending states — NOT CONFIGURED / PENDING / WARN(+reason) / RESTART NEEDED — instead of an ambiguous "no automatic poll yet". v1.6.3: the counter is the **frozen PRE proof set** of this node's session runs (new buckets excluded; NO MIGRATION SCOPE state when empty) + a separate **Live cluster census (not a migration proof)** panel filled only with `br_scope=all`. v1.6.4: the counter covers the **audit-evidenced indexes** on this node (run files enrich the frozen PRE set; instance-GUID identity without them; NO MIGRATION EVIDENCE state when the audit is empty), filters on `cc_scope`, and carries the **Run dropdown**. |
 | **CM Setup** (`bucket_roller_cm_setup`, v1.6.0) | Opt-in credential form: CM base URL (`https://host:8089`), username, password → saved through Splunk's native `storage/passwords` (encrypted by splunkd itself, `$7$` ciphertext at rest). The password is write-only — never displayed again, never logged, never in a URL. Save / masked status (`user@host`) / Clear; admin-only. Without a stored credential the app behaves exactly as before. v1.6.2: save reports storage AND an immediate live connection verdict; **Test connection** and **Poll CM now** buttons; four-state status (not-configured / pending / ok / warn-fail+reason, plus restart-needed when inputs.conf is newer than splunkd's start). |
 
-**Run selector (v1.6.4, owner order "WHY IS EVERYTHING ONLY THE LATEST RUN?
-GIVE ME THE CHOICE"):** Overview, Movements, Parity, Replication and CM Proof
+**Run selector (v1.6.4 — selectable run scope):** Overview, Movements, Parity, Replication and CM Proof
 carry a **Run dropdown** (`<form>` root + `<fieldset submitButton="false">`,
 `searchWhenChanged=true`; lab-proven that `script=` JS still executes on a
 form root WITH a fieldset — evidence
@@ -295,8 +294,8 @@ see the next section.
 ## Start migration from the UI (v1.3.0)
 
 The app nav carries **Start Migration** (`bucket_roller_start_migration`) as the app's
-action view: a **single-select** candidate list (radio inputs — v1.6.3, owner
-order after the multi-index truncation incident: **one index per run by
+action view: a **single-select** candidate list (radio inputs — v1.6.3, rule
+adopted after the multi-index truncation incident: **one index per run by
 design**; selecting a second index MOVES the selection) populated from a local
 `| dbinspect` search (distinct indexes minus the always-exclude set; the count
 per index is the legacy-bucket directories — `db_*`/`rb_*`/`tb_*` **without** a
@@ -305,8 +304,8 @@ sequentially by volume — proofs are frozen per-run sets, and the SERVER
 enforces the rule too (`brstart mode=session` / `brcapture` refuse multi-index
 argv), ONE red CTA, and a live audit timeline of the latest run below (auto-refresh
 30 s; honest empty states: "no run yet" / actions appear as they happen — never a wall
-of zeros). **v1.7.0 ONE BUTTON** (owner order: *"I WANT ONLY ONE BUTTON, AND IT
-HAS TO DO ALL THE THINGS"*): the view has EXACTLY ONE action button —
+of zeros). **v1.7.0 ONE BUTTON** (single-CTA flow: one click performs capture,
+rename and automatic verify): the view has EXACTLY ONE action button —
 *Migrate selected index — capture, rename, verify*. One click orchestrates the
 whole zero-credential session flow: PRE capture as your session → detached
 session rename (the server restarts ~a minute; the run survives it) → the POST
@@ -398,7 +397,7 @@ If a prerequisite is missing the CSC refuses with the exact reason — never sil
 
 A migration's proofs (Movements / Parity / Replication) read the tool's
 `bucket_roller_audit.log` through `index=bucket_roller`. That path has a classic
-customer trap: on a peer whose `SPLUNK_HOME` is **not** `/opt/splunk` (e.g.
+production trap: on a peer whose `SPLUNK_HOME` is **not** `/opt/splunk` (e.g.
 `/u01/splunk`), the shipped `default/inputs.conf` still monitors the packaged
 `/opt/splunk/var/log/bucket_roller/*` — a path that does not exist there — so
 audit lines are written but **never ingested**. The tool's self-heal regenerates
@@ -442,7 +441,7 @@ its fix. SPL fallback: `| brprobe`, then
 
 ## Running without root (customer mode) — v1.4.0
 
-Customer constraint: the operator **cannot sudo / authenticate as root** on
+Deployment constraint: the operator **cannot sudo / authenticate as root** on
 customer indexers. v1.4.0 makes root OPTIONAL: the script auto-detects the mode
 at startup (`EUID`).
 
@@ -492,7 +491,7 @@ cannot drive splunkd without root.
 
 ## Session mode — zero credentials (v1.5.0)
 
-Customer hard constraint: **migration verification with ZERO credentials** — no
+Hard deployment constraint: **migration verification with ZERO credentials** — no
 credential files, no password env vars, no password CLI flags in the UI flow.
 v1.5.0 makes the whole PRE → rename → verify cycle run as the **logged-in Splunk
 user's session**: every search step is a normal search pipeline (`| dbinspect`
@@ -590,9 +589,9 @@ management credentials are REQUIRED (full mode without them refuses — see
 
 ## v1.7.0 — one button, automatic verify, index-resident parity
 
-Owner demands 2026-12-22 (verbatim) and what shipped:
+What shipped (2026-12-22):
 
-### One button (owner: *"I WANT ONLY ONE BUTTON, AND IT HAS TO DO ALL THE THINGS"*)
+### One button (single-CTA flow: one click performs capture, rename and automatic verify)
 
 The Start Migration view has **exactly one action button** — *Migrate selected
 index — capture, rename, verify*. One click = PRE capture (your session) →
@@ -603,7 +602,7 @@ CTA and the two session step buttons were REMOVED from the UI; the session SPL
 steps remain as fallback TEXT. Single-select is enforced in the DOM (radios)
 AND server-side (`brstart mode=session` / `brcapture` refuse multi-index).
 
-### Automatic verify — saved search `bucket_roller_auto_verify` (owner: the button "has to do ALL the things")
+### Automatic verify — saved search `bucket_roller_auto_verify` (the verify half of the one-button flow)
 
 `default/savedsearches.conf [bucket_roller_auto_verify]` — cron `*/5`, runs as
 its owner (the installing admin's session context): **ZERO credentials**, no
@@ -632,7 +631,7 @@ and gate correctly; idle ticks cost one file scan.
 The one-button flow still migrates; verification then needs the manual SPL
 fallback (`` `br_verify(<idx>)` `` — same zero-credential channel).
 
-### Full mode is CLI-only + credential requirement (owner: *"ITS NOT TINY COSMETIC IF WHEN I USE THE BIG RED BUTTON I LOSE THE DATA I NEED = THE PARITY"*)
+### Full mode is CLI-only + credential requirement (safety rule: a run must never lose the parity data it proves)
 
 Full mode (hot roll + REST parity) produces parity ONLY via management-credential
 REST snapshots. Since v1.7.0 it is **CLI-only** and **REFUSES before any spawn /
@@ -645,7 +644,7 @@ Start Migration view explains this in its UI note. **Credentialed CLI
 behaviour is byte-identical to v1.4.0** (the guard is a no-op when credentials
 are present; `--session` and `--verify` are out of scope).
 
-### Index-resident parity (owner: *"PARITY DATA HAVE TO LIVE IN THE INDEX SO IT DOESNT MATTER IF THE APP GETS REPLACED"*)
+### Index-resident parity (parity data lives in the index, so app replacement loses nothing)
 
 - `brcapture` PRE rows collect as `bucket_roller:eventcount` **`phase=PRE`**
   with `run_id` (pre-1.7.0 `session_snapshot` rows keep rendering — read-only
@@ -676,7 +675,7 @@ old FAIL generation can never mask a newer PASS. The summary names the
 generation timestamp ("generation of <ts>"). The CM Proof frozen counter panel
 applies the same latest-generation check.
 
-### Cross-peer replica parity (owner: *"it should check the event count of the bucket on a DIFFERENT indexer and compare it with the original copy (the eventcount)"*)
+### Cross-peer replica parity (the eventcount of the bucket on a different indexer is compared with the original copy)
 
 - `default/savedsearches.conf [bucket_roller_peer_eventcount]` — cron `*/5`,
   scheduler-owned, ZERO credentials: `dbinspect index=*` scoped to
@@ -776,8 +775,8 @@ copies count regardless of status) and per-index
 - `bucket_roller_cm_counter.tsv` — sourcetype `bucket_roller:cm_counter`,
   the **CM Proof** proof counter panel (X of Y per index, latest poll).
 
-**v1.6.4 audit-evidenced proof scope (owner requirement: "YOU GOTTE GET THE
-INFOS FROM THE BUCKET_ROLLER INDEX"):** the PRIMARY scope is the
+**v1.6.4 audit-evidenced proof scope (provenance comes from the bucket_roller
+index):** the PRIMARY scope is the
 **migrated-index set derived from THIS NODE'S AUDIT** — `index=bucket_roller`
 `sourcetype=bucket_roller:audit`, actions `GUID_RENAME` / `SESSION_RUN` /
 `SESSION_CAPTURE` / `SESSION_VERIFY`, `target_index` (ERROR/WARN variants are
@@ -829,7 +828,7 @@ sudo ./bucket_roller/bin/bucket_roller.sh -m         # multi-index selection mod
 sudo ./bucket_roller/bin/bucket_roller.sh --verify   # re-runnable replication proof only; NO migration
 sudo ./bucket_roller/bin/bucket_roller.sh --yes --indexes web,os   # non-interactive (v1.3.0; what the UI launcher spawns)
 ./bucket_roller/bin/bucket_roller.sh --session --yes --indexes web   # v1.5.0 session mode: rename-only half, zero credentials
-./bucket_roller/bin/bucket_roller.sh --version       # prints 1.7.0
+./bucket_roller/bin/bucket_roller.sh --version       # prints 1.7.1
 ./bucket_roller/bin/bucket_roller.sh --help          # full option list
 ```
 

@@ -35,7 +35,7 @@ CLICKTEST (p1 UI only, Playwright; screenshots 181-190 in this dir):
     bound, enabled. Clear deliberately NOT clicked (would kill the poller
     credential the live proofs depend on).
 
-SEEDED ROWS — CLEANUP IMPOSSIBLE, MARKER + RETENTION (owner-visible residue):
+SEEDED ROWS — CLEANUP IMPOSSIBLE, MARKER + RETENTION (visible residue):
   1. br_seed=v170gen replication generations: 4 generations x 4 lines
      (header + 2 bucket rows + summary) = 16 lines appended to
      /u01/splunk/var/log/bucket_roller/bucket_roller_replication.tsv

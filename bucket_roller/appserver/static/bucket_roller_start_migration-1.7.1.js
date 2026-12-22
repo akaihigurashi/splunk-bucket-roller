@@ -1,14 +1,14 @@
 /* calaguard · bucket_roller — "Start Migration" view logic (v1.7.0).
  *
- * v1.7.0 ONE BUTTON (owner order 2026-12-22, verbatim: "I WANT ONLY ONE
- * BUTTON, AND IT HAS TO DO ALL THE THINGS"): this view has EXACTLY ONE action
+ * v1.7.0 ONE BUTTON — single-CTA flow: one click performs capture, rename and
+ * automatic verify. This view has EXACTLY ONE action
  * button — the red CTA "Migrate selected index — capture, rename, verify".
  * One click orchestrates the whole zero-credential session flow:
  *   step 1  PRE capture as the logged-in user's session (dbinspect pipeline
  *           -> brcapture -> collect into index=bucket_roller as
- *           bucket_roller:eventcount phase=PRE — INDEX-RESIDENT parity,
- *           owner: "PARITY DATA HAVE TO LIVE IN THE INDEX SO IT DOESNT MATTER
- *           IF THE APP GETS REPLACED"),
+ *           bucket_roller:eventcount phase=PRE — INDEX-RESIDENT parity:
+ *           parity data lives in the index, so app replacement loses
+ *           nothing),
  *   step 2  | brstart indexes=<idx> mode=session — the detached rename-only
  *           spawn (stops Splunk, renames, restarts; survives the window),
  *   step 3  WATCH — the POST verify runs AUTOMATICALLY after the restart
@@ -22,8 +22,8 @@
  * credentials — the parity guard, sh + brstart). The ingestion self-test
  * stays available as SPL (| brprobe). Session SPL fallbacks stay as text.
  *
- * v1.6.3 SINGLE-INDEX ENFORCEMENT (owner order post-truncation-incident:
- * "only allow the migration of ONE index at a time"): the candidate list is
+ * v1.6.3 SINGLE-INDEX ENFORCEMENT (post-truncation-incident rule: only ONE
+ * index per migration run): the candidate list is
  * SINGLE-select (radio inputs, name=br-idx), selectedNames() can never
  * return >1; the SERVER enforces the same rule (brstart mode=session /
  * brcapture refuse multi-index argv) — the UI is not the trust boundary.
@@ -38,8 +38,8 @@
  *   Simple XML Reference (help.splunk.com, <dashboard>/<form> root element):
  *   "script — Comma-separated list of custom .js files to load. The files
  *    must be in a folder or subfolder of the appserver/static directory."
- * Hence: <dashboard ... script="bucket_roller_start_migration-1.7.0.js"> and
- * this file at appserver/static/bucket_roller_start_migration-1.7.0.js.
+ * Hence: <dashboard ... script="bucket_roller_start_migration-1.7.1.js"> and
+ * this file at appserver/static/bucket_roller_start_migration-1.7.1.js.
  *
  * DISPATCH MECHANISM (same-origin Splunk REST, lab-proved CSRF contract):
  *   - Splunk Web exposes REST through /en-US/splunkd/__raw/... (plain

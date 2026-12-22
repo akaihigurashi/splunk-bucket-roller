@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """brverify — v1.7.0 SESSION-MODE POST verify (custom search command).
 
-v1.7.0 (owner orders 2026-12-22: "I WANT ONLY ONE BUTTON, AND IT HAS TO DO ALL
-THE THINGS" + "PARITY DATA HAVE TO LIVE IN THE INDEX SO IT DOESNT MATTER IF
-THE APP GETS REPLACED"):
+v1.7.0 (single-CTA flow: one click performs capture, rename and automatic
+verify; parity data lives in the index, so app replacement loses nothing):
   * indexes=auto — the AUTO-VERIFY entry point (saved search
     bucket_roller_auto_verify, every 5 min, zero credentials, survives the
     restart because the scheduler runs it as its owner): discovers the latest
@@ -28,7 +27,7 @@ THE APP GETS REPLACED"):
     index=bucket_roller is the evidence horizon). Run files stay as the
     discovery cache + CLI full-mode compat.
 
-v1.6.3 (live customer truncation incident 2026-12-22): if the PRE run file's
+v1.6.3 (truncation incident 2026-12-22): if the PRE run file's
 REQUESTED indexes (header indexes=) include an index with ZERO PRE rows, the
 verdict is FAIL with reason partial-capture — never PASS on a captured
 subset. The old maxinputs=5000 cap silently truncated the dbinspect pipeline;
@@ -99,7 +98,7 @@ import re
 import sys
 import time
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 # Discovery regex for the run-file header — must stay in lockstep with
 # bucket_roller_capture.py's write_run_file() and bucket_roller.sh's

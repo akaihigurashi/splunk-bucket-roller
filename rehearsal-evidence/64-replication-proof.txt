@@ -35,5 +35,5 @@ SUMMARY line, TSV + index landing). BUT the in-run check fires ~7s after the POS
 i.e. ~19s after SPLUNK_START, before p1 re-announces its buckets to the CM — so every in-run
 verdict undercounts hosts (hosts=1 [splunk-p2], FAIL) although both indexers hold the buckets
 seconds later. Root cause: no wait/retry for peer visibility in run_replication_check().
-Recommendation for owner trial: poll dbinspect-on-CM until hosts>=2 (bounded timeout) before
+Recommendation for trial: poll dbinspect-on-CM until hosts>=2 (bounded timeout) before
 writing verdicts, or re-run the check post-settlement. NOT faked here: in-run rows reported as-is.

@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.7.0 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.7.1 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -24,7 +24,7 @@
 # post-restart re-announcement; (2) roll-hot-buckets no longer depends on an
 # interactive splunk CLI session — it goes over the management REST API with
 # the already-resolved credentials (secret never in argv/echo/logs).
-# v1.4.0 makes root OPTIONAL (customer constraint: the operator cannot sudo on
+# v1.4.0 makes root OPTIONAL (deployment constraint: the operator cannot sudo on
 # customer indexers): EUID==0 keeps EXACTLY the historical root posture; any
 # other user runs in unprivileged mode — no exit, a MODE audit line, every
 # chown/ownership step downgrades to a CHOWN_WARN with the exact admin fix
@@ -42,7 +42,7 @@
 # double-GUID corruption); skips summarize as ONE additive GUID_SKIP audit
 # row per index (shared bucket_name_has_guid() detection).
 # v1.5.0 adds SESSION MODE (--session): migration + verification with ZERO
-# credentials (customer hard constraint: no credential files, no password env
+# credentials (hard deployment constraint: no credential files, no password env
 # vars or CLI flags in the UI flow). Every search/REST step then runs as the
 # LOGGED-IN Splunk user's session — the app's brcapture/brverify custom search
 # commands pipe `| dbinspect` rows (server-side, as that user) into a run file
@@ -59,10 +59,10 @@
 # byte-identically without --session).
 # See README "Running without root (customer mode)" + "Session mode (zero
 # credentials)".
-# v1.7.0 (owner orders 2026-12-22: "I WANT ONLY ONE BUTTON, AND IT HAS TO DO
-# ALL THE THINGS" + "ITS NOT TINY COSMETIC IF WHEN I USE THE BIG RED BUTTON I
-# LOSE THE DATA I NEED = THE PARITY" + "PARITY DATA HAVE TO LIVE IN THE INDEX
-# SO IT DOESNT MATTER IF THE APP GETS REPLACED"): the UI's ONE button is the
+# v1.7.0 (single-CTA flow: one click performs capture, rename and automatic
+# verify; safety rule: a run must never lose the parity data it proves;
+# parity data lives in the index, so app replacement loses nothing):
+# the UI's ONE button is the
 # session flow (capture -> detached rename -> AUTOMATIC post-restart verify
 # via the bucket_roller_auto_verify saved search + brverify indexes=auto);
 # parity evidence (PRE/POST eventcount rows + per-bucket verdicts) is
@@ -73,7 +73,7 @@
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.7.0"
+VERSION="1.7.1"
 
 # Color definitions
 RED='\033[0;31m'
@@ -829,7 +829,7 @@ else
     log INFO "Credential sources: $(cred_source_line)"
 fi
 
-# v1.4.0: ROOT-OPTIONAL (customer constraint: the operator cannot sudo on
+# v1.4.0: ROOT-OPTIONAL (deployment constraint: the operator cannot sudo on
 # customer indexers). EUID==0 -> EXACTLY the historical root posture (every
 # chown/ownership step runs as before). Any other user -> unprivileged mode:
 # NO exit; startup INFO + a MODE audit line (emitted right after the RUN line
@@ -1626,7 +1626,7 @@ take_eventcount_snapshot() {
 #     view; missing-detail cap unchanged at 5 + "...+N more"). Existing audit
 #     row shapes (PARITY per-index, PARITY TOTAL, SNAPSHOT) stay byte-identical.
 #   - v1.4.0 AUDIT addition — PARITY_DETAIL: ONE audit-only line per compared
-#     legacy bucket (the customer ask: the legacy dir name + its eventcount vs
+#     legacy bucket (the per-bucket parity detail: the legacy dir name + its eventcount vs
 #     the renamed dir name + its eventcount + the verdict), emitted per index
 #     right BEFORE that index's aggregate PARITY row, sorted by localId. SAME
 #     scope + join as above (legacy-at-PRE, hot/active out, PRE-keys-only);
@@ -1900,8 +1900,8 @@ cm_configured() {
     [[ -n "$CM_HOST" && -n "$CM_USER" && -n "$CM_PASS" ]]
 }
 
-# v1.6.2 UNIFICATION (owner complaint 2026-12-22: "pending — cluster manager
-# not configured" while a CM Setup credential WAS stored): the v1.4.0
+# v1.6.2 UNIFICATION (2026-12-22 incident: "pending — cluster manager
+# not configured" was shown while a CM Setup credential WAS stored): the v1.4.0
 # env/flags channel and the v1.6 app-stored credential were two channels,
 # one blind to the other. When env/flags/file creds are absent, resolve the
 # STORED credential through the SAME Splunk-encrypted source the poller
@@ -2334,8 +2334,8 @@ if [[ $IS_ROOT -eq 0 ]]; then
     [[ -n "$BR_STARTUP_CHOWN_WARN" ]] && audit CHOWN_WARN - "$BR_STARTUP_CHOWN_WARN"
 fi
 
-# v1.7.0 FULL-MODE PARITY GUARD (owner safety demand: "ITS NOT TINY COSMETIC
-# IF WHEN I USE THE BIG RED BUTTON I LOSE THE DATA I NEED = THE PARITY").
+# v1.7.0 FULL-MODE PARITY GUARD (safety rule: a migration run must never lose
+# the parity data it is supposed to prove).
 # Full mode's parity comes ONLY from management-credential REST snapshots;
 # without LOCAL mgmt credentials the run would migrate + roll hot with NO
 # parity proofs — silent loss of the deliverable. REFUSE before any

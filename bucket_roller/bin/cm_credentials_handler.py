@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """br_cm_credentials — v1.6.3 custom REST handler for CM credential setup.
 
-OWNER ORDER (2026-12-22): store cluster-manager credentials in the app,
+Purpose (v1.6.3): store cluster-manager credentials in the app,
 encrypted with Splunk's own method, so the replication checks can run
 automatically. Password is WRITE-ONLY: never displayed after save, never
 logged, never in a URL. Without stored credentials the app behaves exactly
 as before (session mode untouched) — the poller exits quietly.
 
-v1.6.2 (owner complaint 2026-12-22: "I can add credentials but you don't
-even tell me if connection succeeded"): save now reports TWO facts —
+v1.6.2 (the connection verdict must be reported immediately after save):
+save now reports TWO facts —
 storage AND an immediate live connection test with the submitted credential
 IN MEMORY (GET <cm>/services/server/info, Basic auth, 10 s timeout, TLS
 verify per br_tls_verify). The credential is ALWAYS stored (the CM may be
@@ -80,7 +80,7 @@ import urllib.request
 from splunk.rest import BaseRestHandler
 import splunk.rest as rest
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 APP = "bucket_roller"
 REALM = "bucket_roller_cm"
@@ -91,7 +91,7 @@ STANZA = "credential:%s" % ENTRY_NAME
 
 
 def _resolve_splunk_home():
-    """v1.6.2 ROOT-CAUSE FIX (owner live incident: /u01/splunk node, the
+    """v1.6.2 ROOT-CAUSE FIX (live incident: /u01/splunk node, the
     scripted-input child lacked SPLUNK_HOME -> the naive env default
     resolved /opt/splunk -> passwords.conf 'not found' -> silent forever
     'not configured'). NEVER silently trust a wrong env value:

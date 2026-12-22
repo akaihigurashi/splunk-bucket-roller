@@ -1,4 +1,4 @@
-<form version="1.1" label="bucket_roller — CM Proof" script="bucket_roller_cm_proof-1.7.0.js">
+<form version="1.1" label="bucket_roller — CM Proof" script="bucket_roller_cm_proof-1.7.1.js">
   <label>bucket_roller — CM Proof</label>
   <description>Replication proof, two paths: (1) AUTOMATIC — save a CM credential once in CM Setup (encrypted by Splunk, write-only) and the proof counter panel below fills every 5 minutes. v1.6.4: the proof scope is the AUDIT-EVIDENCED migrated-index set on this node (index=bucket_roller audit actions GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY — older-version runs included); session run files enrich it with the frozen PRE bucket identities when present, otherwise buckets renamed here are identified by this node's instance GUID. Every proof row carries a scope provenance field — pre-1.6.4 all-cluster rows can never render in the proof panels. br_scope=all additionally renders a separate LIVE cluster census panel, clearly labelled, never mixed into the proof. (2) ZERO-CREDENTIAL fallback — the exact user-session FULL-CLUSTER queries to run on the cluster MANAGER (and the peer-side cluster-ack check this node serves), plus any census-style placement rows already present in index=bucket_roller. Without a stored credential every query runs in the operator's own logged-in session.</description>
 
@@ -119,7 +119,7 @@
     dual-binds (splunkjs/ready! + DOMContentLoaded, idempotent) and re-binds
     via MutationObserver (per-node data-br-bound guard).
     v1.6.2 LOADING CONTRACT (same lab-proven pattern as CM Setup / Start
-    Migration): script="bucket_roller_cm_proof-1.7.0.js"
+    Migration): script="bucket_roller_cm_proof-1.7.1.js"
     (v1.6.3 CACHE-BUST: VERSION-SUFFIXED FILENAME — the browser URL is
     unique per app version, so a stale cached JS can never run against new
     markup. Query strings on script= were lab-REJECTED by Splunk 9.4 (the
@@ -307,7 +307,7 @@
           <div class="br-muted">The panel above renders any census-style placement rows present in index=bucket_roller (sourcetype bucket_roller:census_placement — the v3.2.x census line's row contract: bucket_new = the CM master-view title verbatim, rec_index survives the collect-collision rename, ok = "true"/"false" string branches). This app does not produce census rows itself — they appear when the census line runs on the CM; until then the panel honestly shows NO DATA and the queries above are the proof path.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.7.0 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.7.1 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

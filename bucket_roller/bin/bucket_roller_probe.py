@@ -3,7 +3,7 @@
 
 WHAT IT DOES: a zero-credential end-to-end SELF-TEST of the audit-ingestion
 path — file -> inputs.conf monitor stanza -> index=bucket_roller -> visible
-in search. The customer trap it proves/repairs: on a production peer with
+in search. The production trap it proves/repairs: on a production peer with
 SPLUNK_HOME=/u01/splunk, the shipped default/inputs.conf still monitors the
 PACKAGED default /opt/splunk/var/log/bucket_roller/* (a path that does not
 exist there), so nothing is ingested. The tool's self-heal (bucket_roller.sh
@@ -37,7 +37,7 @@ check,status,detail — with the exact fix command on FAIL):
                      packaged path while the resolved dir differs is named,
                      with the RELOAD_TRUTH below (verified on the lab, never
                      assumed).
-  (e) monitor_runtime v1.5.5 (customer incident 2026-12-22, bn747t):
+  (e) monitor_runtime v1.5.5 (incident 2026-12-22, bn747t):
                      filesystem-only staleness heuristic, zero credentials —
                      local/inputs.conf mtime vs splunkd's last start time
                      ($SPLUNK_HOME/var/run/splunk/splunkd.pid mtime; fallback:
@@ -55,7 +55,7 @@ check,status,detail — with the exact fix command on FAIL):
                      marker); conf absent (default-path host) -> OK
                      ("packaged stanza in use"). Non-fatal: never blocks the
                      probe line write.
-  (f) script_exec    v1.5.5 (customer incident 2026-12-22, bn747t): the
+  (f) script_exec    v1.5.5 (incident 2026-12-22, bn747t): the
                      resolved bin/bucket_roller.sh exists AND is executable
                      (os.access X_OK — the exact gate brstart enforces). A
                      zip extracted on Windows flattens unix mode bits to
@@ -67,8 +67,8 @@ check,status,detail — with the exact fix command on FAIL):
                      runs). Missing/non-exec -> WARN with the
                      `chmod 755 <app>/bin/*` fix; non-fatal, same posture
                      as (e).
-  (g) poller_loaded  v1.6.2 (owner incident 2026-12-22: "no automatic poll
-                     yet" while a credential was stored): the CM poller's
+  (g) poller_loaded  v1.6.2 (incident 2026-12-22: "no automatic poll
+                     yet" shown while a credential was stored): the CM poller's
                      scripted-input stanza must exist in the app's conf
                      (default or local inputs.conf) AND the app inputs.conf
                      (default AND local, max mtime) must not be NEWER than
@@ -123,7 +123,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 # Verified truth about whether splunkd picks up a regenerated local/inputs.conf
 # WITHOUT a manual restart — established on the p1 lab (Splunk 9.4.16, gate
@@ -502,7 +502,7 @@ def _write_inputs_marker(conf_mtime, start_mtime, basis):
 
 
 def check_monitor_runtime():
-    """v1.5.5 (customer incident 2026-12-22, bn747t): the self-heal fixes
+    """v1.5.5 (incident 2026-12-22, bn747t): the self-heal fixes
     local/inputs.conf ON DISK, but the RUNNING splunkd keeps the stale
     packaged monitor stanza until restart (RELOAD_TRUTH) — the probe showed
     green btool rows over an empty index. Filesystem-only heuristic, zero
@@ -574,13 +574,13 @@ def check_monitor_runtime():
 # ---------------------------------------------------------------------------
 
 def check_script_exec():
-    """v1.5.5 (customer incident 2026-12-22, bn747t): a zip extracted on
+    """v1.5.5 (incident 2026-12-22, bn747t): a zip extracted on
     Windows flattens unix mode bits — bin/bucket_roller.sh lands 0644 and
     brstart refuses ("migration script not found or not executable", the
     os.access X_OK gate in bucket_roller_start.py). brprobe itself stays
     green because it invokes `bash SCRIPT` explicitly. Mirror brstart's
     exact gate here so the self-test names the problem BEFORE a run hits
-    it. v1.6.2 (customer root cause, scheduled-poller silence): the gate
+    it. v1.6.2 (root cause, scheduled-poller silence): the gate
     covers ALL bin/*.py AND *.sh — scripted inputs exec the .py directly
     via shebang, so a flattened cm_replication_poll.py never runs at all.
     WARN (non-fatal) — the probe line write is unconditional."""
@@ -625,7 +625,7 @@ CM_SCRIPT_STANZA_EXPANDED = "[script://%s/etc/apps/bucket_roller/bin/cm_replicat
 
 
 def check_poller_loaded():
-    """v1.6.2 (owner incident 2026-12-22): a credential was stored but CM
+    """v1.6.2 (incident 2026-12-22): a credential was stored but CM
     Proof said 'no automatic poll yet' — the scripted-input stanza was
     installed AFTER the last splunkd start, so splunkd never scheduled the
     poller, and the v1.6.1 quiet exit wrote no state. Same filesystem-only

@@ -7,7 +7,7 @@ REPRO BEFORE FIX (v1.6.3 installed, evidence 163/164):
   and 8 events sourcetype=bucket_roller:replication (header v1.6.2 + 5
   all-index PASS rows + summary), NO scope fields (pre-1.6.3 contract).
   163: CM Proof frozen counter rendered _internal/_audit/main/br_fixtures
-       (the customer's flood) — newest-header window anchored the seed.
+       (the all-index flood) — newest-header window anchored the seed.
   164: Replication per-bucket rendered the seeded _audit/_internal rows.
 
 FIX PROOF (v1.6.4 deployed, same seeded rows STILL in the index):

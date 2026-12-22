@@ -7,15 +7,15 @@ This document is the story; that one is the raw trail.
 ## 0. Mission and hard constraints
 - Product: `bucket_roller`, Splunk 9.4.x bucket-migration app (roll hot buckets, promote cold,
   rename legacy dirs with instance GUID so the indexer cluster adopts/replicates them).
-- Customer (bnw777p): install position = **legacy indexer only**; **zero credentials** for
-  self-proof; **cannot run CLI remotely** from indexer to CM. Every proof must come from the
+- Delivery position: **legacy indexer only**; **zero credentials** for
+  self-proof; **no remote CLI** from indexer to CM. Every proof must come from the
   app's own read-back machinery writing to indexes `bucket_roller` + `bucket_roller_snapshot`.
 - Proof promise: every migrated bucket = event-count match (pre-rename == post-replication)
   AND placement proof (member node: cluster acknowledgment + rf intent; measured replica counts
   are master-side only — honest gap, see §8.6).
 - Locked spec: /tmp/opencode/v310-SPEC.md (§7 line 218: "spool ends empty or honestly pending").
 
-## 1. Lab topology and standing policies (user orders, all PERMANENT)
+## 1. Lab topology and standing policies
 - CM `172.20.20.91` = bundle distribution only, serves NO UI. p1 `172.20.20.92` = THE test
   node, UI http://172.20.20.92:8000 (admin / lab pw in /tmp/.brlabpw on mgmt). p2
   `172.20.20.93` = replication witness only. akasplunk `.90` not a test node.
@@ -24,7 +24,7 @@ This document is the story; that one is the raw trail.
 - Ship-immediately: one commit per feature; ship as soon as targeted checks pass.
 - Version numbering: single source of truth; bump per shipped change; running version visible
   in UI + health endpoint. Fix rounds on an unreleased version = no bump.
-- Git: commit only; user runs `/push-all`. No tunnels/public exposure without per-task approval.
+- Git: commit only; push runs externally. No tunnels/public exposure without per-task approval.
 - Command hand-off: EXACTLY ONE shell command per message to the user; wait for output.
 - GPU (akallm Basalt engine, `http://10.66.67.200:8094` — LAN IP bind, NOT loopback): keep busy
   while orchestrating; gap-filler `/tmp/opencode/gpu-fill/fill-loop.sh` fires only on ≥240 s
@@ -54,7 +54,7 @@ in removed worktrees, each with live falsification against the pre-fix code):
    forever) + bounded `CONFIRM_RETRIES` with doubling delay; dual-spacing keyless diagnostics.
    Tests 101–105; suite 105; verifier ALL PASS incl. falsification (`100 passed, 5 failed`).
 9. `f1d8f7c` O-3 decision — keyless legacy spool rows (pre-v3.1.0 upgrades) = option (c)
-   DOCUMENT AS KNOWN LIMITATION (user's answer); test 104 pins semantics; CHANGELOG bullet.
+   DOCUMENT AS KNOWN LIMITATION (decision recorded); test 104 pins semantics; CHANGELOG bullet.
    Lab's 2 dev-era keyless rows quarantined OUT of the spool dir operationally
    (`/opt/splunk/var/lib/bucket_roller/quarantine/oneshot-keyless-20261215-154938.txt`).
 10. `08d2ebb` P — confirm read-back window DERIVED FROM RECORD AGE. Root cause (Probe M A/B):
@@ -86,7 +86,7 @@ v3.1.1 (published; suite 117; verifier 8/8 zero findings):
   nothing announced; no double-terminal; ⏹ marker instead of "awaits"). Tests 114–117.
   Releases trees regenerated (lockstep byte-identical sweep).
 
-v3.1.2 (IN FLIGHT at time of writing, user order "fix both"):
+v3.1.2 (IN FLIGHT at time of writing — both fixes in one round):
 - commit 1 — member caveat for test-mode stop window: migration.js + start_migration.xml said
   "Splunk is NOT stopped"; FALSE on cluster members (bin:4369/:4575 document brief M3 fixture
   stop-window; live E2E proved the restart). Wording fixed on every live surface incl. releases.
@@ -101,7 +101,7 @@ v3.1.2 (IN FLIGHT at time of writing, user order "fix both"):
   compact run_end landed fresh → ingest-lag theory DEAD; oneshot channel + auth healthy.
 - Probe M (log-31, 15:54–15:55): A/B controlled POST (same object, spacing only): SPACED JSON
   lands `_time` = record's own old time (Dec-13); COMPACT lands at ingestion time. -30d search
-  proves the run's verify rows ARE in the index at Dec-13 → P root cause confirmed; customer
+  proves the run's verify rows ARE in the index at Dec-13 → P root cause confirmed;
   impact: ANY spool record older than the confirm window hits the permanent tail.
 - Also explained lab noise: `:snapshot` 45 mis-filed copies + 9 `sourcetype={` rows (pre-F-SOURCETYPE
   era) — accepted, age out.
@@ -145,16 +145,16 @@ v3.1.1 C1 `0/3` + C2 `0/4`.
   nuance (fixed in v3.1.2); GPU-draft runbook's stop-window sentence was CORRECT (my earlier
   flag retracted; adoption list corrected).
 
-## 7. User decision register (chronological)
+## 7. Decision register (chronological)
 - O-3 keyless legacy rows: option (c) DOCUMENT AS KNOWN LIMITATION.
-- CM placement mode: census (option B) via master/buckets — DEFERRED post-gate (customer installs
+- CM placement mode: census (option B) via master/buckets — DEFERRED post-gate (delivery is
   indexer-only; CM install not part of delivery).
-- GPU 100% utilization order (2026-12-15): never make the user repeat it.
-- Ship-immediately + one-command hand-off + versioning rules: permanent orders.
-- v3.1.0 published via user `/push-all` (feat-v310 8 commits; main 31 commits incl. local FF).
-- "Go" → v3.1.1 round (cosmetics + argv hygiene). Published (2 commits).
-- "fix both" → v3.1.2 round (member text + node_role fallback). In flight at time of writing.
-- This document: "I NEED THE FULL AUDIT STORY".
+- GPU 100% utilization rule (2026-12-15): keep the engine busy while orchestrating.
+- Ship-immediately + one-command hand-off + versioning rules: permanent lab policies.
+- v3.1.0 published via `/push-all` (feat-v310 8 commits; main 31 commits incl. local FF).
+- v3.1.1 round (cosmetics + argv hygiene), directed same day. Published (2 commits).
+- v3.1.2 round (member text + node_role fallback): both fixes in one round. In flight at time of writing.
+- This document: the consolidated full audit story.
 
 ## 8. Incidents, gotchas, accepted noise
 - p1 Chromium caches webapp assets across splunkd restarts → always CDP cache clear + hard
@@ -176,19 +176,19 @@ v3.1.1 C1 `0/3` + C2 `0/4`.
 ## 9. Open at time of writing
 - v3.1.2 round: fixer running → verifier → deploy v312 → header-auth probe should flip
   node_role to member → click-check the new wording → publish gate (user /push-all).
-- Customer package adoption pass on GPU-filler drafts: strike invented Setup spool counter,
+- Delivery-package adoption pass on GPU-filler drafts: strike invented Setup spool counter,
   keep the (correct) stop-window sentence, test-count sweep, evidence rows 32–34, version sweep
-  to 3.1.2; then customer install scheduling for bnw777p.
+  to 3.1.2; then delivery-window scheduling.
 - CM census: deferred post-gate by decision.
 
 ## 9a. Addendum (Dec 16, post-audit-story): the mismatch verdict
 Requirement-2 audit pull surfaced `verify_verdict` rows flipping `match → mismatch` (pre=2 post=3 delta=1) on the three renamed br_fixtures buckets. READ-ONLY investigator verdict: **DEFECT — false positives from range-sum measurement misattribution**, not real data change.
 - Mechanism: PRE = registration-time range SUM (bucket-roller:3650-3695, br_eventcount.py:549-550); POST = range SUM via `eventstats sum(own_count) by index,startEpoch,endEpoch` (savedsearches.conf:158, br_verify.py:254-257). Test-mode M3 fixture seeding creates synthetic dirs SHARING registered ranges → every test run adds +1/range on untouched buckets.
-- Truth: renamed dirs each eventCount=1, untouched since Dec 13 13:20 rename (ctime-verified). Flip began Dec 15 19:15 (first E2E test run), NOT overnight; second fixture batch Dec 16 08:03 (post=4 delta=2, likely the owner's own UI test run). br_fixtures events physically present but unsearchable (no cols) — delta is pure dbinspect state.
+- Truth: renamed dirs each eventCount=1, untouched since Dec 13 13:20 rename (ctime-verified). Flip began Dec 15 19:15 (first E2E test run), NOT overnight; second fixture batch Dec 16 08:03 (post=4 delta=2, likely a manual UI test run). br_fixtures events physically present but unsearchable (no cols) — delta is pure dbinspect state.
 - Ruled out: basename prefix join (exact vbucket equality), hot-bucket inclusion, window drift.
 - Secondary findings: (a) `| collect` renames `index`→`orig_index` on metadata collision; (b) audit-index visibility oddity — 1552 `bucket_roller:cli` events tsidx-only/cols-less, tstats-visible but plain-search-invisible (CLI sees 40). Determination task assigned with the fix.
 - Fix dispatched (worktree `fix/verify-per-dir-symmetry`, rides v3.1.2): per-dir verdict symmetry (exact-basename pre/post), legacy co-range rows get honest in-code corrective note on next cycle (no fabrication), test pins fixture-pollution guard.
-- Also dispatched same day: owner orders logged — background scene REMOVED entirely (speed; commit 3 of v3.1.2 round), volume `0.0 GB` units bug identified (overview.js:173 `D.gb()` one-decimal GB-only; auto-scale fix queued), history EVENTS `UNAVAILABLE` = honest no-backfill gap (v3.2.0 backfill join), CM census un-deferred for measured ≥2 (requirement 3), headless census install = bundle copy + restart on CM, no UI ever.
+- Also dispatched same day: decisions logged — background scene REMOVED entirely (speed; commit 3 of v3.1.2 round), volume `0.0 GB` units bug identified (overview.js:173 `D.gb()` one-decimal GB-only; auto-scale fix queued), history EVENTS `UNAVAILABLE` = honest no-backfill gap (v3.2.0 backfill join), CM census un-deferred for measured ≥2 (requirement 3), headless census install = bundle copy + restart on CM, no UI ever.
 
 ## 9b. Addendum (Dec 16, ~09:30 UTC): per-dir symmetry fix SHIPPED + proven on p1
 The false-mismatch defect (§9a) is fixed, merged, deployed, and live-proven.
@@ -200,26 +200,26 @@ The false-mismatch defect (§9a) is fixed, merged, deployed, and live-proven.
 - **Honest end-state**: the nine lab fixtures are legacy-scope pending because their per-dir PRE was never persisted (registered before the fix; old PRE files pruned, range-sums only — not re-derivable, no number invented). NEW migration runs register `pre_scope=per_dir` → true 1-vs-1 match. A real customer migration registers per-dir from the first run, so it never sees the legacy-scope state. To show a clean per-dir match live, a fresh migration cycle re-registers baselines.
 
 ## 9c. Addendum (Dec 16, ~11:30 UTC): v3.1.3 SHIPPED — ship-first split, deployed on p1
-The three owner-requested fixes shipped separately from the census round (ship-first split, ETA compressed after owner "SIX HOURS??").
+The three fixes shipped separately from the census round (ship-first split, ETA compressed under a same-day deadline).
 - **Commits**: `ccca99c` (round B: history event backfill join `_run_verify_summary` + `run_verify` payload; `D.vol()` auto-scaling across overview/migration/progress — the "always 0.0 GB" lie gone; legacy-scope delta suppression `pending · n/a · legacy scope` in proofs) + `d9b4e37` (version sweep 3.1.2→3.1.3 all surfaces incl. 14 ?v= busters ×3 trees + view nav pills, CHANGELOG `## v3.1.3`). Tests 136-149, suite **143/0** post-bump, falsification receipts clean (A-E), lockstep 3/3 trees.
 - **Worktree collision incident**: a steering follow-up resumed the wrong child session, which woke in `/tmp/opencode/v320-roundB-wt` mid-implementation by the real agent and reported a concurrent-writer conflict (correctly HOLDing). Resolution: real agent landed `ccca99c` (143/0), reporter's comment-only v3.1.3 retags were absorbed harmlessly, bump dispatched to the same session as sole writer once quiescent. No commits lost, no push by either.
 - **Merged + deployed**: FF main 79645e3→d9b4e37; deploy-p1-v313.sh all markers green, version 3.1.3 on every surface (REST/version.js/status endpoint), role overlay carried, drain delivered=5 kept=0 tail=1.
-- **DL mirror incident + manual push**: shouldipanic.ch/dl was stale at 3.1.1/7f8452e because akaDMZ→GitHub egress timed out repeatedly (dl-sync logs). Owner ordered manual push: built codeload-format zip from the pushed commit locally, ran the tool's own `sync_once` on akaDMZ with injected fetch → both zips v3.1.2/79645e3 staged, public download hash-verified from mgmt.akai (65a998bb… matches page+meta). v3.1.3 reaches the DL on the next owner push (loop or same manual path).
-- **Customer download status**: https://shouldipanic.ch/dl/ serves classic + webapp flavors; v3.1.2 at time of writing, v3.1.3 after push+sync.
+- **DL mirror incident + manual push**: shouldipanic.ch/dl was stale at 3.1.1/7f8452e because akaDMZ→GitHub egress timed out repeatedly (dl-sync logs). The DL was refreshed manually: built codeload-format zip from the pushed commit locally, ran the tool's own `sync_once` on akaDMZ with injected fetch → both zips v3.1.2/79645e3 staged, public download hash-verified from mgmt.akai (65a998bb… matches page+meta). v3.1.3 reaches the DL on the next push (loop or same manual path).
+- **Download status**: https://shouldipanic.ch/dl/ serves classic + webapp flavors; v3.1.2 at time of writing, v3.1.3 after push+sync.
 
 ## 9d. Addendum (Dec 16, ~14:30 UTC): v3.2.0 shipped + CM census LIVE — requirement-3 first measured proof; clicktest catches note-precedence bug (v3.2.1 in flight)
-- **v3.2.0 train out the door**: main `151e431` (census `5f3e558` + merge `40ce74a` + seam-decision `3c4c0fe` + bump `4e27878` + stanza-note fix `151e431`), suite 153/0 at both stages, owner pushed (5 commits). DL mirror re-pushed manually the moment of push (owner order, now permanent in AGENTS.md): classic `345f3dba…` + webapp `bbdd2858…`, both v3.2.0/151e431; public download hash from mgmt.akai == staged hash; page shows v3.2.0 ×2.
-- **p1 deployed** (`deploy-p1-v320.sh`): all markers green (census stanza/seam/guard + owner-decision wording + no-stale-phrase + round-B + per-dir + legacy), version 3.2.0 on every surface, role overlay keeps census DISABLED on member, drain clean, spool intact.
-- **Clicktest** (new permanent policy: NO SHIPPING OF NEW FEATURES WITHOUT CLICKTEST — codified same day after owner order): evidence 35-overview / 36-history / 37-proofs (rehearsal-evidence/). Overview confirms v3.2.0 + the `D.vol()` units fix visually (823.0 KB / 1.1 MB / 117.3 KB — "always 0.0 GB" gone). **Two findings**: Proofs legacy rows render plain `pending` with raw Δ-3/Δ-1 (the v3.1.3 "pending · n/a · legacy scope" pill never appears), and History renders "N not yet measured" instead of "N legacy scope".
-- **Root cause — product bug, index-vs-payload proven**: `br_api.py _join_verify` merges row notes placement-first (`pl.note or ct.note or vd.note`); on member nodes the ack-mode placement note ("cluster master acknowledged bucket; per-indexer replica count is only measurable on the master node…") ALWAYS masks the verdict leg's SUPERSEDED-SCOPE note. Index truth on p1: `verify_verdict` rows DO carry the SUPERSEDED note (counts stanza ran 14:10 UTC; 9 legacy rows + 1 "baseline NEVER fabricated"); the merged API payload carries only ack notes → `proofs.js isLegacyScope()` can never fire and `_run_verify_summary` counts legacy_pending=0 / not_measured=6+3+3. All 12 rows are pre-v3.1.2 registrations (the 08:07 REAL run predates the 08:57 v3.1.2 deploy on p1). Consequence: the §9b "pending + SUPERSEDED-SCOPE" end-state held IN THE INDEX but was unreachable through the merged UI payload on member nodes since the ack leg landed — a design-intent gap no probe had caught (the v3.1.3 pills item went to the owner's test list un-clicked).
+- **v3.2.0 train out the door**: main `151e431` (census `5f3e558` + merge `40ce74a` + seam-decision `3c4c0fe` + bump `4e27878` + stanza-note fix `151e431`), suite 153/0 at both stages, pushed (5 commits). DL mirror re-pushed manually the moment of push (permanent rule): classic `345f3dba…` + webapp `bbdd2858…`, both v3.2.0/151e431; public download hash from mgmt.akai == staged hash; page shows v3.2.0 ×2.
+- **p1 deployed** (`deploy-p1-v320.sh`): all markers green (census stanza/seam/guard + design-decision wording + no-stale-phrase + round-B + per-dir + legacy), version 3.2.0 on every surface, role overlay keeps census DISABLED on member, drain clean, spool intact.
+- **Clicktest** (new permanent policy: NO SHIPPING OF NEW FEATURES WITHOUT CLICKTEST — codified same day): evidence 35-overview / 36-history / 37-proofs (rehearsal-evidence/). Overview confirms v3.2.0 + the `D.vol()` units fix visually (823.0 KB / 1.1 MB / 117.3 KB — "always 0.0 GB" gone). **Two findings**: Proofs legacy rows render plain `pending` with raw Δ-3/Δ-1 (the v3.1.3 "pending · n/a · legacy scope" pill never appears), and History renders "N not yet measured" instead of "N legacy scope".
+- **Root cause — product bug, index-vs-payload proven**: `br_api.py _join_verify` merges row notes placement-first (`pl.note or ct.note or vd.note`); on member nodes the ack-mode placement note ("cluster master acknowledged bucket; per-indexer replica count is only measurable on the master node…") ALWAYS masks the verdict leg's SUPERSEDED-SCOPE note. Index truth on p1: `verify_verdict` rows DO carry the SUPERSEDED note (counts stanza ran 14:10 UTC; 9 legacy rows + 1 "baseline NEVER fabricated"); the merged API payload carries only ack notes → `proofs.js isLegacyScope()` can never fire and `_run_verify_summary` counts legacy_pending=0 / not_measured=6+3+3. All 12 rows are pre-v3.1.2 registrations (the 08:07 REAL run predates the 08:57 v3.1.2 deploy on p1). Consequence: the §9b "pending + SUPERSEDED-SCOPE" end-state held IN THE INDEX but was unreachable through the merged UI payload on member nodes since the ack leg landed — a design-intent gap no probe had caught (the v3.1.3 pills item went to the test list un-clicked).
 - **Fix SHIPPED as v3.2.1 (`f6c599a` fix+test 160, `bde6a9d` bump; suite 154/0; lockstep via the test-146 byte-identical pin caught the first unsynced run)**: note precedence verdict-first (`vd → ct → pl`; match rows keep falling through to the ack context via empty-note falsy). No existing pin asserted the old order; consumers checked (proofs.js pill, `_run_verify_summary`, record.js notes). **Deployed p1** (`deploy-p1-v321.sh`: all markers green incl. the new precedence guard; version 3.2.1 every surface; census stays DISABLED on member; drain delivered=5 kept=0 after the known session-refresh retry; mid-deploy chrome CDP crash recovered — headless shell relaunched on :9222). **CLICKTEST PASSED (evidence 38-proofs-v321-pills / 39-history-v321-backfill)**: Proofs renders **9× "pending · n/a · legacy scope" pills + 3 honest plain pendings** (the baseline-NEVER-fabricated rows), 0 mismatch; History REAL runs render **"count unavailable · 6 legacy scope"** (was "6 not yet measured"), zero "not yet measured" strings in view, TEST rows "(not recorded)" by design; console 0 errors / 0 warnings; header v3.2.1.
 - **CM .91 headless census install — LIVE, requirement 3 MEASURED**:
   - Install path: headless copy (no UI, ever) → splunkd restart → CLI run #1 role probe inconclusive (fail-safe, overlay untouched) → login + CLI run #2 → `node role=master; wrote role-managed block (census disabled=0)`. First manual dispatch failed "cannot be executed because it is disabled" — the overlay was written AFTER splunkd start, so the loaded config still said disabled; restart activated it (loaded state verified: `disabled: False | is_scheduled: True`).
-  - Census produced 0 rows twice with job DONE. Root causes: **(1)** neither `bucket_roller` nor `bucket_roller_snapshot` existed on the CM (the app ships no index definitions — docs: operator-created; `brsetup -action create_indexes` failed HTTP 401 because its "splunk user needs no auth for local management REST" trust, verified on 9.2, does NOT hold on CM 9.4.16) → created both via REST with admin auth (HTTP 201 ×2). CM-LOCAL (repFactor=0) is exactly right per the owner decision ("everything needs to be inside of indexes. no hec" — census rows land CM-local; requirement-3 proof read by searching the CM at audit time); the app wrapper's own cluster warning documents the manager-POST semantics. **(2)** Benign distribution noise: the CM carries p1/p2 as distributed SEARCH peers (REST `/services/search/distributed/peers` → 172.20.20.92/.93), so the stanza's `rest /services/cluster/master/buckets` also executes ON the peers, which answer 503 ("cluster manager is not enabled" — peers never serve the master endpoint). The CM's own local execution still contributes: discriminator ad-hoc `| rest … | stats count` = **298** rows despite the peer 503s.
-  - **First measured proof (CM-local `bucket_roller_snapshot`, sourcetype `bucket_roller:census_placement`)**: 298 master-view rows → scope rule excludes 223 internal (`_internal` 110, `_audit` 105, `_telemetry` 8) → **75 census rows; peers_total histogram {2: 75} — EVERY non-internal bucket measured on exactly 2 indexers; ok=true ×75; status Searchable/Complete**. By rec_index: bucket_roller 39, bucket_roller_snapshot 22, br_fixtures 12, main 2. Rows carry rec_index + guid + verbatim master-view title in bucket_new (the `collect` index-metadata collision workaround holds). **Requirement 3 is now proven in the logs**, searchable on the CM at audit time per the owner decision.
+  - Census produced 0 rows twice with job DONE. Root causes: **(1)** neither `bucket_roller` nor `bucket_roller_snapshot` existed on the CM (the app ships no index definitions — docs: operator-created; `brsetup -action create_indexes` failed HTTP 401 because its "splunk user needs no auth for local management REST" trust, verified on 9.2, does NOT hold on CM 9.4.16) → created both via REST with admin auth (HTTP 201 ×2). CM-LOCAL (repFactor=0) is exactly right per the design decision (everything stays inside indexes, no HEC — census rows land CM-local; requirement-3 proof read by searching the CM at audit time); the app wrapper's own cluster warning documents the manager-POST semantics. **(2)** Benign distribution noise: the CM carries p1/p2 as distributed SEARCH peers (REST `/services/search/distributed/peers` → 172.20.20.92/.93), so the stanza's `rest /services/cluster/master/buckets` also executes ON the peers, which answer 503 ("cluster manager is not enabled" — peers never serve the master endpoint). The CM's own local execution still contributes: discriminator ad-hoc `| rest … | stats count` = **298** rows despite the peer 503s.
+  - **First measured proof (CM-local `bucket_roller_snapshot`, sourcetype `bucket_roller:census_placement`)**: 298 master-view rows → scope rule excludes 223 internal (`_internal` 110, `_audit` 105, `_telemetry` 8) → **75 census rows; peers_total histogram {2: 75} — EVERY non-internal bucket measured on exactly 2 indexers; ok=true ×75; status Searchable/Complete**. By rec_index: bucket_roller 39, bucket_roller_snapshot 22, br_fixtures 12, main 2. Rows carry rec_index + guid + verbatim master-view title in bucket_new (the `collect` index-metadata collision workaround holds). **Requirement 3 is now proven in the logs**, searchable on the CM at audit time per the design decision.
   - Gaps/notes: **(a)** exclusion tally — `br_census.py census_rows` returns an honest `skipped {internal, out_of_scope, unparsable}` count ("never silently dropped"), but the SPL stanza that actually runs filters internally and emits NO tally → follow-up feature (next train; stanza + reference-impl parity + tests), not folded into the v3.2.1 bugfix (run-tests.sh tail conflict risk). **(b)** peer 503 ERROR messages appear in every census job log (noise, documented; CM-local rows unaffected). **(c)** `bucket_roller`/`bucket_roller_snapshot` on the CM are operator-created defaults — retention is operator policy (docs §1).
-- Owner orders codified in AGENTS.md this session: DL re-push is automatic on every splunk-bucket-roller push; push-all replies = compact list only; NO SHIPPING OF NEW FEATURES WITHOUT CLICKTEST (browser proof on p1, agent's job, not the owner's).
-- Open after this addendum: owner push of v3.2.1 (`bde6a9d`) → auto DL re-push (permanent rule); census exclusion-tally feature in flight (v3.2.2, worktree `fix/v322-exclusion-tally`); customer-window scheduling (bnw777p) + GPU-draft adoption pass.
+- Policies codified this session: DL re-push is automatic on every splunk-bucket-roller push; push-all replies = compact list only; NO SHIPPING OF NEW FEATURES WITHOUT CLICKTEST (browser proof on p1, the agent's job).
+- Open after this addendum: push of v3.2.1 (`bde6a9d`) → auto DL re-push (permanent rule); census exclusion-tally feature in flight (v3.2.2, worktree `fix/v322-exclusion-tally`); delivery-window scheduling + GPU-draft adoption pass.
 
 ## 9e. Addendum (Dec 16, ~16:15 UTC): v3.2.2 census exclusion tally SHIPPED — verifier caught a fabrication, live CM proof caught a timestamp defect, both fixed before merge
 - **Feature**: the CM census stanza silently filtered 223/298 internal-index buckets with no record (`br_census.py census_rows` computes an honest `skipped` tally; the stanza never emitted it). v3.2.2 makes every exclusion visible: one `census_summary` event per run carrying total_master_rows + the reference impl's same three skip buckets + emitted/ok split.
@@ -229,7 +229,7 @@ The three owner-requested fixes shipped separately from the census round (ship-f
 - **p1 (v3.2.2)**: deploy markers all green (tally + v3.2.1 precedence + census + round-B + per-dir + legacy + anti-zeros guards), version 3.2.2 every surface, census DISABLED on member (role overlay), drain delivered=5 kept=0 first pass. **Smoke** (v3.2.2 changes no screens — CM-side backend stanza; the applicable gate): UI loads at v3.2.2, console 0 errors/0 warnings.
 - **CM hygiene**: spool cleaned after login (kept=16→0, delivered read-back confirmed); role probe now resolves master on a cached session (fail-safe overlay carry covered the inconclusive run — deploy script should `splunk login` before the CLI run next time).
 - **Environment note**: the headless-shell CDP chrome died twice with the opencode server restarts (ECONNREFUSED :9222); recovery = relaunch chrome-headless-shell on :9222 with the persistent profile. Clicktest evidence 38/39 unaffected.
-- **Unpushed at time of writing**: main `03bdaf2` (7 commits over origin `151e431`: v3.2.1 fix+bump, v3.2.2 feature+bump+2 fixes+wording). Owner push → DL mirror re-push fires automatically (permanent rule), then customer-window scheduling (bnw777p) + GPU-draft adoption pass.
+- **Unpushed at time of writing**: main `03bdaf2` (7 commits over origin `151e431`: v3.2.1 fix+bump, v3.2.2 feature+bump+2 fixes+wording). Push → DL mirror re-push fires automatically (permanent rule), then delivery-window scheduling + GPU-draft adoption pass.
 
 ## 10. Evidence inventory
 - Logs: /tmp/opencode/v310-build/{24..34}-*.log (deploys, drains, probes, proof-checks).

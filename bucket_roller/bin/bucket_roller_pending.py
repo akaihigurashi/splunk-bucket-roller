@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """brpendingcount — v1.7.0 AUTO-VERIFY GATE (generating custom search command).
 
-OWNER ORDER (2026-12-22, verbatim): "I WANT ONLY ONE BUTTON, AND IT HAS TO DO
-ALL THE THINGS". The one red CTA captures PRE, spawns the detached session
+Single-CTA flow: one click performs capture, rename and automatic verify. The
+one red CTA captures PRE, spawns the detached session
 rename and watches; the POST verify runs AUTOMATICALLY after the restart via
 the scheduled search bucket_roller_auto_verify (default/savedsearches.conf,
 every 5 minutes). This command is that search's cheap gate:
@@ -40,7 +40,7 @@ import re
 import sys
 import time
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 # Lockstep with bucket_roller_capture.py / bucket_roller_verify.py /
 # bucket_roller.sh's session_run_header_indexes().
@@ -51,7 +51,7 @@ RUN_HEADER_RE = re.compile(
 # `# phase=RENAMED <iso> by=bucket_roller.sh ...` (session_mark_run).
 RENAMED_TS_RE = re.compile(r"^# phase=RENAMED (\S+)")
 
-STALE_SECONDS = 1800   # 30 min — owner contract: honest WARN, never silent
+STALE_SECONDS = 1800   # 30 min — contract: honest WARN, never silent
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 

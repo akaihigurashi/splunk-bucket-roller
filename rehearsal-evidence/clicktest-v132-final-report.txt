@@ -88,8 +88,8 @@ p2 read-only. Local: /tmp/opencode/br-cdp-login.cjs (helper, contains no secret 
 brpw-extract.py at runtime); screenshots copied from .playwright-mcp into rehearsal-evidence/ (untracked).
 Browser: logged in as admin for the test (found logged out); logout attempted at session end.
 
-== OWNER-TRIAL NOTES ==
-1. Parity/Replication keep=case() fallback bug (Phase 0) — fix before customer demo of multi-run history;
+== TRIAL NOTES ==
+1. Parity/Replication keep=case() fallback bug (Phase 0) — fix before demoing multi-run history;
    single-run installs are unaffected today only by timing luck.
 2. appLogo.png 404: decide whether to ship an appLogo.png or silence the probe; prior round accepted it.
 3. Splunk web sessions die on every splunkd restart (mid-run UI outage is by design; restart-awareness

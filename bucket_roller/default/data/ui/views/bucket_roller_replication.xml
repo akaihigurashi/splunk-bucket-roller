@@ -49,8 +49,7 @@
   </init>
 
   <!--
-    RUN SELECTOR (v1.6.4, owner order "WHY IS EVERYTHING ONLY THE LATEST RUN?
-    GIVE ME THE CHOICE"): the dropdown lists Latest run (default — the
+    RUN SELECTOR (v1.6.4 — selectable run scope: the dropdown lists Latest run (default — the
     newest-proof-evidence window below, unchanged), All runs (union, all
     time), and one option per run boundary (audit RUN / SESSION_RUN lines,
     consecutive boundaries paired; the open last run ends at now; a shell RUN
@@ -74,8 +73,8 @@
     monitor dir — seconds-scale). Fallback: with no RUN line in range, the
     newest-header lookback (-300 s) applies.
 
-    v1.6.2 SCOPING FIX (owner incident 2026-12-22: "pending — cluster manager
-    not configured" shown WHILE a CM Setup credential was stored and the
+    v1.6.2 SCOPING FIX (incident 2026-12-22: "pending — cluster manager
+    not configured" was shown WHILE a CM Setup credential was stored and the
     poller had filled newer verdict rows): the RUN boundary alone let an
     older shell PENDING summary mask NEWER poller rows — the poller writes no
     RUN line, so a later shell run's boundary excluded the poller evidence.
@@ -88,9 +87,9 @@
     counts over a stale pending reason for the same reason. Poller
     provenance: every automatic poll also audits one CM_POLL line.
 
-    v1.6.4 PROVENANCE/SCOPE FIX (owner requirement: the customer still saw
-    _audit + all-index floods from pre-1.6.3 poller rows, and a false
-    no-migration-scope state after older-version migrations): both panels
+    v1.6.4 PROVENANCE/SCOPE FIX (pre-1.6.3 poller rows still rendered
+    _audit + all-index floods, and older-version migrations could produce a
+    false no-migration-scope state): both panels
     filter on rp_scope (frozen|audit) — a field ONLY v1.6.4+ writers emit
     (poller + CLI, on every row/header/summary/pending line; transforms
     extract it, old rows parse but carry no scope). Old all-cluster rows can
@@ -99,7 +98,7 @@
     (subsearch over index=bucket_roller sourcetype=bucket_roller:audit,
     actions GUID_RENAME/SESSION_RUN/SESSION_CAPTURE/SESSION_VERIFY, all
     time) — the SAME derivation the poller uses from the on-disk audit log
-    ("YOU GOTTE GET THE INFOS FROM THE BUCKET_ROLLER INDEX"). The newest-
+    (provenance sourced from index=bucket_roller). The newest-
     header anchor only considers scope-carrying headers.
   -->
 
@@ -216,7 +215,7 @@
           <div class="br-muted">Scope (v1.6.4): the proof covers ONLY indexes with migration evidence in this node's audit (index=bucket_roller, actions GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY) — the same set the panels derive via SPL and the poller derives from the audit log. Session run files enrich the scope with the frozen PRE bucket identities when present (new buckets excluded, done=100% settles); without run files, buckets renamed HERE are identified by this node's instance GUID. Every proof row carries a scope field (rp_scope=frozen|audit) — pre-1.6.4 all-cluster rows can never render here. Full-cluster census: the CM Proof paste-queries, or br_scope=all on the poller stanza. A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran, NO MIGRATION EVIDENCE = neither audit source names a migrated index on this node. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the NEWEST proof evidence across sources — the window anchors on the latest scope-carrying proof header (shell run or automatic CM poll) and the audit RUN boundary, whichever is newer, so an older shell PENDING can never mask newer poller verdicts. Each automatic poll writes a CM_POLL audit line (ok/fail + counts) as its provenance. <strong>Generation semantics (v1.7.0):</strong> each poll = one generation (header timestamp); the summary AND the per-bucket table keep ONLY the latest generation in the selected window (belt-and-braces: per-bucket dedup keeps the newest row per identity) — multiple poll generations can never double-count buckets, and an old FAIL generation can never mask a newer PASS. The summary names the generation timestamp ("generation of &lt;ts&gt;").</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.7.0 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.7.1 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

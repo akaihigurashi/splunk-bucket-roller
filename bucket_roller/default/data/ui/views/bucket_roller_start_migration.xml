@@ -1,6 +1,6 @@
-<dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration-1.7.0.js">
+<dashboard version="1.1" label="bucket_roller — Start Migration" script="bucket_roller_start_migration-1.7.1.js">
   <label>bucket_roller — Start Migration</label>
-  <description>v1.7.0 ONE BUTTON (owner order: "I WANT ONLY ONE BUTTON, AND IT HAS TO DO ALL THE THINGS"): pick ONE index (single-select — one index per run by design since v1.6.3), click the ONE red button — it captures PRE as your session, spawns the detached session rename (server restarts ~a minute, the run survives it), and the POST verify runs AUTOMATICALLY after the restart (saved search bucket_roller_auto_verify, every 5 min, zero credentials). Watch here: the timeline auto-refreshes and the verdict panel renders SESSION_VERIFY when it lands — no second click. Parity evidence is INDEX-RESIDENT (PRE/POST eventcounts + per-bucket verdicts + cross-peer replica counts in index=bucket_roller) — app replacement loses nothing. Full mode (hot roll + REST parity) is CLI-only and requires management credentials — it refuses without them (parity guard).</description>
+  <description>v1.7.0 ONE BUTTON — single-CTA flow: one click performs capture, rename and automatic verify. Pick ONE index (single-select — one index per run by design since v1.6.3), click the ONE red button — it captures PRE as your session, spawns the detached session rename (server restarts ~a minute, the run survives it), and the POST verify runs AUTOMATICALLY after the restart (saved search bucket_roller_auto_verify, every 5 min, zero credentials). Watch here: the timeline auto-refreshes and the verdict panel renders SESSION_VERIFY when it lands — no second click. Parity evidence is INDEX-RESIDENT (PRE/POST eventcounts + per-bucket verdicts + cross-peer replica counts in index=bucket_roller) — app replacement loses nothing. Full mode (hot roll + REST parity) is CLI-only and requires management credentials — it refuses without them (parity guard).</description>
 
   <!--
     WHY THIS VIEW LOOKS THE WAY IT DOES:
@@ -8,7 +8,7 @@
       loads via the root-element `script=` attribute (Splunk 9.4 Simple XML
       Reference lists `script` for dashboard roots — "comma-separated list of
       custom .js files ... in appserver/static"). See
-      appserver/static/bucket_roller_start_migration-1.7.0.js for the REST/CSRF
+      appserver/static/bucket_roller_start_migration-1.7.1.js for the REST/CSRF
       citations (servicesNS/nobody shared-app namespace, POST search/jobs ->
       sid -> dispatchState -> results).
     - ROOT IS <dashboard>, NOT <form> (corrected 2026-12-20; lab finding,
@@ -87,8 +87,8 @@
           <div class="br-h2">1 — Migration candidates (single-select)</div>
           <div class="br-muted" style="margin-bottom:8px">Indexes carrying at least one legacy
           (GUID-less) bucket directory — the same set the CLI would offer. The count is what a
-          run would touch. <strong>One index per run by design</strong> (v1.6.3, owner order
-          after the multi-index truncation incident): selecting a second index MOVES the
+          run would touch. <strong>One index per run by design</strong> (v1.6.3 — multi-index
+          dispatch was removed after a truncation incident): selecting a second index MOVES the
           selection — proofs are frozen per-run sets, and staged runs by volume keep every
           proof complete and auditable. The server enforces the same rule (multi-index
           session dispatches are refused). dbinspect lists loaded buckets; the CLI filesystem
@@ -104,8 +104,8 @@
           </div>
 
           <div class="br-summary" id="br-start-summary">0 indexes selected — one index per run by design</div>
-          <!-- v1.7.0: the ONE action button (owner: "I WANT ONLY ONE BUTTON, AND IT HAS
-               TO DO ALL THE THINGS"). One click = PRE capture (your session) -> detached
+          <!-- v1.7.0: the ONE action button — single-CTA flow: one click performs capture,
+               rename and automatic verify. One click = PRE capture (your session) -> detached
                session rename + restart -> AUTOMATIC post-restart verify (saved search
                bucket_roller_auto_verify) -> verdict + proofs, watched here. -->
           <button type="button" class="br-cta" id="br-start-cta" disabled="disabled">Migrate selected index — capture, rename, verify</button>
@@ -206,7 +206,7 @@
           loses no proof. Retention of index=bucket_roller is the evidence horizon (operator policy).</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.7.0 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.7.1 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

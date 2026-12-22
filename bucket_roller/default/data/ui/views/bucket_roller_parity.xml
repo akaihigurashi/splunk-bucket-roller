@@ -1,6 +1,6 @@
 <form version="1.1" label="bucket_roller — Parity">
   <label>bucket_roller — Parity</label>
-  <description>Eventcount parity proof, scoped to LEGACY buckets at PRE time: the run renames exactly the bucket directories that carried NO GUID suffix at PRE — parity compares those buckets only, pairwise (each legacy bucket's PRE vs POST count, matched by creationTime + localId — the identity that survives GUID_RENAME) and per-index totals. v1.7.0 INDEX-RESIDENT (owner order: "PARITY DATA HAVE TO LIVE IN THE INDEX SO IT DOESNT MATTER IF THE APP GETS REPLACED"): ALL panels read index=bucket_roller only — session PRE/POST rows collect as bucket_roller:eventcount phase=PRE/POST with run_id, per-bucket verdicts as bucket_roller:parity, CLI full-mode snapshots as the TSV events; ZERO run-file/TSV-on-disk dependence for rendering (run files are only the discovery cache). The Run dropdown selects any recorded run (or All runs) and scopes session rows by run_id; Latest run keeps the newest-run window. v1.7.0 also adds CROSS-PEER replica parity (owner: "it should check the event count of the bucket on a DIFFERENT indexer and compare it with the original copy"): each node's peer_eventcount collector generation vs the origin POST count — MATCH / MISMATCH / REPLICA-MISSING, latest generation per host only.</description>
+  <description>Eventcount parity proof, scoped to LEGACY buckets at PRE time: the run renames exactly the bucket directories that carried NO GUID suffix at PRE — parity compares those buckets only, pairwise (each legacy bucket's PRE vs POST count, matched by creationTime + localId — the identity that survives GUID_RENAME) and per-index totals. v1.7.0 INDEX-RESIDENT (parity data lives in index=bucket_roller, so app replacement loses nothing): ALL panels read index=bucket_roller only — session PRE/POST rows collect as bucket_roller:eventcount phase=PRE/POST with run_id, per-bucket verdicts as bucket_roller:parity, CLI full-mode snapshots as the TSV events; ZERO run-file/TSV-on-disk dependence for rendering (run files are only the discovery cache). The Run dropdown selects any recorded run (or All runs) and scopes session rows by run_id; Latest run keeps the newest-run window. v1.7.0 also adds CROSS-PEER replica parity (the eventcount of the bucket on a DIFFERENT indexer is compared with the original copy): each node's peer_eventcount collector generation vs the origin POST count — MATCH / MISMATCH / REPLICA-MISSING, latest generation per host only.</description>
 
   <fieldset submitButton="false">
     <input type="dropdown" token="run_tok" searchWhenChanged="true">
@@ -284,9 +284,8 @@
   </row>
 
   <!--
-    v1.7.0 CROSS-PEER REPLICA PARITY (owner order: "it should check the event
-    count of the bucket on a DIFFERENT indexer and compare it with the original
-    copy (the eventcount)"). Origin = the run's POST eventcount rows (session
+    v1.7.0 CROSS-PEER REPLICA PARITY — compares the eventcount of the bucket on a
+    DIFFERENT indexer with the original copy. Origin = the run's POST eventcount rows (session
     phase=POST collect, host=origin; or CLI _post.tsv). Replicas = each peer's
     bucket_roller_peer_eventcount collector rows (saved search on EVERY node
     with the app; GUID buckets only), LATEST GENERATION PER HOST only (gen_ts;
@@ -434,7 +433,7 @@
           <div class="br-muted">PRE = dbinspect snapshot before the run, POST = after the Splunk restart. Parity is SCOPED to LEGACY buckets at PRE: only bucket directories that carried NO GUID suffix at PRE — the ones the run renames — are compared (PRE rows carry the pre_legacy flag), matched POST by (creationTime, localId) — the pair that survives GUID_RENAME, unlike bucketId. Hot-at-PRE buckets are excluded from the aggregate (their counts keep growing until the stop; session mode never rolls hot — they get verdict NOTE, never FAIL) and new POST buckets are excluded (live ingestion lands in fresh buckets). A scoped PRE bucket missing at POST is a hard FAIL. PENDING means one side has no numeric count. <strong>v1.7.0 index-resident:</strong> every panel reads index=bucket_roller ONLY — session PRE/POST eventcount rows (phase=PRE/POST + run_id), bucket_roller:parity verdict rows, and the audit PARITY_DETAIL statements; run files and on-disk TSVs are cache/CLI-compat, never a rendering dependency. App replacement/upgrade loses nothing; retention of index=bucket_roller is the evidence horizon (operator policy). <strong>Cross-peer replica parity</strong> compares the origin POST count against each replica host's LATEST peer_eventcount generation (each collector dispatch = one generation; older generations never counted) — it needs the app installed on the cluster peers (manager-apps bundle) and a clustered bucket_roller index; without peer rows the panel names the absent state instead of guessing. The replication proof's generation semantics are the same: each poll = one generation; proofs show the latest generation of the selected run (Replication / CM Proof views).</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.7.0 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.7.1 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

@@ -14,7 +14,7 @@ Root cause (view query, bucket_roller_parity.xml):
 - With runs spaced >5 min apart (normal operation) the view is correct; rapid consecutive
   runs cross-contaminate.
 
-Recommendation for owner trial: bound the run window by the run epoch/run_id carried on the
+Recommendation for trial: bound the run window by the run epoch/run_id carried on the
 audit RUN line (or an upper bound at next run start) instead of a ±300 s time heuristic.
 
 Evidence: 61-parity-default-window-contaminated.png (as-shipped default view),

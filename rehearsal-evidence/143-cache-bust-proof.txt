@@ -26,7 +26,7 @@ rejected, alternative: version-suffixed filenames ... prefer query; document pro
    loader does not accept query strings.
 
 3. Side observation: Splunk's own static URLs carry a build/version prefix
-   (/en-US/static/@<build>[.N]/app/...), but the customer incident proved stale
+   (/en-US/static/@<build>[.N]/app/...), but the live incident proved stale
    JS can still run against new markup; an explicit app-version-unique URL is
    required.
 

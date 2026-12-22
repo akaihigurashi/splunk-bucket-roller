@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """brcapture — v1.6.3 SESSION-MODE PRE capture (custom search command).
 
-v1.6.3 (live customer truncation incident 2026-12-22): commands.conf
+v1.6.3 (truncation incident 2026-12-22): commands.conf
 maxinputs is 0 (UNLIMITED) — the old 5000 cap silently truncated the
 dbinspect pipeline and dropped a whole index from the proofs. Defense in
-depth here: ONE index per run by design (multi-index argv REFUSED — owner
-order post-incident), and any requested index that contributed 0 PRE rows
+depth here: ONE index per run by design (multi-index argv REFUSED — rule
+adopted after the incident), and any requested index that contributed 0 PRE rows
 emits a WARN row + a SESSION_CAPTURE_WARN audit line; the run file header
 records captured_indexes=<the indexes that actually contributed rows> so a
 partial capture is never silent.
@@ -15,12 +15,12 @@ them to the run file under $SPLUNK_HOME/var/lib/bucket-roller/runs/
 (<run_id>.tsv, 0600, splunk-writable), then emits the SAME rows enriched
 with run_id/phase so the pipeline's trailing `| collect` indexes them as
 sourcetype=bucket_roller:eventcount phase=PRE (v1.7.0 UNIFIED index-resident
-parity contract — owner order: "PARITY DATA HAVE TO LIVE IN THE INDEX SO IT
-DOESNT MATTER IF THE APP GETS REPLACED"; the pre-1.7.0 session_snapshot
+parity contract — parity data lives in the index, so app replacement loses
+nothing; the pre-1.7.0 session_snapshot
 sourcetype is read-only back-compat, the Parity view still renders its rows).
 The run file stays as the discovery cache for the rename + verify halves.
 
-WHY IT EXISTS (customer hard constraint): migration verification with ZERO
+WHY IT EXISTS (hard deployment constraint): migration verification with ZERO
 credentials — no credential files, no password env vars, no password CLI
 flags in the UI flow. Every REST/search step runs as the LOGGED-IN Splunk
 user's session: `| dbinspect` executes server-side as that user, so this
@@ -76,7 +76,7 @@ import re
 import sys
 import time
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 # Must mirror the row contract of bin/bucket_roller.sh's eventcount snapshots
 # (transforms.conf br-extract-eventcount-row tolerates these shapes) and the
@@ -420,8 +420,8 @@ def main():
         refuse("no indexes selected — usage: | brcapture indexes=<index>"
                " [run_id=<id>] (the dbinspect rows must arrive on stdin: pipe"
                " the v1.4.0 dbinspect query into this command)")
-    # v1.6.3 SINGLE-INDEX ENFORCEMENT (owner order post-truncation-incident:
-    # "only allow the migration of ONE index at a time"). Server-side guard —
+    # v1.6.3 SINGLE-INDEX ENFORCEMENT (post-truncation-incident rule: only ONE
+    # index per migration run). Server-side guard —
     # the UI is single-select, but SPL can still pipe a csv: refuse it here.
     if len(names) > 1:
         refuse("one index per run by design since v1.6.3 — run indexes"

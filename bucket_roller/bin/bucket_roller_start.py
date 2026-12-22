@@ -25,7 +25,7 @@
 # keeps EXACTLY the v1.4.0 behaviour.
 #
 # v1.4.0 — ROOT-OPTIONAL: the spawn runs the script DIRECTLY as the current
-# user (splunk under splunkd) — no sudo, no sudoers entry required (customer
+# user (splunk under splunkd) — no sudo, no sudoers entry required (deployment
 # constraint: the operator cannot authenticate as root on customer indexers).
 # The script auto-detects the mode: as splunk it downgrades root-posture
 # steps with CHOWN_WARN audit lines (see README 'Running without root
@@ -65,11 +65,10 @@ import re
 import subprocess
 import sys
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
-# v1.7.0 FULL-MODE PARITY GUARD (owner safety demand, verbatim: "ITS NOT TINY
-# COSMETIC IF WHEN I USE THE BIG RED BUTTON I LOSE THE DATA I NEED = THE
-# PARITY"). Full mode produces parity ONLY via management-credential REST
+# v1.7.0 FULL-MODE PARITY GUARD (safety rule: a migration run must never lose
+# the parity data it is supposed to prove). Full mode produces parity ONLY via management-credential REST
 # snapshots; in zero-credential posture it would migrate (and roll hot)
 # WITHOUT parity proofs — silent loss of the deliverable. So mode=full is
 # REFUSED before any spawn unless LOCAL management credentials are available:
@@ -296,8 +295,8 @@ def main():
     if mode_reason:
         refuse(mode_reason)
 
-    # v1.6.3 SINGLE-INDEX ENFORCEMENT (owner order post-truncation-incident:
-    # "only allow the migration of ONE index at a time"). SERVER-side guard —
+    # v1.6.3 SINGLE-INDEX ENFORCEMENT (post-truncation-incident rule: only ONE
+    # index per migration run). SERVER-side guard —
     # do not trust the UI: mode=session with a multi-index csv is refused.
     # mode=full (the v1.4.0 CLI path) keeps EXACTLY its old behaviour.
     if mode == "session" and len(names) > 1:
@@ -317,7 +316,7 @@ def main():
     if not (os.path.isfile(SCRIPT) and os.access(SCRIPT, os.X_OK)):
         refuse("migration script not found or not executable: %s" % SCRIPT)
 
-    # v1.7.0 FULL-MODE PARITY GUARD (owner safety demand): refuse BEFORE any
+    # v1.7.0 FULL-MODE PARITY GUARD (safety rule): refuse BEFORE any
     # spawn/log/probe when local management credentials are absent — full
     # mode would migrate + roll hot WITHOUT parity proofs. mode=session and
     # the credentialed CLI path are untouched (additive-only).

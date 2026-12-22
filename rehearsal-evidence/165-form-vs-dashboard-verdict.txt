@@ -1,6 +1,6 @@
 v1.6.4 FORM-vs-DASHBOARD verdict (lab p1 /u01, Splunk 9.4.16, 2026-12-22)
 =========================================================================
-QUESTION (owner order): does script= JS still execute on a <form> root WITH
+QUESTION: does script= JS still execute on a <form> root WITH
 <fieldset submitButton="false"> + dropdown input? (Historic bug was <form>
 WITHOUT fieldset preloaded-but-never-executed.)
 

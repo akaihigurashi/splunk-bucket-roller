@@ -1,9 +1,22 @@
 # Changelog
 
+## 1.7.1 — 2026-12-23
+
+### Changed
+- Documentation and comment cleanup: removed internal workflow references from
+  shipped files (views, bin scripts, conf comments, JS headers, README, this
+  changelog) — neutral technical descriptions only, zero functional change.
+- Build artifacts verified untracked: `__pycache__/` + `*.pyc` are excluded by
+  `.gitignore` and were never committed (no tracked-artifact removal needed).
+- Cache-bust: view JS filenames `-1.7.0.js` → `-1.7.1.js` (all three + every
+  `script=` ref + comment refs). Version lockstep 1.7.1: app.conf,
+  bucket_roller.sh VERSION, all 7 bin/*.py VERSION, 7 view footers, README.
+
 ## 1.7.0 — 2026-12-22
 
-### Added (owner demands 2026-12-22, verbatim — ALL in this one release)
-- **ONE BUTTON** (*"I WANT ONLY ONE BUTTON, AND IT HAS TO DO ALL THE THINGS"*):
+### Added (2026-12-22 — ALL in this one release)
+- **ONE BUTTON** (single-CTA flow: one click performs capture, rename and
+  automatic verify):
   the Start Migration view has EXACTLY ONE action button — *Migrate selected
   index — capture, rename, verify*. One click orchestrates the zero-credential
   session flow: PRE capture as the logged-in user's session (dbinspect →
@@ -35,8 +48,8 @@
   marker-guarded — not a phase marker; discovery ignores it). Disable:
   Settings → Searches, reports and alerts (or `enableSched=0` local override) —
   README documents it + the manual fallback.
-- **FULL-MODE SAFETY** (*"ITS NOT TINY COSMETIC IF WHEN I USE THE BIG RED BUTTON
-  I LOSE THE DATA I NEED = THE PARITY"*): full mode produces parity ONLY via
+- **FULL-MODE SAFETY** (safety rule: a migration run must never lose the parity
+  data it is supposed to prove): full mode produces parity ONLY via
   management-credential REST snapshots, so `mode=full` REFUSES before any
   spawn/rename/roll/stop when no LOCAL management credential is resolvable
   (env `SPLUNK_MGMT_USER`/`SPLUNK_MGMT_PASS`, `--mgmt-user/--mgmt-pass`, or the
@@ -47,8 +60,8 @@
   v1.4.0 behaviour byte-identical (guard no-ops with credentials; `--session`
   / `--verify` out of scope). UI note explains full mode is CLI-with-
   credentials only.
-- **INDEX-RESIDENT PARITY** (*"PARITY DATA HAVE TO LIVE IN THE INDEX SO IT
-  DOESNT MATTER IF THE APP GETS REPLACED"*): `brcapture` PRE rows collect as
+- **INDEX-RESIDENT PARITY** (parity data lives in the index, so app replacement
+  loses nothing): `brcapture` PRE rows collect as
   `bucket_roller:eventcount phase=PRE run_id=…` (pre-1.7.0 `session_snapshot`
   rows keep rendering — read-only back-compat); `brverify` output contract
   ADDITIVE: verdict rows keep the v1.4.0 8-column shape + trailing `run_id` +
@@ -71,9 +84,8 @@
   never mask a newer PASS; verdicts computed on the deduped set only; muted
   "generation of <ts>" line in the summary. Same latest-generation check on
   the CM Proof frozen counter panel (5 s window + `dedup cc_idx`).
-- **CROSS-PEER REPLICA PARITY** (*"it should check the event count of the
-  bucket on a DIFFERENT indexer and compare it with the original copy (the
-  eventcount)"*): `default/savedsearches.conf [bucket_roller_peer_eventcount]`
+- **CROSS-PEER REPLICA PARITY** (the eventcount of the bucket on a DIFFERENT
+  indexer is compared with the original copy): `default/savedsearches.conf [bucket_roller_peer_eventcount]`
   cron `*/5`, scheduler-owned, zero credential — `dbinspect index=*` scoped to
   GUID-carrying buckets (internal indexes excluded), collected as
   `bucket_roller:peer_eventcount` with `gen_ts` generation; runs on EVERY node
@@ -122,7 +134,7 @@
 
 ## 1.6.4 — 2026-12-22
 
-### Fixed (CRITICAL — owner requirement, live customer still angry: proof panels flooded with `_audit` + all-index/all-bucket rows; dead Setup buttons; false "no-migration-scope" after older-version migrations)
+### Fixed (CRITICAL — proof panels flooded with `_audit` + all-index/all-bucket rows; dead Setup buttons; false "no-migration-scope" after older-version migrations)
 - **Root cause A: old-format rows persisted in `index=bucket_roller`.** The
   v1.6.2 poller wrote all-cluster rows; the proof panels anchored on the
   newest header/window, so pre-1.6.3 rows kept rendering until a new scoped
@@ -137,8 +149,8 @@
   (`cm_counter_all`) with its 10-minute age guard. Lab repro on p1: seeded
   old-format all-cluster rows rendered on v1.6.3 (evidence 163/164), ignored
   after the fix (evidence 166+).
-- **Root cause B: scope source (owner verbatim: "YOU GOTTE GET THE INFOS FROM
-  THE BUCKET_ROLLER INDEX").** The migrated-index set is now derived from
+- **Root cause B: scope source (provenance must come from the bucket_roller
+  index).** The migrated-index set is now derived from
   THIS NODE'S AUDIT — actions `GUID_RENAME` / `SESSION_RUN` /
   `SESSION_CAPTURE` / `SESSION_VERIFY`, `target_index` (ERROR/WARN variants
   excluded). UI panels derive it via SPL subsearch over
@@ -168,7 +180,7 @@
 - **Root cause D: stale cached JS.** Cache-bust filenames bumped to
   `-1.6.4.js` everywhere (views + files + suite pins + README refs).
 
-### Added (owner order: "WHY IS EVERYTHING ONLY THE LATEST RUN? GIVE ME THE FUCKING CHOICE")
+### Added (selectable run scope — the user can pick any recorded run, not only the latest)
 - **Run selector on all five proof views** (Overview, Movements, Parity,
   Replication, CM Proof): `<form version="1.1">` root +
   `<fieldset submitButton="false">` + dropdown `run_tok`
@@ -208,7 +220,7 @@
 
 ## 1.6.3 — 2026-12-22
 
-### Fixed (CRITICAL — live customer multi-index session run: one index entirely absent from proofs/logs)
+### Fixed (CRITICAL — live multi-index session run: one index entirely absent from proofs/logs)
 - **Root cause: silent input truncation.** `commands.conf` `[brcapture]`/`[brverify]`
   carried `maxinputs = 5000` (v1.5.0–v1.6.2). splunkd truncates the dbinspect
   pipeline SILENTLY at the cap: the first index consumed the whole budget, the
@@ -233,7 +245,7 @@
   audits `SESSION_CAPTURE_WARN` at rename time for zero-PRE-row requested
   indexes (early warning before the restart).
 
-### Added (owner order post-incident: "only allow the migration of ONE index at a time")
+### Added (post-incident rule: only ONE index per migration run)
 - **Single-index enforcement, UI + server.** Start Migration candidates are
   SINGLE-select (radio inputs `name=br-idx` — selecting a second index MOVES
   the selection); `selectedNames()` can never return >1; summary "1 index
@@ -244,7 +256,7 @@
   (additive-only). README per-index guidance updated from recommendation to
   enforcement; staged runs by volume remain the practice.
 
-### Fixed (owner live reports: Replication flooded with ALL cluster indexes; counter never settles)
+### Fixed (live reports 2026-12-22: Replication flooded with ALL cluster indexes; counter never settles)
 - **Frozen-set proof scoping.** The CM poller's proof scope is now the EXACT
   per-bucket PRE set of this node's session run files (completed +
   incomplete), deduped by bucket identity (creationTime+localId), FROZEN at
@@ -266,7 +278,7 @@
   never mix it in. Paste queries remain the full-cluster path. Muted scope
   lines in CM Proof + Replication state the frozen-set contract.
 
-### Fixed (cache-bust — root cause of the customer's dead Setup buttons / dead probe button)
+### Fixed (cache-bust — root cause of the dead Setup buttons / dead probe button)
 - **Version-suffixed script filenames on every view-root `script=`** (Start
   Migration, CM Proof, CM Setup): `bucket_roller_<view>-1.6.3.js` — the
   browser URL is unique per app version (bumped with every release), so a
@@ -314,7 +326,7 @@
 
 ## 1.6.2 — 2026-12-22
 
-### Added (owner complaints 2026-12-22, live: "I can add credentials but you don't even tell me if connection succeeded" · "pending — cluster manager not configured" while a credential WAS stored · "no automatic poll yet" ambiguity · "i want a poll cm now button")
+### Added (2026-12-22 live findings: the connection verdict was not reported after save · "pending — cluster manager not configured" shown while a credential WAS stored · "no automatic poll yet" ambiguity · on-demand poll needed)
 - **Immediate, honest connection feedback on save.** `cm_credentials_handler`
   POST now runs a live connection test with the submitted credential IN
   MEMORY after storing the ciphertext: GET `<cm>/services/server/info?
@@ -387,7 +399,7 @@
   live immediate poll). README manual one-off now names the verified
   invocation: `SPLUNK_HOME=… SPLUNK_DB=… LD_LIBRARY_PATH=…
   $SPLUNK_HOME/bin/python3 <app>/bin/cm_replication_poll.py`.
-- **ROOT CAUSE fix — exec bit on scripted .py.** Customer root cause for
+- **ROOT CAUSE fix — exec bit on scripted .py.** Root cause for
   scheduled silence: Windows-zip flatten drops +x, and scripted inputs exec
   the `.py` directly via shebang — a flattened `cm_replication_poll.py`
   never runs. All repo `bin/*.py` now ship 755; brprobe's `script_exec`
@@ -408,7 +420,7 @@
   plaintext only on the stdout pipe into UNEXPORTED shell vars, never
   env/argv/logs; `rest_curl` already feeds curl via `--config -`). Session
   mode's SKIPPED semantics unchanged. The PENDING wording no longer
-  suggests password env vars/flags (owner nogo): "cluster manager not
+  suggests password env vars/flags: "cluster manager not
   configured — save a credential in the app's CM Setup view (session-mode
   nodes: the automatic poller fills this view)".
 - **Replication view scoping — an older shell PENDING can never mask newer
@@ -455,7 +467,7 @@
   -u SPLUNK_DB` + Splunk python works (import guard setdefaults); README
   invocation works; 9.4.16 writes the ciphertext to APP-LOCAL
   passwords.conf (no system/local file); zero plaintext in
-  audit/main/launcher logs. Lab left in the good state (owner's credential
+  audit/main/launcher logs. Lab left in the good state (the stored credential
   restored, poller ok).
 
 ## 1.6.1 — 2026-12-22
@@ -490,7 +502,7 @@
 
 ## 1.6.0 — 2026-12-22
 
-### Added (owner order 2026-12-22: CM credentials in the app, Splunk-encrypted, so all checks can run)
+### Added (2026-12-22: CM credentials in the app, Splunk-encrypted, so all checks can run)
 - **CM Setup view** (`bucket_roller_cm_setup.xml` + `bucket_roller_cm_setup.js`,
   nav entry): CM base URL / username / password form; Save POSTs same-origin +
   CSRF to the app's custom REST endpoint; masked status (`user@host`) with the
@@ -543,9 +555,9 @@
 
 ## 1.5.6 — 2026-12-22
 
-### Added (usability — customer feedback 2026-12-22, live migration)
+### Added (usability — 2026-12-22, live migration)
 - **Search macros for the session-mode pipelines** (`default/macros.conf`):
-  the customer declined to type the long step-1a/step-2 SPL pipelines during
+  typing the long step-1a/step-2 SPL pipelines by hand proved too slow during
   a live migration. Shipped short forms, expanding byte-identically to the
   pipelines the Start Migration view dispatches (`dbinspectPipeline()` +
   tails in `appserver/static/bucket_roller_start_migration.js`):
@@ -566,7 +578,7 @@
 
 ## 1.5.5 — 2026-12-22
 
-### Fixed (customer incident 2026-12-22, bn747t, Splunk 9.4.17, /u01/splunk)
+### Fixed (incident 2026-12-22, bn747t, Splunk 9.4.17, /u01/splunk)
 - **Dead-button handler-binding class of bug** (Start Migration view JS):
   `init()` bound the probe/session click handlers LAST — after an unguarded
   `cta.disabled = true` deref of `#br-start-cta` and after dispatch code that
@@ -597,7 +609,7 @@
   index. Older/equal → OK; conf absent (default-path host) → OK ("packaged
   stanza in use"). Non-fatal: never blocks the probe line write.
 - **`script_exec` preflight row** (brprobe): mirrors brstart's exact
-  `os.access(X_OK)` gate on `bin/bucket_roller.sh`. Customer finding: a zip
+  `os.access(X_OK)` gate on `bin/bucket_roller.sh`. Finding: a zip
   extracted on Windows flattens unix mode bits → script lands 0644 → brstart
   refuses "migration script not found or not executable" while brprobe stayed
   green (it invokes `bash SCRIPT` explicitly). Missing/non-exec → WARN naming
@@ -640,7 +652,7 @@
   `| where peers_total<2 | table title, m_index, peers_total` for diagnosing
   stuck counts. Guidance: run on the CM's Splunk UI in your own session, time
   range All time, re-run every ~5 minutes during replication; done =
-  `replicated == total_buckets` (pct 100.0). Owner-requested 2026-12-21 for
+  `replicated == total_buckets` (pct 100.0). Added 2026-12-21 for
   the bn747t-scale migration (~12,847 buckets, multi-TB indexes), where the
   full per-bucket proof table is unwieldy to watch progress.
 - Version bump 1.5.2 → 1.5.3 everywhere it pins the current version: app.conf
@@ -712,7 +724,7 @@ Two fixes; no behaviour change outside the two items below.
 
 ## 1.5.0 — 2026-12-21
 
-**Session mode — migration verification with ZERO credentials.** Customer hard
+**Session mode — migration verification with ZERO credentials.** Hard deployment
 constraint: no credential files, no password env vars, no password CLI flags in the
 UI flow. Every search/REST step of the PRE → rename → verify cycle now runs as the
 logged-in Splunk user's session (`| dbinspect` executes server-side AS THAT USER).
@@ -838,7 +850,7 @@ complete). `BUCKET_ROLLER_RUNS_DIR` overrides the directory.
 
 ## 1.4.0 — 2026-12-21
 
-**Root-optional / unprivileged customer mode.** Customer constraint: the operator
+**Root-optional / unprivileged customer mode.** Deployment constraint: the operator
 cannot sudo / authenticate as root on customer indexers. The migration tool now
 auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
 
@@ -969,8 +981,8 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
   snapshots — fall back to whole-index comparison via `isnull`).
 
 ### Per-bucket pairwise parity panel (feat, view)
-- **New panel in `bucket_roller_parity`** — the customer ask: see each legacy
-  bucket's PRE vs POST count individually (`bucketleg1 == bucketleg1_guid`),
+- **New panel in `bucket_roller_parity`** — the per-bucket parity requirement:
+  see each legacy bucket's PRE vs POST count individually (`bucketleg1 == bucketleg1_guid`),
   not just index totals. Latest run's PRE rows with `ec_pre_legacy=1` (hot
   exclusion kept) joined to POST rows on `(ec_index, ec_creationTime,
   ec_localId)`; one row per legacy bucket with verdict MATCH / MISMATCH (with
@@ -979,7 +991,7 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
   `ec_pre_legacy` (`[^\t]*` — tolerates a blank or absent 7th column); 3/4/5/6
   -column rows still parse (verified against all row shapes).
 - **Audit: `PARITY_DETAIL` — the same pairwise view as audit lines (the
-  customer ask, in audit form).** ONE `PARITY_DETAIL` row per compared legacy
+  per-bucket parity detail, in audit form).** ONE `PARITY_DETAIL` row per compared legacy
   bucket — `<pre-dir> eventcount=<N> -> <post-dir> eventcount=<N>
   verdict=MATCH|MISMATCH` (MISSING: `-> (absent at POST)`) — sorted by
   localId, emitted right before each index's aggregate `PARITY` row. Scope +
@@ -989,8 +1001,8 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
   reported at that snapshot — no name reconstruction; older rows still parse),
   rows without it fall back to `<bucketId> (creationTime=<C>, localId=<L>)`.
   Console + every existing audit shape stay byte-identical (audit-only).
-- **PARITY_DETAIL in the UI** (customer ask: "i need to see those logs in the
-  ui aswell"). **Movements view**: `PARITY_DETAIL` joins the action dropdown,
+- **PARITY_DETAIL in the UI** (added so the same detail renders in the UI).
+  **Movements view**: `PARITY_DETAIL` joins the action dropdown,
   the movements filter and the Index dropdown's dedup search — the table
   renders `when action target_index detail` verbatim (unchanged); the Overview
   MOVEMENTS tile still counts movements only. **Parity view**: NEW panel after
@@ -1041,7 +1053,7 @@ auto-detects its privilege at startup (`EUID`) and runs in one of two postures:
 ## 1.3.2 — 2026-12-21
 
 **All runtime files move into Splunk's own var tree — hardened-host fix.** The
-customer constraint: monitor inputs (and the UI launcher's lock probe) run as the
+deployment constraint: monitor inputs (and the UI launcher's lock probe) run as the
 `splunk` user, and on hardened hosts `/var/log` is often not readable/writable by
 that user — the old default log dir simply did not work there. Everything the tool
 writes now lives in one directory under Splunk's own var tree:

@@ -1,6 +1,6 @@
 # 144 — TRUNCATION REPRODUCTION (p1 /u01, OLD v1.6.2 + maxinputs=50 local override, 2026-12-22)
 
-Owner incident: multi-index session run, one index entirely absent from proofs/logs.
+Incident: multi-index session run, one index entirely absent from proofs/logs.
 Method: local/commands.conf override maxinputs=50 for brcapture/brverify; two-index
 capture indexes=bucket_roller,br_fixtures (dbinspect: bucket_roller=88 rows, br_fixtures=35).
 

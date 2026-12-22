@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """cm_replication_poll — v1.7.0 opt-in CM replication poller (scripted input).
 
-v1.6.4 AUDIT-EVIDENCED PROOF SCOPE + PROVENANCE MARKERS (owner requirement,
-live customer still seeing pre-1.6.3 all-cluster floods AND a false
-no-migration-scope state after older-version migrations — "YOU GOTTE GET
-THE INFOS FROM THE BUCKET_ROLLER INDEX"):
+v1.6.4 AUDIT-EVIDENCED PROOF SCOPE + PROVENANCE MARKERS (pre-1.6.3 poller
+rows could still render all-cluster floods, and older-version migrations
+could produce a false no-migration-scope state — provenance must come from
+the bucket_roller index):
   * PRIMARY scope = the audit-derived migrated-index set on THIS node:
     action GUID_RENAME / SESSION_RUN / SESSION_CAPTURE / SESSION_VERIFY,
     target_index field (GUID_RENAME_ERROR / *_WARN are NOT evidence).
@@ -30,7 +30,7 @@ THE INFOS FROM THE BUCKET_ROLLER INDEX"):
     of poll timing. --resolve-migrated-indexes prints the audit-derived set
     (one index per line) for shell consumers — same helper the poller uses.
 
-v1.6.3 FROZEN-SET PROOF SCOPING (owner live reports 2026-12-22: the Replication
+v1.6.3 FROZEN-SET PROOF SCOPING (2026-12-22 live reports: the Replication
 view flooded with ALL cluster indexes (_audit etc.), and the CM Proof counter
 chased NEW buckets from ongoing ingestion so "done=100%" never settled):
   * The migration proof scope is the EXACT per-bucket PRE set of the session
@@ -59,7 +59,7 @@ replication report. v1.6.2: the quiet exit DOES write the non-secret state
 counter marker + one CM_POLL audit line) so "no automatic poll yet" is
 never ambiguous. The zero-credential session mode of the app is untouched.
 
-v1.6.2 additions (owner complaints 2026-12-22):
+v1.6.2 additions (2026-12-22):
   * cm_poll_status.json ($SPLUNK_HOME/var/lib/bucket-roller/) written on
     EVERY run: {ts, stored, ok, reason, counts?} — the CM Setup handler
     reads it for the four-state status (not-configured / pending / ok /
@@ -137,7 +137,7 @@ import time
 import urllib.request
 import urllib.error
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 APP = "bucket_roller"
 REALM = "bucket_roller_cm"
@@ -146,7 +146,7 @@ STANZA = "credential:%s:%s:" % (REALM, CRED_NAME)
 
 
 def _resolve_splunk_home():
-    """v1.6.2 ROOT-CAUSE FIX (owner live incident: on a /u01/splunk node the
+    """v1.6.2 ROOT-CAUSE FIX (live incident: on a /u01/splunk node the
     scripted-input child can lack SPLUNK_HOME in env -> the naive env
     default resolved /opt/splunk -> passwords.conf 'not found' -> silent
     quiet-exit 'not configured' forever while the handler showed stored ok).

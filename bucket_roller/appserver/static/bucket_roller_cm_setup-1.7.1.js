@@ -8,7 +8,7 @@
  * DOMContentLoaded (idempotent boot guard), and a MutationObserver re-binds
  * whenever the view wrapper re-materializes (per-node data-br-bound guard).
  * A visible muted no-JS fallback block in the view names the manual paths
- * and the console-404 check for this file (bucket_roller_cm_setup-1.7.0.js).
+ * and the console-404 check for this file (bucket_roller_cm_setup-1.7.1.js).
  *
  * v1.6.3: Test connection / Poll CM now (and Save/Clear) handlers are bound
  * UNCONDITIONALLY at init, each null-guarded — no early return can skip a
@@ -23,7 +23,7 @@
  * password is WRITE-ONLY: this file never renders, logs, echoes or stores
  * it anywhere after the Save POST — the status surface shows user@host only.
  *
- * v1.6.2 (owner complaint: "you don't even tell me if connection succeeded"):
+ * v1.6.2 (the connection verdict must be visible immediately after save):
  * the status line shows TWO facts — storage (ok) AND the live connection
  * verdict the handler now returns on save: (ok) with the authenticated
  * user + Splunk version, or (warn)/(fail) with a reason CODE only
@@ -40,17 +40,17 @@
  * warn-fail+reason — plus input-not-loaded(restart) when inputs.conf is
  * newer than splunkd's start. Never an ambiguous silence.
  *
- * LOADING MECHANISM (same contract as bucket_roller_start_migration-1.7.0.js):
+ * LOADING MECHANISM (same contract as bucket_roller_start_migration-1.7.1.js):
  * inline <script> in Simple XML <html> panels is stripped by the sanitizer;
  * the documented way is the root-element `script=` attribute (Simple XML
  * Reference, <dashboard> root: "comma-separated list of custom .js files ...
  * in appserver/static"), and the root must be <dashboard> — a <form> root
  * without a <fieldset> preloaded but never executed the asset (lab finding
  * 2026-12-20, Splunk 9.4.16). Hence bucket_roller_cm_setup.xml carries
- * script="bucket_roller_cm_setup-1.7.0.js" and the form is JS-generated DOM.
+ * script="bucket_roller_cm_setup-1.7.1.js" and the form is JS-generated DOM.
  *
  * DISPATCH MECHANISM (same-origin Splunk REST, lab-proved CSRF contract —
- * citations as in bucket_roller_start_migration-1.7.0.js):
+ * citations as in bucket_roller_start_migration-1.7.1.js):
  *   - Splunk Web exposes REST through /en-US/splunkd/__raw/... (plain
  *     /services/... 404s under the locale prefix).
  *   - The app's custom endpoint: /servicesNS/nobody/bucket_roller/
