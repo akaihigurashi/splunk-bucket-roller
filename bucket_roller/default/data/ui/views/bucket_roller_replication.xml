@@ -3,17 +3,29 @@
   <description>Replication proof: every GUID bucket checked against the cluster manager via dbinspect — present on at least two indexers? (bucket_roller:replication events in index=bucket_roller).</description>
 
   <!--
-    RUN BOUNDARY (v1.3.2 fix): both tables are scoped to the latest run — rows
-    with _time >= (epoch of the most recent RUN line in
-    sourcetype=bucket_roller:audit) - 120 (TOL). Ordering evidence
+    RUN BOUNDARY (v1.3.2 fix): rows with _time >= (epoch of the most recent
+    RUN line in sourcetype=bucket_roller:audit) - 120 (TOL). Ordering evidence
     (bin/bucket_roller.sh): flock first, then the RUN audit line, then the
     replication TSV — every row of the latest run was written AFTER the RUN
     line, and TSV _time (ingestion time, pinned by props.conf TIME_PREFIX=^$)
     is >= write time: all current-run rows pass for any TOL >= 0. TOL=120
     absorbs ingestion/clock skew between the audit log and the TSV file (same
     monitor dir — seconds-scale). Fallback: with no RUN line in range, the
-    previous newest-header lookback (-300 s) applies so data from before this
-    fix still displays.
+    newest-header lookback (-300 s) applies.
+
+    v1.6.2 SCOPING FIX (owner incident 2026-12-22: "pending — cluster manager
+    not configured" shown WHILE a CM Setup credential was stored and the
+    poller had filled newer verdict rows): the RUN boundary alone let an
+    older shell PENDING summary mask NEWER poller rows — the poller writes no
+    RUN line, so a later shell run's boundary excluded the poller evidence.
+    Both panels now anchor on the NEWEST proof evidence across sources:
+    keep window = max(run_epoch - 120, latest_hdr - 300), where latest_hdr is
+    the newest replication proof header _time (shell OR poller — same row
+    contract). The RUN-boundary behavior survives when no newer proof header
+    exists; a shell PENDING older than the newest poller header falls out of
+    the window and can never mask it. The summary detail prefers checked
+    counts over a stale pending reason for the same reason. Poller
+    provenance: every automatic poll also audits one CM_POLL line.
   -->
 
   <row>
@@ -58,11 +70,11 @@
 | search sourcetype=bucket_roller:replication
 | eval hdr_time=if(isnotnull(proof_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
-| eval keep=case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)
+| eval keep=case(isnotnull(run_epoch) AND isnotnull(latest_hdr), if(_time &gt;= max(run_epoch - 120, latest_hdr - 300), 1, 0), isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)
 | where keep=1
 | stats count as rows, max(rp_checked) as checked, max(rp_pass) as passed, max(rp_fail) as failed, latest(rp_pending_reason) as pending_reason
 | eval state=case(rows=0,"NO DATA",isnotnull(checked),if(failed&gt;0,"FAIL","PASS"),isnotnull(pending_reason),"PENDING",true(),"UNKNOWN")
-| eval detail=case(rows=0,"No replication proof ingested yet. To produce one: run bucket_roller/bin/bucket_roller.sh on this indexer with --cm-host/--cm-user/--cm-pass (cluster manager), or re-run just the check with --verify.",isnotnull(pending_reason),"Cluster manager issue when the proof ran: "+pending_reason,true(),checked+" GUID buckets checked via the cluster manager.")
+| eval detail=case(rows=0,"No replication proof ingested yet. Save a CM credential in the app's CM Setup view — the automatic poller fills this view — or run bucket_roller.sh --verify on this indexer.",isnotnull(checked),checked+" GUID buckets checked via the cluster manager (newest proof evidence: shell run or automatic CM poll).",isnotnull(pending_reason),"Cluster manager issue when the proof ran: "+pending_reason,true(),"No summary line in the newest proof window.")
 | eval checked_show=if(isnull(checked),"-",tostring(checked))
 | eval passed_show=if(isnull(passed),"-",tostring(passed))
 | eval failed_show=if(isnull(failed),"-",tostring(failed))
@@ -89,7 +101,7 @@
 | search sourcetype=bucket_roller:replication
 | eval hdr_time=if(isnotnull(proof_ts),_time,null())
 | eventstats max(hdr_time) as latest_hdr
-| eval keep=case(isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)
+| eval keep=case(isnotnull(run_epoch) AND isnotnull(latest_hdr), if(_time &gt;= max(run_epoch - 120, latest_hdr - 300), 1, 0), isnotnull(run_epoch), if(_time &gt;= run_epoch - 120, 1, 0), isnotnull(latest_hdr) AND _time &gt;= latest_hdr - 300, 1, true(), 0)
 | where keep=1
 | eventstats latest(rp_pending_reason) as pend_reason
 | search rp_verdict=*
@@ -117,10 +129,10 @@
     <panel>
       <html>
         <div class="br">
-          <div class="br-muted">A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the latest run via the audit log's RUN boundary; with no run recorded, the view falls back to the newest proof window.</div>
+          <div class="br-muted">A GUID bucket must be present on at least two indexers (dc(splunk_server) via the cluster manager). PASS = replicated, FAIL = on too few indexers, PENDING = the cluster manager was not configured or reachable when the proof ran. Summary counts come from the report's own summary line; per-bucket rows from the same run's verdict rows. Rows are scoped to the NEWEST proof evidence across sources — the window anchors on the latest proof header (shell run or automatic CM poll) and the audit RUN boundary, whichever is newer, so an older shell PENDING can never mask newer poller verdicts. Each automatic poll writes a CM_POLL audit line (ok/fail + counts) as its provenance.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.1 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.2 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>

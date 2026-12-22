@@ -1,0 +1,30 @@
+bucket_roller v1.6.2 clicktest (p1 UI, 2026-12-22) — console evidence
+=====================================================================
+Whole Playwright session: 185 error-level messages.
+  - ERR_CONNECTION_REFUSED (services/messages, server/health polling):
+    all timestamped during the PLANNED splunkd restart for the 1.6.2
+    install — the page was left open across the restart; they stop once
+    splunkd is back.
+  - KV-store 503 (RecentlyViewedKO, Splunk-internal platform noise):
+    reproduces on untouched views too (known since the v1.6.0 clicktest).
+Since the last navigation (post-restart clicktest pages): exactly 1
+error = the platform RecentlyViewedKO 503. No app JS errors.
+
+Steps verified via DOM reads + screenshots 132–141:
+  132 CM Setup: storage (ok) + connection ok + counts (four-state GET)
+  133 Test connection: "reachable, authenticated as admin, Splunk 9.4.16"
+  134 Poll CM now: detached spawn -> watched verdict ok + counts + panel note
+  135 CM Proof: live counter 7 indexes (poller rows) + poll status ok
+  136 CM Proof: Poll CM now verdict ok + counts
+  137 Replication: poller evidence selected (summary 610/575/35, newest-
+      evidence scoping, new detail wording)
+  138 Save WRONG password: storage (ok) + connection (fail) http-401,
+      password field emptied (write-only)
+  139 Test connection on stored wrong cred: http-401 masked verdict
+  140 Clear: "not configured — no CM credential stored on this node"
+  141 Restore good lab credential: connection ok, immediate poll verdict
+Server-side: ciphertext ONLY in app-local passwords.conf (9.4.16 path
+proof; no system/local/passwords.conf), audit CM_CREDS_SAVED/TESTED(ok|
+http-401)/CLEARED + CM_POLL ok/not-configured/decrypt-failed history,
+zero plaintext in audit/main/launcher logs (grep count 0).
+Final lab state: good credential restored, poller ok (610 buckets).

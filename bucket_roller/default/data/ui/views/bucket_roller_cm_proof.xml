@@ -1,4 +1,4 @@
-<form version="1.1" label="bucket_roller — CM Proof">
+<dashboard version="1.1" label="bucket_roller — CM Proof" script="bucket_roller_cm_proof.js">
   <label>bucket_roller — CM Proof</label>
   <description>Replication proof, two paths: (1) AUTOMATIC — save a CM credential once in CM Setup (encrypted by Splunk, write-only) and the live counter panel below fills every 5 minutes; (2) ZERO-CREDENTIAL fallback — the exact user-session queries to run on the cluster MANAGER (and the peer-side cluster-ack check this node serves), plus any census-style placement rows already present in index=bucket_roller. Without a stored credential every query runs in the operator's own logged-in session.</description>
 
@@ -40,6 +40,16 @@
           .br-query { background: #faf8f7; border: 1px solid #e3d8e0; border-radius: 8px; padding: 12px 16px; margin: 8px 0 16px 0; overflow-x: auto; }
           .br-foot { border-top: 1px solid #e3d8e0; margin-top: 24px; padding-top: 12px; color: #5f5360; font-size: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
           .br-foot .br-wordmark { font-size: 14px; color: #3a1030; }
+          .br-cta2 { background: #3a1030; color: #ffffff; border: none; border-radius: 8px; padding: 10px 22px; font-family: Archivo, 'Helvetica Neue', Arial, sans-serif; font-weight: 600; font-size: 15px; cursor: pointer; }
+          .br-cta2:disabled { opacity: 0.45; cursor: default; }
+          .br-status { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; border: 1px solid #e3d8e0; border-radius: 8px; background: #ffffff; padding: 10px 14px; margin-top: 12px; font-size: 14px; }
+          .br-status .br-icon { font-weight: 700; color: #3a1030; }
+          .br-status .br-fact { display: flex; gap: 10px; align-items: baseline; flex-basis: 100%; }
+          .br-ok { border-left: 4px solid #1d7348; }
+          .br-warn { border-left: 4px solid #94530a; }
+          .br-warn .br-icon { color: #94530a; }
+          .br-fail { border-left: 4px solid #d8232a; }
+          .br-link { color: #3a1030; font-weight: 600; text-decoration: underline; }
         </style>
         <div class="br">
           <div class="br-band">
@@ -47,6 +57,35 @@
             <span class="br-band-title">bucket_roller — customer proofs · cluster manager (CM) proof</span>
           </div>
           <div class="br-muted" style="margin-bottom:8px">Session mode ships ZERO credentials, so the in-run replication proof is skipped by design on migrated nodes (the run audits one REPLICATION line naming this view). The replication proof itself runs HERE — in YOUR logged-in session, on the cluster manager. No credential files, no password env vars, no password flags anywhere.</div>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <!--
+    v1.6.2 LOADING CONTRACT (same lab-proven pattern as CM Setup / Start
+    Migration): the root is <dashboard> with script="bucket_roller_cm_proof.js"
+    — a <form> root WITHOUT a <fieldset> preloaded but never executed the
+    asset (lab finding 2026-12-20, Splunk 9.4.16). This view has no Simple
+    XML inputs; the Poll-CM-now button + status line are JS-driven DOM.
+    The button POSTs action=poll to the app's br_cm_credentials endpoint
+    (admin-only capability): ONE detached poller run, no blocking on the CM
+    census; the JS then watches GET status (~3 s cadence, bounded ~90 s,
+    AbortController) for the verdict. Brand: aubergine interface fill —
+    this view has no red CTA.
+  -->
+  <row>
+    <panel>
+      <html>
+        <div class="br">
+          <div class="br-card">
+            <div id="br-cmpoll">
+              <div class="br-muted" style="margin-bottom:10px">Run one automatic check right now with the stored credential — no password re-entry. The verdict appears below; the counter panel and the <a class="br-link" href="bucket_roller_replication">Replication</a> view reflect it once ingested.</div>
+              <button type="button" id="br-cmpoll-now" class="br-cta2">Poll CM now</button>
+              <div id="br-cmpoll-status" class="br-status" style="display:none"></div>
+              <div class="br-muted" style="margin-top:10px">The credential and the automatic checks are per-node: save on each indexer whose views you want filled. Every automatic poll writes a CM_POLL audit line (ok/fail + counts) as its provenance.</div>
+            </div>
+          </div>
         </div>
       </html>
     </panel>
@@ -62,13 +101,20 @@
 | eventstats max(hdr_time) as latest_hdr
 | where _time &gt;= latest_hdr - 60
 | eval warn=if(isnotnull(cc_warn_reason),cc_warn_reason,null())
-| eventstats latest(warn) as run_warn
+| eval state=if(isnotnull(cc_state),cc_state,null())
+| eventstats latest(warn) as run_warn, latest(state) as run_state
 | search cc_idx=*
 | table cc_idx cc_total cc_replicated cc_pct cc_lagging_count cc_lagging_sample
 | sort - cc_total
-| appendpipe [ stats count as c, latest(run_warn) as w | where c=0
-              | eval cc_idx=if(isnotnull(w),"WARN","NO DATA"), cc_total="-", cc_replicated="-",
-                     cc_pct=if(isnotnull(w),w,"No automatic poll yet — save a CM credential in CM Setup, or use the paste queries below."),
+| appendpipe [ stats count as c, latest(run_warn) as w, latest(run_state) as s | where c=0
+              | eval cc_idx=case(isnotnull(w),"WARN", s=="not-configured","NOT CONFIGURED", s=="pending","PENDING", s=="input-not-loaded","RESTART NEEDED", s=="wrong-home","HOME MISMATCH", true(),"NO DATA"),
+                     cc_total="-", cc_replicated="-",
+                     cc_pct=case(isnotnull(w),if(match(w,"refused the stored credential"),"(fail) ","(warn) ")+w,
+                                 s=="not-configured","(i) not configured — save a credential in CM Setup on this node (the checks are per-node).",
+                                 s=="pending","(i) stored — first check running/pending (≤1 min with the immediate poll).",
+                                 s=="input-not-loaded","(warn) automatic poller not loaded — restart splunkd (inputs.conf changed after splunkd started).",
+                                 s=="wrong-home","(warn) SPLUNK_HOME mismatch — the poller resolved a different home; check the service environment / restart splunkd.",
+                                 true(),"No automatic poll yet — save a CM credential in CM Setup, press Poll CM now, or use the paste queries below."),
                      cc_lagging_count="-", cc_lagging_sample="-" ]
 | rename cc_idx as index, cc_total as total_buckets, cc_replicated as replicated, cc_pct as pct, cc_lagging_count as lagging, cc_lagging_sample as lagging_sample</query>
           <earliest>-1d@d</earliest>
@@ -86,7 +132,7 @@
       <html>
         <div class="br">
           <div class="br-h2">0 — Replication counter (run first during replication)</div>
-          <div class="br-muted" style="margin-bottom:8px">v1.6.0: with a CM credential saved in <a href="bucket_roller_cm_setup" style="color:#3a1030;font-weight:600;text-decoration:underline">CM Setup</a>, the panel above fills AUTOMATICALLY every 5 minutes (same X-of-Y semantics, latest poll). The paste queries below remain the zero-credential fallback — they run in YOUR logged-in session on the cluster manager.</div>
+          <div class="br-muted" style="margin-bottom:8px">v1.6.0: with a CM credential saved in <a href="bucket_roller_cm_setup" style="color:#3a1030;font-weight:600;text-decoration:underline">CM Setup</a>, the panel above fills AUTOMATICALLY every 5 minutes (same X-of-Y semantics, latest poll) — and right after a successful save in CM Setup, which reports the connection verdict immediately. A failed connection surfaces here as a WARN row with its reason code. The paste queries below remain the zero-credential fallback — they run in YOUR logged-in session on the cluster manager.</div>
           <div class="br-muted">On TB-scale replications (thousands of buckets, multi-TB indexes) the full per-bucket proof table of section 1 is unwieldy to watch — run this counter FIRST for progress at a glance. Same steps as section 1: sign in to the Splunk UI on the cluster MANAGER in YOUR session, paste query (a), set the time range to <strong>All time</strong>, press <strong>Run</strong>. One row per index: <span class="br-mono">total_buckets</span> (the Y of "X of Y"), <span class="br-mono">replicated</span> (the X) and <span class="br-mono">pct</span>. Re-run every ~5 minutes during the replication; <strong>done = replicated == total_buckets (pct 100.0)</strong> on every row. Query (b) is the lagging drilldown — the buckets still below 2 replicas — for diagnosing stuck counts. Same semantics note as section 1: <span class="br-mono">peers_total</span> counts peers carrying a server_name REGARDLESS of status (a replica copy exists there; streaming replicas count) — a peer without server_name is not countable (the census/SPL foreach idiom).</div>
           <div class="br-muted" style="margin-top:12px"><strong>(a) Counter — X of Y replicated per index</strong></div>
           <div class="br-query br-mono">| rest /services/cluster/master/buckets count=-1<br/>| eval m_index=mvindex(split(title,"~"),0)<br/># optional scope — drop the leading "# " and set your migrated index name to filter this query (leave as-is to see EVERY clustered bucket): | search m_index="&lt;migrated_index&gt;"<br/>| eval peers_total=0 | foreach peers.*.server_name [ eval peers_total=peers_total+1 ]<br/>| stats count as total_buckets, count(eval(peers_total&gt;=2)) as replicated by m_index<br/>| eval pct=round(replicated*100.0/total_buckets,1)<br/>| sort -total_buckets</div>
@@ -154,10 +200,10 @@
           <div class="br-muted">The panel above renders any census-style placement rows present in index=bucket_roller (sourcetype bucket_roller:census_placement — the v3.2.x census line's row contract: bucket_new = the CM master-view title verbatim, rec_index survives the collect-collision rename, ok = "true"/"false" string branches). This app does not produce census rows itself — they appear when the census line runs on the CM; until then the panel honestly shows NO DATA and the queries above are the proof path.</div>
           <div class="br-foot">
             <span class="br-wordmark">calaguard</span>
-            <span>bucket_roller app v1.6.1 · information security from the Swiss Alps</span>
+            <span>bucket_roller app v1.6.2 · information security from the Swiss Alps</span>
           </div>
         </div>
       </html>
     </panel>
   </row>
-</form>
+</dashboard>

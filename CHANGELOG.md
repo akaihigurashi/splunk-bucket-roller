@@ -1,5 +1,151 @@
 # Changelog
 
+## 1.6.2 — 2026-12-22
+
+### Added (owner complaints 2026-12-22, live: "I can add credentials but you don't even tell me if connection succeeded" · "pending — cluster manager not configured" while a credential WAS stored · "no automatic poll yet" ambiguity · "i want a poll cm now button")
+- **Immediate, honest connection feedback on save.** `cm_credentials_handler`
+  POST now runs a live connection test with the submitted credential IN
+  MEMORY after storing the ciphertext: GET `<cm>/services/server/info?
+  output_mode=json&count=1`, Basic auth, 10 s timeout, TLS verify per
+  `br_tls_verify`. The response reports TWO separate facts: `stored=true`
+  (ALWAYS stored — the CM may be temporarily down) plus
+  `connection={ok:true, detail:"reachable, authenticated as <user>, Splunk
+  <version>"}` or `{ok:false, reason:"http-401"|"http-403"|"http-<code>"|
+  "timeout"|"dns"|"tls"|"conn-refused", detail:<type/code only>}` — never
+  the secret. New GET `?action=test` re-runs the same masked verdict on the
+  STORED credential (file read + `clilib.decrypt(setEnv=True)` in memory).
+  Audit `CM_CREDS_TESTED` (user@host + ok/reason only). On connection ok,
+  ONE immediate poller run is spawned detached (setsid nohup, brstart
+  launcher pattern, launcher log) — views fill within ~a minute, not ≤5 min.
+- **Poll CM now** button on BOTH CM Setup and CM Proof (aubergine; Save
+  stays the single red CTA). POST `action=poll` (same admin capability)
+  spawns ONE detached poll and returns `{started:true, ts}` without
+  blocking on the CM census; the JS watches GET status every ~3 s (bounded
+  ~90 s, AbortController) and renders ok+counts or warn/fail+reason, then
+  names the panels that now reflect it. Honest "still running" on timeout,
+  never a fake success. No credential re-entry; audit `CM_POLL_TRIGGERED`
+  user@host only. No stored credential → honest "not configured — save a
+  credential in CM Setup first".
+- **Four distinct states, never an ambiguous silence.** The poller writes
+  `$SPLUNK_HOME/var/lib/bucket-roller/cm_poll_status.json` on EVERY run
+  (incl. the quiet exit: `stored=false`/`not-configured`) plus `# STATE:`
+  counter markers (new transform `br-extract-cmcounter-state`); CM Setup
+  and CM Proof distinguish not-configured / stored-pending-first-poll /
+  ok(+counts) / warn-fail+reason — and **input-not-loaded(restart)**: the
+  monitor_runtime mtime-vs-splunkd-start heuristic now also covers the
+  poller (handler GET `inputs_restart_needed`, new brprobe `poller_loaded`
+  preflight row: "app inputs.conf changed after splunkd started — restart
+  splunkd to load the automatic poller/monitor inputs").
+- **Ciphertext path resolver + landing assertion.** Handler AND poller
+  resolve app-local `passwords.conf` FIRST, then `system/local/
+  passwords.conf` (splunkd may place the storage/passwords entry in
+  either); POST ASSERTS the stanza actually landed (nowhere → honest 502,
+  nothing reported as stored) and names the real path in `stored_at`
+  (path only, no secret).
+- **ROOT CAUSE fix — naive SPLUNK_HOME env default.** The poller/handler
+  used `os.environ.get("SPLUNK_HOME", "/opt/splunk")`; on a `/u01/splunk`
+  node the scripted-input child can lack SPLUNK_HOME in env → the poller
+  resolved `/opt/splunk` → passwords.conf "not found" → silent quiet-exit
+  "not configured" forever while the handler (splunkd env, correct home)
+  showed stored ok. Both files now derive robustly: sane env (containing
+  `etc/apps/bucket_roller`) wins, ELSE derive from the file's own location
+  (four levels up), ELSE `/opt/splunk`; a wrong/absent env is NEVER
+  silently trusted — the mismatch is noted (`home_note` in
+  cm_poll_status.json + main log, state `wrong-home` in the UI/counter,
+  "check the service environment / restart splunkd"). Audit of the other
+  bin scripts: the 4 CSCs already derive (v1.3.2 precedence) — only the
+  two v1.6.0 files carried the naive pattern.
+- **ROOT CAUSE fix — env-dependent crypto import (KeyError: 'SPLUNK_DB').**
+  The `splunk.clilib` import (and its sys.path setup) depended on the
+  SPLUNK_HOME env: orchestrator live repro `env -u SPLUNK_HOME` → "Splunk
+  python crypto module unavailable" → decrypt-failed → no rows. Hard
+  proof on p1: `cli_common` reads `os.environ["SPLUNK_DB"]` AT IMPORT TIME
+  → `KeyError: 'SPLUNK_DB'` in bare/manual children (splunkd exec children
+  have it). Handler AND poller now (a) insert the RUNNING python version's
+  `<home>/lib/python3*/site-packages` into `sys.path` before any clilib
+  import (p1 carries 3.7 AND 3.9 dirs — the wrong one shadows the
+  interpreter's packages), and (b) setdefault `SPLUNK_HOME` / `SPLUNK_DB`
+  / `LD_LIBRARY_PATH` before the import. Decrypt-failed WARNs are UNMASKED:
+  real exception type + message (no secret in import/decrypt exceptions)
+  instead of the misleading generic "module unavailable". The
+  immediate-poll spawn sets `SPLUNK_HOME` + `SPLUNK_DB` +
+  `LD_LIBRARY_PATH=<home>/lib` explicitly and prefers Splunk's own
+  `bin/python3` (live-proven: splunk python needs its lib dir for
+  `libssl.so.1.0.0`; the brstart-style blanket LD_* strip killed the first
+  live immediate poll). README manual one-off now names the verified
+  invocation: `SPLUNK_HOME=… SPLUNK_DB=… LD_LIBRARY_PATH=…
+  $SPLUNK_HOME/bin/python3 <app>/bin/cm_replication_poll.py`.
+- **ROOT CAUSE fix — exec bit on scripted .py.** Customer root cause for
+  scheduled silence: Windows-zip flatten drops +x, and scripted inputs exec
+  the `.py` directly via shebang — a flattened `cm_replication_poll.py`
+  never runs. All repo `bin/*.py` now ship 755; brprobe's `script_exec`
+  preflight gate covers ALL `bin/*.py` AND `*.sh` (WARN names
+  `chmod 755 <app>/bin/*`); README mode-bits note extended to `.py`.
+- Live-proven stanza shape: splunkd writes
+  `[credential:bucket_roller_cm:cm_credentials:]` WITH the trailing colon —
+  the resolver's exact match is kept, the colon-less variant tolerated.
+- **Poller provenance:** one `CM_POLL` audit line per run (ok + counts /
+  fail + reason code / not-configured — never the secret).
+
+### Fixed
+- **Two credential channels, one blind to the other (shell unification).**
+  `bucket_roller.sh`'s replication proof (in-run AND `--verify`) now
+  resolves the STORED CM Setup credential when env/flags/file credentials
+  are absent — `cm_replication_poll.py --resolve-for-shell` (app-local then
+  system-local passwords.conf, in-memory `clilib.decrypt(setEnv=True)`;
+  plaintext only on the stdout pipe into UNEXPORTED shell vars, never
+  env/argv/logs; `rest_curl` already feeds curl via `--config -`). Session
+  mode's SKIPPED semantics unchanged. The PENDING wording no longer
+  suggests password env vars/flags (owner nogo): "cluster manager not
+  configured — save a credential in the app's CM Setup view (session-mode
+  nodes: the automatic poller fills this view)".
+- **Replication view scoping — an older shell PENDING can never mask newer
+  poller verdicts.** Both panels anchor on the NEWEST proof evidence across
+  sources: keep window = `max(run_epoch - 120, latest_hdr - 300)` (latest
+  proof header, shell OR poller); RUN-boundary behavior survives when no
+  newer proof header exists. Summary detail prefers checked counts over a
+  stale pending reason.
+- CM Setup per-node muted line: "The credential and the automatic checks
+  are per-node: save on each indexer whose views you want filled."
+
+### Changed
+- CM Setup status line: TWO facts with icon+word — storage (ok) and
+  connection (ok)/(warn)/(fail)+reason; Test connection + Poll CM now
+  buttons; password field stays write-only/emptied. CM Proof: one muted
+  WARN-with-reason line + poller-provenance line; root switched to
+  `<dashboard script="bucket_roller_cm_proof.js">` (proven loading
+  contract). Brand: warning amber = token `#94530a`, one red CTA per view.
+- README: CM-credentials section rewritten (immediate verdict, Test
+  connection, Poll CM now, four states, path resolver, manual one-off
+  `python3 <app>/bin/cm_replication_poll.py` as the splunk user — automatic
+  cadence requires splunkd to have loaded inputs.conf, restart after
+  install/upgrade); Feature C documents the stored-credential fallback.
+- Version 1.6.1 → 1.6.2 everywhere current (app.conf, bucket_roller.sh
+  header+VERSION, 6 bin scripts, 7 view footers, README --version).
+- br-m4 suite: pins → 1.6.2; t10 extended (connection-test verdicts
+  200/401/403/500/timeout/tls/dns/conn-refused, store-always, masked
+  test-action, spawn-only-on-ok, four-state status, path-resolver fallback,
+  action=poll, restart detection, env-guard + unmasked-failure assertions,
+  no-secret assertions); t8 poller_loaded row (8 preflight rows) +
+  script_exec .py coverage; NEW t11-unify.sh (stored-cred resolver stubbed
+  into the shell proof path, old wording gone, scoping query-shape pins).
+  rerun-all 533/533 PASS.
+
+### Live proof + clicktest (p1, Splunk 9.4.16, 2026-12-22)
+- Immediate connection verdict, Test connection, Poll CM now (both views),
+  four-state status, wrong-password http-401 honesty, clear → not
+  configured, restore → ok + immediate poll: Playwright clicktest on p1's
+  UI, evidence rehearsal-evidence/132–141 + console-demo-v162.txt (console
+  clean bar the platform RecentlyViewedKO 503; restart-window
+  ERR_CONNECTION_REFUSED documented).
+- Root causes proven fixed live: scheduled poller ok after restart
+  (607–611 buckets / 7 indexes); manual poll with `env -u SPLUNK_HOME
+  -u SPLUNK_DB` + Splunk python works (import guard setdefaults); README
+  invocation works; 9.4.16 writes the ciphertext to APP-LOCAL
+  passwords.conf (no system/local file); zero plaintext in
+  audit/main/launcher logs. Lab left in the good state (owner's credential
+  restored, poller ok).
+
 ## 1.6.1 — 2026-12-22
 
 ### Fixed (live-proven p1 search-bar bug, 2026-12-22)

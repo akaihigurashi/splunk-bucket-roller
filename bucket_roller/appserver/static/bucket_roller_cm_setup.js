@@ -1,9 +1,26 @@
-/* calaguard · bucket_roller — "CM Setup" view logic (v1.6.0).
+/* calaguard · bucket_roller — "CM Setup" view logic (v1.6.2).
  *
  * Stores the cluster-manager connection so the opt-in replication poller
  * (bin/cm_replication_poll.py) can run every check automatically. The
  * password is WRITE-ONLY: this file never renders, logs, echoes or stores
  * it anywhere after the Save POST — the status surface shows user@host only.
+ *
+ * v1.6.2 (owner complaint: "you don't even tell me if connection succeeded"):
+ * the status line shows TWO facts — storage (ok) AND the live connection
+ * verdict the handler now returns on save: (ok) with the authenticated
+ * user + Splunk version, or (warn)/(fail) with a reason CODE only
+ * (http-401/http-403/http-<code>/timeout/dns/tls/conn-refused — never the
+ * secret). "Test connection" re-runs the same verdict against the STORED
+ * credential via GET ?action=test (no password needed, none in the URL).
+ * On a successful save the handler also kicks ONE immediate poll — the
+ * views fill within about a minute instead of waiting for the 5-min tick.
+ * "Poll CM now" (POST action=poll) triggers one detached run on demand and
+ * watches GET status (~3 s, bounded ~90 s, AbortController) for the verdict.
+ * The GET status renders FOUR distinct states from the poller's status file
+ * (var/lib/bucket-roller/cm_poll_status.json) + the inputs-mtime restart
+ * heuristic: not-configured / stored-pending-first-poll / ok(+counts) /
+ * warn-fail+reason — plus input-not-loaded(restart) when inputs.conf is
+ * newer than splunkd's start. Never an ambiguous silence.
  *
  * LOADING MECHANISM (same contract as bucket_roller_start_migration.js):
  * inline <script> in Simple XML <html> panels is stripped by the sanitizer;
@@ -22,8 +39,10 @@
  *     br_cm_credentials (default/restmap.conf [script:brcmcreds];
  *     REST API User Manual "Namespace": shared app resources use `nobody`).
  *     POST saves (cm_url, cm_user, password as form args — the password
- *     travels in the POST BODY, never in a URL), GET returns masked status
- *     only, DELETE clears. Admin-only capability enforced by splunkd.
+ *     travels in the POST BODY, never in a URL) and returns stored=true
+ *     PLUS the masked live connection verdict; GET returns masked status
+ *     only, GET ?action=test re-tests the stored credential (masked
+ *     verdict), DELETE clears. Admin-only capability enforced by splunkd.
  *   - CSRF: a non-GET through /splunkd/__raw as an XHR needs
  *     X-Splunk-Form-Key equal to the splunkweb_csrf_token_<port> cookie
  *     (lab-proved against appserver mrsparkle checkRequestForValidFormKey).
@@ -32,8 +51,8 @@
  *     splunkd encrypts it ($7$) itself; ciphertext only at rest (lab-proved
  *     on p1 9.4.16, cred-proof evidence 2026-12-22).
  *
- * Brand: ONE accent-red CTA (Save); Clear is aubergine interface fill.
- * Calm, precise voice; warnings pair an icon with a word.
+ * Brand: ONE accent-red CTA (Save); Test connection and Clear are aubergine
+ * interface fill. Calm, precise voice; warnings pair an icon with a word.
  */
 (function () {
   "use strict";
@@ -85,6 +104,39 @@
     el.innerHTML = '<span class="br-icon">' + esc(icon) + "</span><span>" + esc(text) + "</span>";
   }
 
+  /* v1.6.2: two facts, each with icon + word — storage AND connection. */
+  function setStatusFacts(root, kind, facts) {
+    var el = root.querySelector("#br-cmsetup-status");
+    if (!el) return;
+    el.style.display = "flex";
+    el.className = "br-status br-" + kind;
+    el.innerHTML = facts.map(function (f) {
+      return '<span class="br-fact"><span class="br-icon">' + esc(f.icon) +
+        "</span><span>" + esc(f.text) + "</span></span>";
+    }).join("");
+  }
+
+  /* The connection verdict -> icon + word + calm text. Reason codes only;
+   * 401/403 = the CM refused the credential (fail); network/TLS/other codes
+   * = could not verify right now (warn) — the credential stays stored. */
+  function connFact(c, pollStarted) {
+    if (c && c.ok) {
+      return { kind: "ok", icon: "(ok)", text: "connection: " + c.detail +
+        (pollStarted ? " — first check started now; views fill within about a minute."
+                     : " Checks run automatically every 5 minutes.") };
+    }
+    if (c) {
+      var refused = c.reason === "http-401" || c.reason === "http-403";
+      return { kind: refused ? "fail" : "warn",
+        icon: refused ? "(fail)" : "(warn)",
+        text: "connection: " + c.reason + (refused
+          ? " — the CM refused this credential; re-save with the correct password."
+          : " — the CM could not be verified right now (it may be down). The credential stays stored; checks retry every 5 minutes.") };
+    }
+    return { kind: "ok", icon: "(i)",
+      text: 'connection: not tested yet — press "Test connection". Checks run automatically every 5 minutes.' };
+  }
+
   function buildForm(root) {
     var form = root.querySelector("#br-cmsetup-form");
     if (!form) return null;
@@ -103,17 +155,136 @@
       user: root.querySelector("#br-cm-user"),
       pass: root.querySelector("#br-cm-pass"),
       save: root.querySelector("#br-cmsetup-save"),
+      test: root.querySelector("#br-cmsetup-test"),
+      poll: root.querySelector("#br-cmsetup-poll"),
       clear: root.querySelector("#br-cmsetup-clear")
     };
   }
 
+  /* v1.6.2 four-state connection fact from the GET status (poller status
+   * file + saved_ts + the inputs-mtime restart heuristic), or the live
+   * verdict from save / action=test. States: not-configured (handled by
+   * renderStatus), stored-pending-first-poll, ok, warn/fail-reason,
+   * input-not-loaded(restart). */
+  function stateFact(j) {
+    if (j.connection) return connFact(j.connection, j.poll_started);
+    var lp = j.last_poll;
+    var noVerdict = !lp || lp.ok === null || lp.ok === undefined;
+    if (j.inputs_restart_needed && noVerdict) {
+      return { kind: "warn", icon: "(warn)", isRestart: true,
+        text: "connection: automatic poller not loaded — inputs.conf changed after splunkd started; restart splunkd to load the automatic checks." };
+    }
+    if (j.pending || noVerdict) {
+      if (lp && lp.reason === "wrong-home") {
+        return { kind: "warn", icon: "(warn)",
+          text: "connection: SPLUNK_HOME mismatch — the poller resolved a different home than the service environment; check the env / restart splunkd." };
+      }
+      return { kind: "ok", icon: "(i)",
+        text: "connection: stored — first check running/pending (≤1 min with the immediate poll after a successful save; otherwise the next 5-minute tick)." };
+    }
+    if (lp.ok === true) {
+      var c = lp.counts || {};
+      var counts = (c.buckets !== undefined)
+        ? " — buckets=" + c.buckets + " replicated=" + c.replicated + " indexes=" + c.indexes : "";
+      return { kind: "ok", icon: "(ok)",
+        text: "connection: ok — last automatic check reached the CM" + counts + ". Checks run every 5 minutes." };
+    }
+    return connFact({ ok: false, reason: lp.reason }, false);
+  }
+
   function renderStatus(root, j) {
     if (j && j.stored && j.masked) {
-      setStatus(root, "ok", "(ok)", j.masked + " — stored encrypted by Splunk, never displayed again. " +
-        "Replication checks run automatically every 5 minutes.");
+      var c = stateFact(j);
+      var facts = [
+        { icon: "(ok)", text: "storage: " + j.masked +
+          " — stored encrypted by Splunk, never displayed again." },
+        { icon: c.icon, text: c.text }
+      ];
+      if (j.inputs_restart_needed && !c.isRestart) {
+        facts.push({ icon: "(warn)", text: "automatic checks: inputs.conf changed after splunkd started — restart splunkd to load the poller." });
+      }
+      if (j.home_note && c.text.indexOf("SPLUNK_HOME mismatch") === -1) {
+        facts.push({ icon: "(warn)", text: "home resolution: " + j.home_note });
+      }
+      setStatusFacts(root, c.kind, facts);
     } else {
-      setStatus(root, "ok", "(i)", "No CM credential stored — every check keeps running in your logged-in session (zero-credential mode).");
+      setStatus(root, "ok", "(i)", "not configured — no CM credential stored on this node. Save a credential here to enable the automatic checks; every other view keeps running in your logged-in session.");
     }
+  }
+
+  function addFact(root, icon, text) {
+    var el = root.querySelector("#br-cmsetup-status");
+    if (!el) return;
+    var span = document.createElement("span");
+    span.className = "br-fact";
+    span.innerHTML = '<span class="br-icon">' + esc(icon) + "</span><span>" + esc(text) + "</span>";
+    el.appendChild(span);
+  }
+
+  /* v1.6.2 "Poll CM now": POST action=poll spawns ONE detached poller run
+   * and returns immediately; watch the status file (GET status every ~3 s,
+   * bounded ~90 s, AbortController) for the verdict — never a fake success. */
+  var watchCtl = null;
+
+  function watchPoll(root, triggerTs) {
+    if (watchCtl) { try { watchCtl.abort(); } catch (e) { /* already settled */ } }
+    var deadline = Date.now() + 90000;
+    function tick() {
+      if (Date.now() > deadline) {
+        setStatus(root, "ok", "(i)", "Poll still running — status will update when it finishes; the Replication and CM Proof panels refresh automatically.");
+        return;
+      }
+      watchCtl = new AbortController();
+      fetch(EP + "?output_mode=json", {
+        headers: { "X-Requested-With": "XMLHttpRequest" },
+        signal: watchCtl.signal
+      }).then(function (r) { return r.json(); }).then(function (j) {
+        var lp = j.last_poll;
+        if (lp && lp.ok !== null && lp.ok !== undefined && lp.ts >= triggerTs - 2) {
+          renderStatus(root, j);
+          addFact(root, "(i)", "Replication and CM Proof panels now reflect this poll — refresh them if your browser has not auto-refreshed.");
+          return;
+        }
+        window.setTimeout(tick, 3000);
+      }).catch(function (e) {
+        if (e && e.name === "AbortError") return;
+        window.setTimeout(tick, 3000);
+      });
+    }
+    tick();
+  }
+
+  function pollNow(root, f) {
+    if (busy) return;
+    busy = true;
+    f.save.disabled = true; f.clear.disabled = true;
+    if (f.test) f.test.disabled = true;
+    if (f.poll) f.poll.disabled = true;
+    if (f.poll) f.poll.disabled = true;
+    setStatus(root, "ok", "(…)", "Polling the CM now — one detached run started; watching for the verdict…");
+    var xhr = new XMLHttpRequest();
+    xhr.open("POST", EP, true);
+    var h = csrfHeaders();
+    xhr.setRequestHeader("X-Requested-With", h["X-Requested-With"]);
+    xhr.setRequestHeader("X-Splunk-Form-Key", h["X-Splunk-Form-Key"]);
+    xhr.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      busy = false;
+      f.save.disabled = false; f.clear.disabled = false;
+      if (f.test) f.test.disabled = false;
+      if (f.poll) f.poll.disabled = false;
+      if (f.poll) f.poll.disabled = false;
+      var j = {};
+      try { j = JSON.parse(xhr.responseText); } catch (e) { /* handled below */ }
+      if (xhr.status === 200 && j.started) {
+        watchPoll(root, j.ts || Date.now() / 1000);
+      } else {
+        setStatus(root, "fail", "(x)", (j && j.error) ? j.error :
+          "Poll trigger failed (HTTP " + xhr.status + ").");
+      }
+    };
+    xhr.send("output_mode=json&action=poll");
   }
 
   var busy = false;
@@ -154,7 +325,9 @@
     }
     busy = true;
     f.save.disabled = true; f.clear.disabled = true;
-    setStatus(root, "ok", "(…)", "Saving — Splunk is encrypting the credential…");
+    if (f.test) f.test.disabled = true;
+    if (f.poll) f.poll.disabled = true;
+    setStatus(root, "ok", "(…)", "Saving — Splunk is encrypting the credential, then testing the connection…");
     var body = "output_mode=json" +
       "&cm_url=" + encodeURIComponent(cm_url) +
       "&cm_user=" + encodeURIComponent(cm_user) +
@@ -169,11 +342,14 @@
       if (xhr.readyState !== 4) return;
       busy = false;
       f.save.disabled = false; f.clear.disabled = false;
+      if (f.test) f.test.disabled = false;
+      if (f.poll) f.poll.disabled = false;
       f.pass.value = "";  /* write-only: drop it from the DOM immediately */
       var j = {};
       try { j = JSON.parse(xhr.responseText); } catch (e) { /* handled below */ }
       if (xhr.status === 200 && j.stored) {
         renderStatus(root, j);
+        if (j.poll_started) watchPoll(root, j.ts || Date.now() / 1000);
       } else {
         setStatus(root, "fail", "(x)", (j && j.error) ? j.error :
           "Save failed (HTTP " + xhr.status + "). Nothing was stored — try again.");
@@ -182,10 +358,43 @@
     xhr.send(body);
   }
 
+  /* v1.6.2: re-test the STORED credential — GET ?action=test. No password
+   * field involved (write-only stays write-only), nothing secret in the URL;
+   * the handler decrypts in memory and returns the same masked verdict. */
+  function testConnection(root, f) {
+    if (busy) return;
+    busy = true;
+    f.save.disabled = true; f.clear.disabled = true;
+    if (f.test) f.test.disabled = true;
+    if (f.poll) f.poll.disabled = true;
+    setStatus(root, "ok", "(…)", "Testing the stored credential against the CM…");
+    var xhr = new XMLHttpRequest();
+    xhr.open("GET", EP + "?output_mode=json&action=test", true);
+    xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      busy = false;
+      f.save.disabled = false; f.clear.disabled = false;
+      if (f.test) f.test.disabled = false;
+      if (f.poll) f.poll.disabled = false;
+      var j = {};
+      try { j = JSON.parse(xhr.responseText); } catch (e) { /* handled below */ }
+      if (xhr.status === 200 && j.connection) {
+        renderStatus(root, j);
+      } else {
+        setStatus(root, "fail", "(x)", (j && j.error) ? j.error :
+          "Test failed (HTTP " + xhr.status + ").");
+      }
+    };
+    xhr.send();
+  }
+
   function clearCred(root, f) {
     if (busy) return;
     busy = true;
     f.save.disabled = true; f.clear.disabled = true;
+    if (f.test) f.test.disabled = true;
+    if (f.poll) f.poll.disabled = true;
     var xhr = new XMLHttpRequest();
     xhr.open("DELETE", EP + "?output_mode=json", true);
     var h = csrfHeaders();
@@ -195,6 +404,8 @@
       if (xhr.readyState !== 4) return;
       busy = false;
       f.save.disabled = false; f.clear.disabled = false;
+      if (f.test) f.test.disabled = false;
+      if (f.poll) f.poll.disabled = false;
       var j = {};
       try { j = JSON.parse(xhr.responseText); } catch (e) { /* handled below */ }
       if (xhr.status === 200 && j.cleared) {
@@ -215,6 +426,8 @@
       return;
     }
     f.save.addEventListener("click", function () { save(root, f); });
+    if (f.test) f.test.addEventListener("click", function () { testConnection(root, f); });
+    if (f.poll) f.poll.addEventListener("click", function () { pollNow(root, f); });
     f.clear.addEventListener("click", function () { clearCred(root, f); });
     f.pass.addEventListener("keydown", function (ev) {
       if (ev.key === "Enter") { ev.preventDefault(); save(root, f); }

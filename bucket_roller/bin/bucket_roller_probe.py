@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""brprobe — v1.6.1 INGESTION PROBE (custom search command).
+"""brprobe — v1.6.2 INGESTION PROBE (custom search command).
 
 WHAT IT DOES: a zero-credential end-to-end SELF-TEST of the audit-ingestion
 path — file -> inputs.conf monitor stanza -> index=bucket_roller -> visible
@@ -47,8 +47,22 @@ check,status,detail — with the exact fix command on FAIL):
                      zip extracted on Windows flattens unix mode bits to
                      0644, so brstart refuses "migration script not found or
                      not executable" while brprobe itself stays green (it
-                     invokes `bash SCRIPT` explicitly). Missing/non-exec ->
-                     WARN with the chmod fix; non-fatal, same posture as (e).
+                     invokes `bash SCRIPT` explicitly). v1.6.2: the gate
+                     covers ALL bin/*.py AND *.sh (scripted inputs exec the
+                     .py directly via shebang — a flattened poller never
+                     runs). Missing/non-exec -> WARN with the
+                     `chmod 755 <app>/bin/*` fix; non-fatal, same posture
+                     as (e).
+  (g) poller_loaded  v1.6.2 (owner incident 2026-12-22: "no automatic poll
+                     yet" while a credential was stored): the CM poller's
+                     scripted-input stanza must exist in the app's conf
+                     (default or local inputs.conf) AND the app inputs.conf
+                     (default AND local, max mtime) must not be NEWER than
+                     splunkd's last start — same monitor_runtime heuristic
+                     as (e). Newer -> WARN "app inputs.conf changed after
+                     splunkd started — restart splunkd to load the automatic
+                     poller/monitor inputs"; stanza absent -> WARN naming
+                     the install/upgrade; unknown start -> NOTE. Non-fatal.
 WRITE         one probe line through the EXACT audit() writer path real runs
               use (same bucket_roller_audit.log, same `epoch|ISO|ACTION|
               index|detail` line format, sourcetype bucket_roller:audit),
@@ -93,7 +107,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 
 # Verified truth about whether splunkd picks up a regenerated local/inputs.conf
 # WITHOUT a manual restart — established on the p1 lab (Splunk 9.4.16, gate
@@ -476,14 +490,99 @@ def check_script_exec():
     os.access X_OK gate in bucket_roller_start.py). brprobe itself stays
     green because it invokes `bash SCRIPT` explicitly. Mirror brstart's
     exact gate here so the self-test names the problem BEFORE a run hits
-    it. WARN (non-fatal) — the probe line write is unconditional."""
-    if os.path.isfile(SCRIPT) and os.access(SCRIPT, os.X_OK):
-        return ("OK", "%s is present and executable (brstart's X_OK gate "
-                      "passes)" % SCRIPT)
-    return ("WARN",
-            "bin/bucket_roller.sh is missing or lacks +x (zip extracted on "
-            "Windows flattens mode bits) — run: chmod 755 <app>/bin/*.sh ; "
-            "migration launcher will refuse until fixed")
+    it. v1.6.2 (customer root cause, scheduled-poller silence): the gate
+    covers ALL bin/*.py AND *.sh — scripted inputs exec the .py directly
+    via shebang, so a flattened cm_replication_poll.py never runs at all.
+    WARN (non-fatal) — the probe line write is unconditional."""
+    bindir = os.path.join(_SPLUNK_HOME, "etc", "apps", "bucket_roller", "bin")
+    try:
+        names = sorted(os.listdir(bindir))
+    except OSError:
+        names = []
+    targets = [n for n in names if n.endswith((".py", ".sh"))]
+    if not os.path.isfile(SCRIPT):
+        return ("WARN",
+                "bin/bucket_roller.sh is missing — the app install is "
+                "incomplete; re-install the app, then: chmod 755 <app>/bin/* ; "
+                "migration launcher will refuse until fixed")
+    if not targets:
+        return ("WARN",
+                "no bin/*.py or bin/*.sh found under %s — the app install is "
+                "incomplete; re-install the app, then: chmod 755 <app>/bin/*"
+                % bindir)
+    missing = [n for n in targets
+               if not os.access(os.path.join(bindir, n), os.X_OK)]
+    if missing:
+        return ("WARN",
+                "bin scripts missing +x (zip extracted on Windows flattens "
+                "mode bits; scripted inputs exec the .py directly via "
+                "shebang): %s — run: chmod 755 <app>/bin/* ; migration "
+                "launcher will refuse until fixed (and the automatic poller "
+                "never runs)" % ", ".join(missing))
+    return ("OK", "all %d bin scripts (*.py + *.sh) are present and "
+                  "executable (brstart's X_OK gate + scripted-input shebang "
+                  "exec)" % len(targets))
+
+
+# ---------------------------------------------------------------------------
+# check (g): poller_loaded — CM scripted-input stanza present + loaded
+# ---------------------------------------------------------------------------
+
+DEFAULT_INPUTS = os.path.join(_SPLUNK_HOME, "etc", "apps", "bucket_roller",
+                              "default", "inputs.conf")
+CM_SCRIPT_STANZA = "[script://$SPLUNK_HOME/etc/apps/bucket_roller/bin/cm_replication_poll.py]"
+CM_SCRIPT_STANZA_EXPANDED = "[script://%s/etc/apps/bucket_roller/bin/cm_replication_poll.py]" % _SPLUNK_HOME
+
+
+def check_poller_loaded():
+    """v1.6.2 (owner incident 2026-12-22): a credential was stored but CM
+    Proof said 'no automatic poll yet' — the scripted-input stanza was
+    installed AFTER the last splunkd start, so splunkd never scheduled the
+    poller, and the v1.6.1 quiet exit wrote no state. Same filesystem-only
+    heuristic as check_monitor_runtime (zero credentials): stanza presence
+    in the app's default/local inputs.conf + max(conf mtimes) vs splunkd's
+    last start. WARN is non-fatal, same posture as (e)/(f)."""
+    stanza_found = False
+    mtimes = []
+    for conf in (LOCAL_INPUTS, DEFAULT_INPUTS):
+        try:
+            with open(conf) as fh:
+                text = fh.read()
+            mtimes.append(os.stat(conf).st_mtime)
+            if CM_SCRIPT_STANZA in text or CM_SCRIPT_STANZA_EXPANDED in text:
+                stanza_found = True
+        except OSError:
+            continue
+    if not stanza_found:
+        return ("WARN",
+                "the CM poller scripted-input stanza is missing from the app's "
+                "inputs.conf (default and local) — install/upgrade the app, then "
+                "restart splunkd; automatic replication checks cannot run")
+    start_mtime = None
+    basis = ""
+    try:
+        start_mtime = os.stat(SPLUNKD_PID).st_mtime
+        basis = "splunkd.pid mtime"
+    except OSError:
+        try:
+            start_mtime = os.stat(RUN_DIR).st_mtime
+            basis = "var/run/splunk dir mtime (approximate — no splunkd.pid)"
+        except OSError:
+            pass
+    if start_mtime is None:
+        return ("NOTE",
+                "CM poller stanza present but splunkd's last start time is not "
+                "determinable (no splunkd.pid at %s, no %s dir) — if the app was "
+                "installed/upgraded while splunkd runs, restart splunkd to load "
+                "the automatic poller" % (SPLUNKD_PID, RUN_DIR))
+    if max(mtimes) > start_mtime:
+        return ("WARN",
+                "app inputs.conf changed after splunkd started — restart splunkd "
+                "to load the automatic poller/monitor inputs (conf mtime > "
+                "splunkd start; basis: %s)" % basis)
+    return ("OK",
+            "CM poller stanza present and app inputs.conf predates splunkd's "
+            "last start (basis: %s) — the automatic poller is loaded" % basis)
 
 
 # ---------------------------------------------------------------------------
@@ -574,6 +673,13 @@ def main():
     except Exception as exc:
         st, detail = "FAIL", "script_exec check raised: %s" % exc
     rows.append(["script_exec", st, detail])
+
+    # (g) poller_loaded — CM scripted-input stanza present + loaded (v1.6.2)
+    try:
+        st, detail = check_poller_loaded()
+    except Exception as exc:
+        st, detail = "FAIL", "poller_loaded check raised: %s" % exc
+    rows.append(["poller_loaded", st, detail])
 
     # WRITE the probe line (always attempted; result is the last row)
     try:

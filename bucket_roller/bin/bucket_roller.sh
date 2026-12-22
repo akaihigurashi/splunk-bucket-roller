@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bucket_roller.sh v1.6.1 — Splunk hot-to-warm roll + GUID bucket rename utility,
+# bucket_roller.sh v1.6.2 — Splunk hot-to-warm roll + GUID bucket rename utility,
 # extended with customer-deliverable proofs:
 #   A) audit log of every bucket movement / change
 #   B) eventcount parity snapshots (pre vs post migration)
@@ -62,7 +62,7 @@
 #
 # See README.md for usage, flags, environment variables and report file locations.
 
-VERSION="1.6.1"
+VERSION="1.6.2"
 
 # Color definitions
 RED='\033[0;31m'
@@ -312,7 +312,7 @@ cred_detect_sources() {
 # cred_source_line — the human-readable source report (names only, never
 # values): one fragment per credential key, grouped mgmt / cluster-manager.
 cred_source_line() {
-    printf 'mgmt: SPLUNK_MGMT_USER=%s SPLUNK_MGMT_PASS=%s | cm: CM_HOST=%s CM_PORT=%s CM_USER=%s CM_PASS=%s (precedence flags>env>file>varfile)' \
+    printf 'mgmt: SPLUNK_MGMT_USER=%s SPLUNK_MGMT_PASS=%s | cm: CM_HOST=%s CM_PORT=%s CM_USER=%s CM_PASS=%s (precedence flags>env>file>varfile>stored)' \
         "${CRED_SRC[SPLUNK_MGMT_USER]}" "${CRED_SRC[SPLUNK_MGMT_PASS]}" \
         "${CRED_SRC[CM_HOST]}" "${CRED_SRC[CM_PORT]}" \
         "${CRED_SRC[CM_USER]}" "${CRED_SRC[CM_PASS]}"
@@ -1839,6 +1839,47 @@ cm_configured() {
     [[ -n "$CM_HOST" && -n "$CM_USER" && -n "$CM_PASS" ]]
 }
 
+# v1.6.2 UNIFICATION (owner complaint 2026-12-22: "pending — cluster manager
+# not configured" while a CM Setup credential WAS stored): the v1.4.0
+# env/flags channel and the v1.6 app-stored credential were two channels,
+# one blind to the other. When env/flags/file creds are absent, resolve the
+# STORED credential through the SAME Splunk-encrypted source the poller
+# uses: cm_replication_poll.py --resolve-for-shell reads app-local then
+# system-local passwords.conf and decrypts IN MEMORY via
+# splunk.clilib.cli_common.decrypt(setEnv=True) (ciphertext via env, never
+# argv). The plaintext travels ONLY on the stdout pipe into these
+# UNEXPORTED shell variables — never env, never a process argv (rest_curl
+# already feeds curl via --config - stdin), never a log. Sets CRED_SRC
+# provenance to "stored". Returns 1 silently when nothing is stored.
+resolve_stored_cm() {
+    local helper out
+    helper="$SPLUNK_HOME/etc/apps/bucket_roller/bin/cm_replication_poll.py"
+    [[ -f "$helper" ]] || return 1
+    local -a py
+    if [[ -x "$SPLUNK_HOME/bin/splunk" ]]; then
+        py=("$SPLUNK_HOME/bin/splunk" cmd python3)
+    elif [[ -x "$SPLUNK_HOME/bin/python3" ]]; then
+        py=("$SPLUNK_HOME/bin/python3")
+    else
+        return 1
+    fi
+    out=$(SPLUNK_HOME="$SPLUNK_HOME" SPLUNK_DB="${SPLUNK_DB:-$SPLUNK_HOME/var/lib/splunk}" \
+        LD_LIBRARY_PATH="$SPLUNK_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "${py[@]}" "$helper" --resolve-for-shell 2>/dev/null) || return 1
+    [[ -n "$out" ]] || return 1
+    CM_HOST=$(printf '%s\n' "$out" | sed -n '1p')
+    CM_PORT=$(printf '%s\n' "$out" | sed -n '2p')
+    CM_USER=$(printf '%s\n' "$out" | sed -n '3p')
+    CM_PASS=$(printf '%s\n' "$out" | sed -n '4p')
+    [[ -n "$CM_HOST" && -n "$CM_PORT" && -n "$CM_USER" && -n "$CM_PASS" ]] || return 1
+    CRED_SRC[CM_HOST]="stored"
+    CRED_SRC[CM_PORT]="stored"
+    CRED_SRC[CM_USER]="stored"
+    CRED_SRC[CM_PASS]="stored"
+    log INFO "CM credential resolved from the app's encrypted store (CM Setup): ${CM_USER}@${CM_HOST}:${CM_PORT}"
+    return 0
+}
+
 write_pending_replication() {
     # $1 = reason detail
     {
@@ -2183,9 +2224,9 @@ run_verify_mode() {
 
     echo -e "${CYAN}Verifying replication for ${#RC_INDEXES[@]} (index, GUID) pair(s)...${NC}"
 
-    if ! cm_configured; then
-        write_pending_replication "cluster manager not configured (set CM_HOST/CM_USER/CM_PASS or use --cm-host/--cm-user/--cm-pass)"
-        echo -e "${YELLOW}Replication proof: cluster manager not configured — PENDING report written to $REPLICATION_TSV${NC}"
+    if ! cm_configured && ! resolve_stored_cm; then
+        write_pending_replication "cluster manager not configured — save a credential in the app's CM Setup view (session-mode nodes: the automatic poller fills this view)"
+        echo -e "${YELLOW}Replication proof: cluster manager not configured — save a credential in the app's CM Setup view. PENDING report written to $REPLICATION_TSV${NC}"
         exit 1
     fi
 
@@ -2528,7 +2569,7 @@ fi
 if [[ $SESSION_MODE -eq 1 ]]; then
     audit REPLICATION - "SKIPPED session-mode — replication proof needs the cluster-manager view; run the CM Proof query (app view 'CM Proof') on the CM in your own session"
     echo -e "${YELLOW}Session mode: replication proof SKIPPED by design (no CM credentials in this flow) — see the app's CM Proof view for the user-session query to run on the cluster manager.${NC}"
-elif cm_configured; then
+elif cm_configured || resolve_stored_cm; then
     RC_INDEXES=("${selected_indexes[@]}")
     RC_GUIDS=()
     local_i=0
@@ -2538,7 +2579,7 @@ elif cm_configured; then
     done
     run_replication_check_wait || true
 else
-    write_pending_replication "cluster manager not configured (set CM_HOST/CM_USER/CM_PASS or use --cm-host/--cm-user/--cm-pass)"
+    write_pending_replication "cluster manager not configured — save a credential in the app's CM Setup view (session-mode nodes: the automatic poller fills this view)"
 fi
 
 print_legacy_count_and_monitor_cmd $buckcount $selindex
